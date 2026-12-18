@@ -9,17 +9,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ribeck18/jac/internal/hypr"
-	"github.com/ribeck18/jac/internal/input"
-	"github.com/ribeck18/jac/internal/screen"
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/input"
+	"github.com/ribeck18/omadive/internal/screen"
 )
 
 // TestLiveDrive types into a throwaway terminal window through the real
 // uinput device and wtype, exactly like the agent does. It touches the live
-// desktop, so it only runs with JAC_LIVE_INPUT=1.
+// desktop, so it only runs with OMADIVE_LIVE_INPUT=1.
 func TestLiveDrive(t *testing.T) {
-	if os.Getenv("JAC_LIVE_INPUT") != "1" {
-		t.Skip("set JAC_LIVE_INPUT=1 to drive the real desktop")
+	if os.Getenv("OMADIVE_LIVE_INPUT") != "1" {
+		t.Skip("set OMADIVE_LIVE_INPUT=1 to drive the real desktop")
 	}
 	h, err := hypr.New()
 	if err != nil {
@@ -34,7 +34,7 @@ func TestLiveDrive(t *testing.T) {
 	defer dev.Close()
 
 	out := filepath.Join(t.TempDir(), "typed.txt")
-	title := "jac-live-test"
+	title := "omadive-live-test"
 	cmd := exec.Command("foot", "-T", title, "-a", title, "sh", "-c", `IFS= read -r line; printf '%s' "$line" > "$0"`, out)
 	if err := cmd.Start(); err != nil {
 		t.Skip("foot:", err)
@@ -80,7 +80,7 @@ func TestLiveDrive(t *testing.T) {
 		t.Fatalf("click did not focus the test window (focused: %+v)", aw)
 	}
 	t0 := time.Now()
-	if _, err := hands.Exec(ctx, Action{Op: "type", Text: "Hello JAC! 123 ~/path"}, shot); err != nil {
+	if _, err := hands.Exec(ctx, Action{Op: "type", Text: "Hello Omadive! 123 ~/path"}, shot); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := hands.Exec(ctx, Action{Op: "key", Keys: "Return"}, shot); err != nil {
@@ -94,7 +94,7 @@ func TestLiveDrive(t *testing.T) {
 		}
 	}
 	t.Logf("typed + Return landed in %s", time.Since(t0).Round(time.Millisecond))
-	if strings.TrimSpace(string(got)) != "Hello JAC! 123 ~/path" {
+	if strings.TrimSpace(string(got)) != "Hello Omadive! 123 ~/path" {
 		t.Fatalf("terminal received %q", got)
 	}
 }

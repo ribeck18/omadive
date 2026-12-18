@@ -1,6 +1,6 @@
-# JAC control protocol (v1)
+# Omadive control protocol (v1)
 
-Unix socket at `$XDG_RUNTIME_DIR/jac/control.sock` (mode 0600). Newline-delimited
+Unix socket at `$XDG_RUNTIME_DIR/omadive/control.sock` (mode 0600). Newline-delimited
 JSON in both directions. Every request carries `"v":1` and `"cmd"`.
 
 ## Request / reply commands
@@ -81,5 +81,5 @@ returns to `idle` or `error`.
 
 ## CLI mapping
 
-`jac ptt start|stop`, `jac ask <text>`, `jac stop`, `jac wake [on|off]`, `jac always-on [on|off]`,
-`jac status [--json]`, `jac watch` (prints the event stream).
+`omadive ptt start|stop`, `omadive ask <text>`, `omadive stop`, `omadive wake [on|off]`, `omadive always-on [on|off]`,
+`omadive status [--json]`, `omadive watch` (prints the event stream).

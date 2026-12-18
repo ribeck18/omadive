@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ribeck18/jac/internal/cdp"
-	"github.com/ribeck18/jac/internal/input"
-	"github.com/ribeck18/jac/internal/screen"
+	"github.com/ribeck18/omadive/internal/cdp"
+	"github.com/ribeck18/omadive/internal/input"
+	"github.com/ribeck18/omadive/internal/screen"
 )
 
 // Pointer positions the cursor (Hyprland).
@@ -48,11 +48,11 @@ type Hands struct {
 	Catalog  *Catalog
 	Apps     []App
 	Run      Runner
-	// Start launches a detached program (apps keep running after JAC).
+	// Start launches a detached program (apps keep running after Omadive).
 	Start func(name string, args ...string) error
 
 	mu       sync.Mutex
-	expected [2]float64 // where JAC last put the cursor (global logical)
+	expected [2]float64 // where Omadive last put the cursor (global logical)
 	haveExp  bool
 	tabID    string
 }
@@ -320,7 +320,7 @@ func (h *Hands) Rebaseline() {
 	h.mu.Unlock()
 }
 
-// UserMoved reports whether the cursor is far from where JAC left it.
+// UserMoved reports whether the cursor is far from where Omadive left it.
 func (h *Hands) UserMoved(threshold float64) bool {
 	x, y, err := h.Pointer.CursorPos()
 	if err != nil {

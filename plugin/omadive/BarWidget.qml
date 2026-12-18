@@ -3,11 +3,11 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// JAC in the bar: one glyph for what JAC is doing, and a card with the last
-// transcript and reply, the wake word switch, Stop, and Start when JAC is off.
+// Omadive in the bar: one glyph for what Omadive is doing, and a card with the last
+// transcript and reply, the wake word switch, Stop, and Start when Omadive is off.
 BarWidget {
   id: root
-  moduleName: "jac.panel"
+  moduleName: "omadive.panel"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -17,15 +17,15 @@ BarWidget {
     id: link
     shell: root.bar ? root.bar.shell : null
   }
-  readonly property var jac: link.client
+  readonly property var omadive: link.client
 
   // Preview hooks for `omarchy agent look plugin --set forceState=listening`.
   property string forceState: ""
   property real forceLevel: -1
 
-  readonly property bool online: forceState !== "" ? forceState !== "offline" : jac.connected
-  readonly property string liveState: forceState !== "" ? forceState : (jac.connected ? jac.state : "offline")
-  readonly property real micLevel: forceLevel >= 0 ? forceLevel : jac.level
+  readonly property bool online: forceState !== "" ? forceState !== "offline" : omadive.connected
+  readonly property string liveState: forceState !== "" ? forceState : (omadive.connected ? omadive.state : "offline")
+  readonly property real micLevel: forceLevel >= 0 ? forceLevel : omadive.level
 
   readonly property color baseColor: root.bar ? root.bar.barForeground : Commons.Color.foreground
   readonly property color dimColor: Qt.darker(baseColor, 1.7)
@@ -95,8 +95,8 @@ BarWidget {
     tooltipText: root.online ? strings.t("tooltip.base").replace("%1", root.stateLabel) : strings.t("tooltip.offline")
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        if (root.online) root.jac.stop()
-        else root.jac.startDaemon()
+        if (root.online) root.omadive.stop()
+        else root.omadive.startDaemon()
       } else {
         root.popupOpen = !root.popupOpen
       }
@@ -144,7 +144,7 @@ BarWidget {
           }
           Text {
             textFormat: Text.PlainText
-            text: "JAC"
+            text: "Omadive"
             color: Commons.Color.popups.text
             font.family: Style.font.family
             font.pixelSize: Style.font.subtitle
@@ -152,7 +152,7 @@ BarWidget {
           }
           Text {
             textFormat: Text.PlainText
-            text: root.online && !root.jac.ready && root.forceState === "" ? strings.t("popup.notReady") : root.stateLabel
+            text: root.online && !root.omadive.ready && root.forceState === "" ? strings.t("popup.notReady") : root.stateLabel
             color: Commons.Color.popups.text
             opacity: 0.7
             font.family: Style.font.family
@@ -180,7 +180,7 @@ BarWidget {
             text: strings.t("popup.start")
             bordered: true
             foreground: Commons.Color.popups.text
-            onClicked: { root.jac.startDaemon(); root.close() }
+            onClicked: { root.omadive.startDaemon(); root.close() }
           }
         }
 
@@ -206,7 +206,7 @@ BarWidget {
               wrapMode: Text.Wrap
               maximumLineCount: 3
               elide: Text.ElideRight
-              text: root.jac.transcript !== "" ? root.jac.transcript : strings.t("popup.nothingYet")
+              text: root.omadive.transcript !== "" ? root.omadive.transcript : strings.t("popup.nothingYet")
               color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.body
@@ -230,7 +230,7 @@ BarWidget {
               wrapMode: Text.Wrap
               maximumLineCount: 5
               elide: Text.ElideRight
-              text: root.jac.reply !== "" ? root.jac.reply : strings.t("popup.nothingYet")
+              text: root.omadive.reply !== "" ? root.omadive.reply : strings.t("popup.nothingYet")
               color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.body
@@ -241,18 +241,18 @@ BarWidget {
             width: parent.width
             label: strings.t("popup.wake")
             description: strings.t("popup.wake.description")
-            checked: root.jac.wake
+            checked: root.omadive.wake
             foreground: Commons.Color.popups.text
-            onClicked: root.jac.setWake(!root.jac.wake)
+            onClicked: root.omadive.setWake(!root.omadive.wake)
           }
 
           Toggle {
             width: parent.width
             label: strings.t("popup.alwaysOn")
             description: strings.t("popup.alwaysOn.description")
-            checked: root.jac.alwaysOn
+            checked: root.omadive.alwaysOn
             foreground: Commons.Color.popups.text
-            onClicked: root.jac.setAlwaysOn(!root.jac.alwaysOn)
+            onClicked: root.omadive.setAlwaysOn(!root.omadive.alwaysOn)
           }
 
           Row {
@@ -262,7 +262,7 @@ BarWidget {
               iconText: "\u{F04DB}"
               bordered: true
               foreground: Commons.Color.popups.text
-              onClicked: root.jac.stop()
+              onClicked: root.omadive.stop()
             }
             Button {
               text: strings.t("popup.commandBar")
@@ -271,7 +271,7 @@ BarWidget {
               foreground: Commons.Color.popups.text
               onClicked: {
                 root.close()
-                if (root.bar && root.bar.shell) root.bar.shell.summon("jac.panel", "{}")
+                if (root.bar && root.bar.shell) root.bar.shell.summon("omadive.panel", "{}")
               }
             }
           }

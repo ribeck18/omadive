@@ -1,4 +1,4 @@
-// Command jac is JAC's daemon and CLI.
+// Command omadive is Omadive's daemon and CLI.
 package main
 
 import (
@@ -16,35 +16,35 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ribeck18/jac/internal/agent"
-	"github.com/ribeck18/jac/internal/config"
-	"github.com/ribeck18/jac/internal/daemon"
-	"github.com/ribeck18/jac/internal/hypr"
-	"github.com/ribeck18/jac/internal/ipc"
-	"github.com/ribeck18/jac/internal/llm"
-	"github.com/ribeck18/jac/internal/voice"
+	"github.com/ribeck18/omadive/internal/agent"
+	"github.com/ribeck18/omadive/internal/config"
+	"github.com/ribeck18/omadive/internal/daemon"
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/ipc"
+	"github.com/ribeck18/omadive/internal/llm"
+	"github.com/ribeck18/omadive/internal/voice"
 )
 
-const usage = `jac — Just Another Computer-use, a voice agent for Omarchy
+const usage = `omadive — a voice agent for Omarchy
 
 Usage:
-  jac start               start JAC (runs setup first if needed)
-  jac quit                stop the JAC daemon
-  jac setup               add your OpenRouter key, download speech models, install the bar plugin
-  jac ask <text>          run a typed request
-  jac ptt start|stop      push-to-talk (bound to a Hyprland key by the daemon)
-  jac stop                stop the current task immediately
-  jac wake [on|off]       toggle the "Benson" wake word
-  jac always-on [on|off]  listen without wake word or key (a decision model filters chatter)
-  jac config              bring the settings file up to date and print its path
-  jac config-reload       apply pill, gate and cursor settings from config.toml
-  jac status [--json]     show the daemon state
-  jac watch               print the live event stream
-  jac models [download]   check or download speech models
-  jac plugin install      add the Omarchy bar plugin (uninstall removes it)
-  jac binds               print the keybind cheat sheet the agent sees
-  jac daemon              run the daemon in the foreground
-  jac version
+  omadive start               start Omadive (runs setup first if needed)
+  omadive quit                stop the Omadive daemon
+  omadive setup               add your OpenRouter key, download speech models, install the bar plugin
+  omadive ask <text>          run a typed request
+  omadive ptt start|stop      push-to-talk (bound to a Hyprland key by the daemon)
+  omadive stop                stop the current task immediately
+  omadive wake [on|off]       toggle the "Benson" wake word
+  omadive always-on [on|off]  listen without wake word or key (a decision model filters chatter)
+  omadive config              bring the settings file up to date and print its path
+  omadive config-reload       apply pill, gate and cursor settings from config.toml
+  omadive status [--json]     show the daemon state
+  omadive watch               print the live event stream
+  omadive models [download]   check or download speech models
+  omadive plugin install      add the Omarchy bar plugin (uninstall removes it)
+  omadive binds               print the keybind cheat sheet the agent sees
+  omadive daemon              run the daemon in the foreground
+  omadive version
 `
 
 func main() {
@@ -68,7 +68,7 @@ func main() {
 		err = call(ipc.Request{Cmd: "ask", Text: strings.Join(args[1:], " ")})
 	case "ptt":
 		if len(args) < 2 || (args[1] != "start" && args[1] != "stop") {
-			err = errors.New("usage: jac ptt start|stop")
+			err = errors.New("usage: omadive ptt start|stop")
 			break
 		}
 		err = call(ipc.Request{Cmd: "ptt_" + args[1]})
@@ -122,19 +122,19 @@ func main() {
 				markPluginLoaded(src)
 			}
 		default:
-			err = errors.New("usage: jac plugin install|uninstall")
+			err = errors.New("usage: omadive plugin install|uninstall")
 		}
 	case "binds":
 		err = printBinds()
 	case "version", "--version", "-v":
-		fmt.Println("jac", daemon.Version)
+		fmt.Println("omadive", daemon.Version)
 	case "help", "--help", "-h":
 		fmt.Print(usage)
 	default:
 		err = fmt.Errorf("unknown command %q\n\n%s", args[0], usage)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "jac:", err)
+		fmt.Fprintln(os.Stderr, "omadive:", err)
 		os.Exit(1)
 	}
 }
@@ -197,7 +197,7 @@ func watch() error {
 // ---- start / quit ----
 
 func hasUserUnit() bool {
-	out, err := exec.Command("systemctl", "--user", "cat", "jac.service").CombinedOutput()
+	out, err := exec.Command("systemctl", "--user", "cat", "omadive.service").CombinedOutput()
 	return err == nil && len(out) > 0
 }
 
@@ -208,7 +208,7 @@ func needsSetup() bool {
 
 func start() error {
 	if running() {
-		notify("JAC is already running")
+		notify("Omadive is already running")
 		return nil
 	}
 	if needsSetup() {
@@ -219,17 +219,17 @@ func start() error {
 		} else {
 			// Launched from the app launcher: open setup in a terminal.
 			exe, _ := os.Executable()
-			return exec.Command("xdg-terminal-exec", "--title=JAC setup", "-e", exe, "setup", "--then-start").Start()
+			return exec.Command("xdg-terminal-exec", "--title=Omadive setup", "-e", exe, "setup", "--then-start").Start()
 		}
 	}
 	if hasUserUnit() {
-		_ = exec.Command("systemctl", "--user", "reset-failed", "jac.service").Run()
-		if out, err := exec.Command("systemctl", "--user", "start", "jac.service").CombinedOutput(); err != nil {
+		_ = exec.Command("systemctl", "--user", "reset-failed", "omadive.service").Run()
+		if out, err := exec.Command("systemctl", "--user", "start", "omadive.service").CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl: %s", strings.TrimSpace(string(out)))
 		}
 	} else {
 		exe, _ := os.Executable()
-		logPath := filepath.Join(stateDir(), "jac.log")
+		logPath := filepath.Join(stateDir(), "omadive.log")
 		_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
 		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
@@ -246,16 +246,16 @@ func start() error {
 	refreshShellPlugin()
 	for i := 0; i < 50; i++ {
 		if running() {
-			notify("JAC is ready. Hold Super+Alt+Space or say \"Benson\".")
+			notify("Omadive is ready. Hold Super+Alt+Space or say \"Benson\".")
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return errors.New("daemon did not come up; check `journalctl --user -u jac` or the log")
+	return errors.New("daemon did not come up; check `journalctl --user -u omadive` or the log")
 }
 
 func quit() error {
-	// Always through the socket: it reaches exactly the daemon JAC_SOCKET
+	// Always through the socket: it reaches exactly the daemon OMADIVE_SOCKET
 	// names, and a clean exit leaves the systemd unit stopped, not failed.
 	if !running() {
 		return nil
@@ -271,10 +271,10 @@ func quit() error {
 
 func stateDir() string {
 	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
-		return filepath.Join(d, "jac")
+		return filepath.Join(d, "omadive")
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "state", "jac")
+	return filepath.Join(home, ".local", "state", "omadive")
 }
 
 func notify(msg string) {
@@ -282,7 +282,7 @@ func notify(msg string) {
 		fmt.Println(msg)
 		return
 	}
-	_ = exec.Command("notify-send", "--app-name=JAC", "JAC", msg).Start()
+	_ = exec.Command("notify-send", "--app-name=Omadive", "Omadive", msg).Start()
 }
 
 func isTerminal() bool {
@@ -305,7 +305,7 @@ func readSecret(prompt string) (string, error) {
 func setup() error {
 	thenStart := len(os.Args) > 2 && os.Args[2] == "--then-start"
 	cfg, _ := config.Load()
-	fmt.Println("JAC setup")
+	fmt.Println("Omadive setup")
 	fmt.Println("=========")
 
 	// 1. OpenRouter key
@@ -370,7 +370,7 @@ func setup() error {
 	}
 
 	fmt.Println("\nDone. Hold Super+Alt+Space to talk, or say \"Benson, ...\".")
-	fmt.Println("Super+Ctrl+Escape (or moving your mouse) stops JAC.")
+	fmt.Println("Super+Ctrl+Escape (or moving your mouse) stops Omadive.")
 	if thenStart {
 		return start()
 	}
@@ -384,7 +384,7 @@ func models(download bool) error {
 		return nil
 	}
 	if !download {
-		fmt.Println("✗ speech models missing; run `jac models download`")
+		fmt.Println("✗ speech models missing; run `omadive models download`")
 		return nil
 	}
 	fmt.Println("Downloading speech models (≈700 MB, once) to", cfg.ModelsDir)

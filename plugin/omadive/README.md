@@ -1,7 +1,7 @@
-# JAC plugin for the Omarchy shell
+# Omadive plugin for the Omarchy shell
 
-Plugin id: `jac.panel`. It runs inside `omarchy-shell` (Quickshell) and is a
-client of the JAC daemon's control socket (`docs/PROTOCOL.md`).
+Plugin id: `omadive.panel`. It runs inside `omarchy-shell` (Quickshell) and is a
+client of the Omadive daemon's control socket (`docs/PROTOCOL.md`).
 
 One manifest, three kinds:
 
@@ -13,8 +13,8 @@ One manifest, three kinds:
 
 The service subscribes once (`{"v":1,"cmd":"subscribe"}`) and parses the pushed
 NDJSON events; nothing polls a running daemon. While the daemon is down it
-reconnects with backoff (0.5 s doubling to 8 s). `JAC_SOCKET` overrides the
-socket path (default `$XDG_RUNTIME_DIR/jac/control.sock`).
+reconnects with backoff (0.5 s doubling to 8 s). `OMADIVE_SOCKET` overrides the
+socket path (default `$XDG_RUNTIME_DIR/omadive/control.sock`).
 
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`
@@ -50,46 +50,46 @@ fades; each window is a small box at rest and full screen only during a flight.
 The overlay is summoned through the shell's IPC. The exact command line:
 
 ```
-omarchy-shell shell toggle jac.panel
+omarchy-shell shell toggle omadive.panel
 ```
 
-(`omarchy-shell shell summon jac.panel` and `... hide jac.panel` also work.
+(`omarchy-shell shell summon omadive.panel` and `... hide omadive.panel` also work.
 This is the same call Omarchy's own `{ panel = "..." }` binds expand to in
 `default/hypr/helpers.lua`.) The daemon registers the default bind at runtime:
 
 ```lua
-o.bind("SUPER ALT + J", "JAC command bar", "omarchy-shell shell toggle jac.panel")
+o.bind("SUPER ALT + J", "Omadive command bar", "omarchy-shell shell toggle omadive.panel")
 ```
 
 Enter sends `{"v":1,"cmd":"ask","text":...}` and closes the bar, Esc closes it.
 The plugin must be enabled (below) for the toggle to find it.
 
-## What `jac plugin install` must do
+## What `omadive plugin install` must do
 
 Modeled on the Superwhisper installer and `omarchy plugin enable`:
 
-1. Resolve the source directory: `/usr/share/jac/omarchy-plugin/jac.panel`
-   (from the package), or `--from <dir>` for a checkout's `plugin/jac`.
+1. Resolve the source directory: `/usr/share/omadive/omarchy-plugin/omadive.panel`
+   (from the package), or `--from <dir>` for a checkout's `plugin/omadive`.
 2. Link it into the user plugin directory, named after the id:
-   `ln -sfn <source> "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/jac.panel"`.
+   `ln -sfn <source> "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/omadive.panel"`.
    A symlink follows package updates, as Superwhisper's does. (Do not put
    symlinks inside the folder: `omarchy plugin validate` rejects those.) Replace
-   an existing `jac.panel` entry; only one copy may claim the id.
+   an existing `omadive.panel` entry; only one copy may claim the id.
 3. Validate: `omarchy plugin validate <source>` (abort on failure).
 4. Tell the running shell: `omarchy-shell -q shell rescanPlugins`.
 5. Enable it with its bar placement (a no-op if already enabled):
-   `omarchy plugin enable jac.panel right --before omarchy.clock`
+   `omarchy plugin enable omadive.panel right --before omarchy.clock`
    (placement is `<section>` plus optional `--before|--after <widget-id>` or
    `--index N`; sections are left, centerBegin, center, centerEnd, tray, right).
    If `omarchy` or the shell isn't present, skip steps 3-5 and say so.
 
-`jac plugin uninstall` is the reverse: `omarchy plugin disable jac.panel`,
+`omadive plugin uninstall` is the reverse: `omarchy plugin disable omadive.panel`,
 then remove the link.
 
 ## Developing without the daemon
 
 ```bash
-python3 tools/fake-daemon.py                 # prints JAC_SOCKET=<path>
+python3 tools/fake-daemon.py                 # prints OMADIVE_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
 python3 tools/fake-daemon.py --hearing --pill-color "#f5c542" --pill-position top-left
 python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout

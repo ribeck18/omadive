@@ -14,7 +14,7 @@ func useDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
-	return filepath.Join(dir, "jac", "config.toml")
+	return filepath.Join(dir, "omadive", "config.toml")
 }
 
 func TestSettingsCoverConfig(t *testing.T) {

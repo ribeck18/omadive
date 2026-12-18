@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=JAC
+Name=Omadive
 GenericName=Voice computer-use agent
 Comment=Control your computer by voice
-Exec=jac start
-Icon=jac
+Exec=omadive start
+Icon=omadive
 Terminal=false
 Categories=Utility;
 Keywords=voice;agent;assistant;speech;computer-use;

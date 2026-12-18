@@ -1,6 +1,6 @@
 import QtQuick
 
-// Gives a component the plugin's one JAC connection. The service owns it; a
+// Gives a component the plugin's one Omadive connection. The service owns it; a
 // bar widget or panel finds the service through its scoped shell. Until that
 // resolves, or where there is no shell at all (the look tool, offscreen tests),
 // a client of its own keeps the component working.
@@ -9,7 +9,7 @@ Item {
 
   property var shell: null
   property var service: null
-  property string serviceId: "jac.panel"
+  property string serviceId: "omadive.panel"
 
   property var _resolved: null
   readonly property var _svc: service || _resolved
@@ -31,7 +31,7 @@ Item {
     onTriggered: link.resolve()
   }
 
-  JacClient {
+  OmadiveClient {
     id: local
     autoConnect: !link._svc
   }

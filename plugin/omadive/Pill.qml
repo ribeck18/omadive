@@ -5,7 +5,7 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 
-// JAC's floating companion. At rest it is a small smiley pill on the focused
+// Omadive's floating companion. At rest it is a small smiley pill on the focused
 // monitor; while the agent drives it turns into a glowing orb (the "fairy")
 // that flies to each point the agent moves to and trails sparkles behind it.
 // The daemon hides the real cursor in drive mode, so the orb is the cursor.
@@ -18,14 +18,14 @@ import qs.Commons as Commons
 Item {
   id: root
 
-  // The JacClient.
+  // The OmadiveClient.
   property var client: null
 
   // ---- what the daemon says ------------------------------------------------
   readonly property bool online: client !== null && client.connected
   readonly property bool shown: online && client.pillEnabled
-  readonly property string jacState: client ? client.state : "idle"
-  readonly property bool working: jacState === "thinking" || jacState === "acting"
+  readonly property string omadiveState: client ? client.state : "idle"
+  readonly property bool working: omadiveState === "thinking" || omadiveState === "acting"
   readonly property string position: client ? client.pillPosition : "bottom-center"
 
   readonly property color accent: Commons.Color.accent
@@ -50,9 +50,9 @@ Item {
   readonly property string look: {
     if (errorLook) return "error"
     if (happyLook) return "happy"
-    if (jacState === "listening") return "listening"
-    if (jacState === "transcribing" || jacState === "thinking") return "thinking"
-    if (client && client.alwaysOn && client.hearing && jacState === "idle") return "hearing"
+    if (omadiveState === "listening") return "listening"
+    if (omadiveState === "transcribing" || omadiveState === "thinking") return "thinking"
+    if (client && client.alwaysOn && client.hearing && omadiveState === "idle") return "hearing"
     return "idle"
   }
   readonly property real level: client ? client.level : 0
@@ -325,13 +325,13 @@ Item {
   }
 
   property string _prevState: "idle"
-  onJacStateChanged: {
+  onOmadiveStateChanged: {
     var prev = _prevState
-    _prevState = jacState
-    if (jacState === "idle" || jacState === "error") {
+    _prevState = omadiveState
+    if (omadiveState === "idle" || omadiveState === "error") {
       var wasDriving = drive
       endDrive()
-      if (jacState === "error") {
+      if (omadiveState === "error") {
         // Wait for the orb to be a pill again before it frowns.
         if (wasDriving) errorDelay.restart()
         else { shake(); errorLook = true; errorTimer.restart() }
@@ -347,7 +347,7 @@ Item {
       happyLook = false
       happyTimer.stop()
       happyDelay.stop()
-      if (jacState === "listening" || jacState === "transcribing") replyPending = false
+      if (omadiveState === "listening" || omadiveState === "transcribing") replyPending = false
     }
   }
   onShownChanged: {
@@ -420,7 +420,7 @@ Item {
       mask: Region {}
       WlrLayershell.layer: WlrLayer.Overlay
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-      WlrLayershell.namespace: "jac-pill"
+      WlrLayershell.namespace: "omadive-pill"
 
       // Hidden together with the daemon or the setting.
       Item {

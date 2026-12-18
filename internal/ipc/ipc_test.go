@@ -9,7 +9,7 @@ import (
 
 func TestCallAndSubscribe(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "c.sock")
-	t.Setenv("JAC_SOCKET", sock)
+	t.Setenv("OMADIVE_SOCKET", sock)
 	srv, err := Listen(sock, func(r Request) Reply {
 		if r.Cmd == "ping" {
 			return Reply{OK: true, Version: "test"}

@@ -8,9 +8,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/ribeck18/jac/internal/ipc"
-	"github.com/ribeck18/jac/internal/llm"
-	"github.com/ribeck18/jac/internal/screen"
+	"github.com/ribeck18/omadive/internal/ipc"
+	"github.com/ribeck18/omadive/internal/llm"
+	"github.com/ribeck18/omadive/internal/screen"
 )
 
 // Always-on: every phrase the mic hears is judged by a decision model

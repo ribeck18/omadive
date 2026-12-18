@@ -1,4 +1,4 @@
-module github.com/ribeck18/jac
+module github.com/ribeck18/omadive
 
 go 1.27.4
 

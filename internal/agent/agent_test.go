@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ribeck18/jac/internal/hypr"
-	"github.com/ribeck18/jac/internal/input"
-	"github.com/ribeck18/jac/internal/llm"
-	"github.com/ribeck18/jac/internal/screen"
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/input"
+	"github.com/ribeck18/omadive/internal/llm"
+	"github.com/ribeck18/omadive/internal/screen"
 )
 
 func TestSplitArgs(t *testing.T) {

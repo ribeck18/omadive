@@ -16,11 +16,11 @@ import (
 )
 
 func modelsDir() string {
-	if d := os.Getenv("JAC_MODELS_DIR"); d != "" {
+	if d := os.Getenv("OMADIVE_MODELS_DIR"); d != "" {
 		return d
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local/share/jac/models")
+	return filepath.Join(home, ".local/share/omadive/models")
 }
 
 // readWav reads a 16-bit PCM mono WAV into float32 samples.
@@ -64,7 +64,7 @@ var (
 func testEngine(t *testing.T) *Engine {
 	t.Helper()
 	if !ModelsPresent(modelsDir()) {
-		t.Skip("voice models not present; run TestEnsureModels with JAC_TEST_DOWNLOAD=1")
+		t.Skip("voice models not present; run TestEnsureModels with OMADIVE_TEST_DOWNLOAD=1")
 	}
 	engOnce.Do(func() {
 		eng, engErr = New(Config{ModelsDir: modelsDir(), WakeWord: "benson", WakeEnabled: true})
@@ -79,8 +79,8 @@ func testEngine(t *testing.T) *Engine {
 func TestEnsureModels(t *testing.T) {
 	dir := modelsDir()
 	if !ModelsPresent(dir) {
-		if os.Getenv("JAC_TEST_DOWNLOAD") != "1" {
-			t.Skip("models absent; set JAC_TEST_DOWNLOAD=1 to download (~500 MB)")
+		if os.Getenv("OMADIVE_TEST_DOWNLOAD") != "1" {
+			t.Skip("models absent; set OMADIVE_TEST_DOWNLOAD=1 to download (~500 MB)")
 		}
 		last := map[string]int{}
 		err := EnsureModels(context.Background(), dir, func(name string, done, total int64) {
@@ -174,9 +174,9 @@ func TestKWSArchiveKeywords(t *testing.T) {
 
 func ttsSamples(t *testing.T, text string) []float32 {
 	t.Helper()
-	dir := os.Getenv("JAC_TEST_TTS")
+	dir := os.Getenv("OMADIVE_TEST_TTS")
 	if dir == "" {
-		t.Skip("set JAC_TEST_TTS to an extracted vits-piper-en_US-amy-low(-int8) dir to run TTS tests")
+		t.Skip("set OMADIVE_TEST_TTS to an extracted vits-piper-en_US-amy-low(-int8) dir to run TTS tests")
 	}
 	cfg := sherpa.OfflineTtsConfig{}
 	cfg.Model.Vits = sherpa.OfflineTtsVitsModelConfig{

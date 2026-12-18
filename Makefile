@@ -1,10 +1,10 @@
 VERSION ?= 0.1.0
-DIST    := packaging/jac-$(VERSION).tar.gz
+DIST    := packaging/omadive-$(VERSION).tar.gz
 
 .PHONY: build dist pkg clean
 
 build:
-	CGO_ENABLED=1 go build -trimpath -buildmode=pie -o jac ./cmd/jac
+	CGO_ENABLED=1 go build -trimpath -buildmode=pie -o omadive ./cmd/omadive
 
 # Source tarball for packaging/PKGBUILD. Takes the working tree (tracked and
 # untracked files that .gitignore doesn't exclude), so uncommitted changes are
@@ -13,14 +13,14 @@ dist:
 	@set -e; \
 	git ls-files -z --cached --others --exclude-standard \
 	  | tr '\0' '\n' \
-	  | grep -v -E '^packaging/(src|pkg|gopath)/|^packaging/.*\.(tar\.gz|tar\.zst|log)$$|^jac$$' \
+	  | grep -v -E '^packaging/(src|pkg|gopath)/|^packaging/.*\.(tar\.gz|tar\.zst|log)$$|^omadive$$' \
 	  | while IFS= read -r f; do [ -e "$$f" ] && printf '%s\n' "$$f"; done \
-	  | tar -czf $(DIST) --transform 's,^,jac-$(VERSION)/,' -T -; \
+	  | tar -czf $(DIST) --transform 's,^,omadive-$(VERSION)/,' -T -; \
 	echo "wrote $(DIST)"
 
 pkg: dist
 	cd packaging && makepkg -f
 
 clean:
-	rm -f jac packaging/jac-*.tar.gz
+	rm -f omadive packaging/omadive-*.tar.gz
 	rm -rf packaging/src packaging/pkg packaging/gopath

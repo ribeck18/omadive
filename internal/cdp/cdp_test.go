@@ -225,9 +225,9 @@ func TestChromeEndToEnd(t *testing.T) {
 				t.Fatalf("elements not ordered top to bottom: %+v", els)
 			}
 		}
-		n, err := c.Eval(ctx, tab.ID, `document.querySelectorAll('[data-jac-idx]').length`)
+		n, err := c.Eval(ctx, tab.ID, `document.querySelectorAll('[data-omadive-idx]').length`)
 		if err != nil || n != fmt.Sprint(len(els)) {
-			t.Fatalf("data-jac-idx count = %s (err %v), want %d", n, err, len(els))
+			t.Fatalf("data-omadive-idx count = %s (err %v), want %d", n, err, len(els))
 		}
 		limited, err := c.Elements(ctx, tab.ID, 2)
 		if err != nil || len(limited) != 2 {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for `jac daemon`, to drive the Omarchy plugin without the real one.
+"""A stand-in for `omadive daemon`, to drive the Omarchy plugin without the real one.
 
 Serves docs/PROTOCOL.md (v1) on a unix socket and loops through a scripted
 session: listening (with microphone levels at 20 Hz), transcribing, thinking,
@@ -8,8 +8,8 @@ then an error. Before each task, always-on "hearing" is shown. `ask`, `stop`,
 `wake` and `always_on` commands are honoured.
 
     python3 fake-daemon.py                       # socket in a temp dir, path printed
-    JAC_SOCKET=/tmp/jac-fake.sock python3 fake-daemon.py
-    JAC_SOCKET=/tmp/jac-fake.sock quickshell ... # start the shell with the same variable
+    OMADIVE_SOCKET=/tmp/omadive-fake.sock python3 fake-daemon.py
+    OMADIVE_SOCKET=/tmp/omadive-fake.sock quickshell ... # start the shell with the same variable
 
 Flags: --state idle|listening|transcribing|thinking|acting|error   hold one state
        --no-loop                                                   stay idle until `ask`
@@ -20,7 +20,7 @@ Flags: --state idle|listening|transcribing|thinking|acting|error   hold one stat
 import argparse, json, math, os, re, socket, socketserver, sys, tempfile, threading, time
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--socket", default=os.environ.get("JAC_SOCKET", ""))
+parser.add_argument("--socket", default=os.environ.get("OMADIVE_SOCKET", ""))
 parser.add_argument("--state", default="", help="hold this state instead of looping")
 parser.add_argument("--no-loop", action="store_true")
 parser.add_argument("--screen", default="2560x1440+0+0")
@@ -32,7 +32,7 @@ args = parser.parse_args()
 
 path = args.socket
 if not path:
-    path = os.path.join(tempfile.mkdtemp(prefix="jac-fake-"), "control.sock")
+    path = os.path.join(tempfile.mkdtemp(prefix="omadive-fake-"), "control.sock")
 if os.path.exists(path):
     os.unlink(path)
 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -239,7 +239,7 @@ def main_loop():
 
 server = Server(path, Handler)
 os.chmod(path, 0o600)
-print("JAC_SOCKET=" + path, flush=True)
+print("OMADIVE_SOCKET=" + path, flush=True)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
     main_loop()

@@ -6,7 +6,7 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Typed command bar. Summoned from a Hyprland bind with
-//   omarchy-shell shell toggle jac.panel
+//   omarchy-shell shell toggle omadive.panel
 // Enter sends {"v":1,"cmd":"ask","text":...} to the daemon, Esc closes.
 Item {
   id: root
@@ -26,7 +26,7 @@ Item {
     shell: root.shell
     service: root.service
   }
-  readonly property var jac: link.client
+  readonly property var omadive: link.client
 
   readonly property color background: Commons.Color.menu.background
   readonly property color foreground: Commons.Color.menu.text
@@ -44,7 +44,7 @@ Item {
   function dismiss() {
     root.opened = false
     if (root.shell && typeof root.shell.hide === "function")
-      root.shell.hide((root.manifest && root.manifest.id) || "jac.panel")
+      root.shell.hide((root.manifest && root.manifest.id) || "omadive.panel")
   }
 
   function toggle() {
@@ -55,15 +55,15 @@ Item {
   function submit() {
     var text = input.text.trim()
     if (text === "") return
-    if (!root.jac.connected) return
-    root.jac.ask(text)
+    if (!root.omadive.connected) return
+    root.omadive.ask(text)
     root.dismiss()
   }
 
   OverlayWindow {
     id: panel
     shown: root.opened
-    WlrLayershell.namespace: "jac-command-bar"
+    WlrLayershell.namespace: "omadive-command-bar"
 
     Rectangle {
       anchors.fill: parent
@@ -140,7 +140,7 @@ Item {
         Row {
           width: parent.width
           spacing: Style.space(8)
-          visible: !root.jac.connected
+          visible: !root.omadive.connected
 
           Text {
             textFormat: Text.PlainText
@@ -154,15 +154,15 @@ Item {
             text: strings.t("bar.start")
             bordered: true
             foreground: root.foreground
-            onClicked: root.jac.startDaemon()
+            onClicked: root.omadive.startDaemon()
           }
         }
 
         Text {
           textFormat: Text.PlainText
           width: parent.width
-          visible: root.jac.connected
-          text: root.jac.state !== "idle" && root.jac.transcript !== "" ? root.jac.transcript : strings.t("bar.hint")
+          visible: root.omadive.connected
+          text: root.omadive.state !== "idle" && root.omadive.transcript !== "" ? root.omadive.transcript : strings.t("bar.hint")
           color: root.foreground
           opacity: 0.5
           elide: Text.ElideRight

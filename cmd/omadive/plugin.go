@@ -12,23 +12,23 @@ import (
 	"strings"
 )
 
-// pluginID and pluginDir must match plugin/jac/manifest.json.
-const pluginID = "jac.panel"
+// pluginID and pluginDir must match plugin/omadive/manifest.json.
+const pluginID = "omadive.panel"
 
 // pluginSource finds the plugin shipped with the package, or the repo copy
 // when running from a checkout.
 func pluginSource() (string, error) {
-	cands := []string{"/usr/share/jac/omarchy-plugin/jac.panel"}
+	cands := []string{"/usr/share/omadive/omarchy-plugin/omadive.panel"}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
-		cands = append(cands, filepath.Join(dir, "..", "plugin", "jac"), filepath.Join(dir, "..", "..", "plugin", "jac"))
+		cands = append(cands, filepath.Join(dir, "..", "plugin", "omadive"), filepath.Join(dir, "..", "..", "plugin", "omadive"))
 	}
 	for _, c := range cands {
 		if _, err := os.Stat(filepath.Join(c, "manifest.json")); err == nil {
 			return filepath.Clean(c), nil
 		}
 	}
-	return "", errors.New("plugin files not found (expected /usr/share/jac/omarchy-plugin/jac.panel)")
+	return "", errors.New("plugin files not found (expected /usr/share/omadive/omarchy-plugin/omadive.panel)")
 }
 
 func pluginInstall() error {
@@ -93,7 +93,7 @@ func pluginUninstall() error {
 	}
 	if fi, err := os.Lstat(dst); err == nil {
 		if fi.Mode()&os.ModeSymlink == 0 {
-			return fmt.Errorf("%s is not a link JAC created; leaving it alone", dst)
+			return fmt.Errorf("%s is not a link Omadive created; leaving it alone", dst)
 		}
 		if err := os.Remove(dst); err != nil {
 			return err
@@ -123,7 +123,7 @@ func pluginHash(dir string) string {
 }
 
 // refreshShellPlugin restarts the Omarchy shell when the installed plugin
-// changed since JAC last started. The shell keeps a plugin's service alive
+// changed since Omadive last started. The shell keeps a plugin's service alive
 // across reloads and caches its compiled QML, so after a package update
 // only a restart loads the new code. Nothing happens on an ordinary start.
 func refreshShellPlugin() {
@@ -141,7 +141,7 @@ func refreshShellPlugin() {
 	if err != nil || strings.TrimSpace(string(prev)) == sum {
 		return // first run records the current files; unchanged means loaded
 	}
-	fmt.Println("JAC's bar plugin was updated; restarting the Omarchy shell to load it")
+	fmt.Println("Omadive's bar plugin was updated; restarting the Omarchy shell to load it")
 	if out, err := exec.Command("omarchy", "restart", "shell").CombinedOutput(); err != nil {
 		fmt.Println("  omarchy restart shell:", strings.TrimSpace(string(out)))
 	}

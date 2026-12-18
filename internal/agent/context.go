@@ -9,16 +9,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ribeck18/jac/internal/hypr"
+	"github.com/ribeck18/omadive/internal/hypr"
 )
 
 // Cheatsheet renders the user's live Hyprland binds (whatever they have set,
-// not Omarchy's defaults). JAC's own binds and mouse binds are left out.
+// not Omarchy's defaults). Omadive's own binds and mouse binds are left out.
 func Cheatsheet(binds []hypr.Bind) string {
 	seen := map[string]bool{}
 	var lines []string
 	for _, b := range binds {
-		if b.Mouse || b.Release || strings.HasPrefix(b.Description, "JAC") {
+		if b.Mouse || b.Release || strings.HasPrefix(b.Description, "Omadive") {
 			continue
 		}
 		if strings.HasPrefix(strings.ToLower(b.Key), "mouse") {

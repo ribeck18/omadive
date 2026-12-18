@@ -1,4 +1,4 @@
-// Package config loads ~/.config/jac/config.toml and finds the OpenRouter key.
+// Package config loads ~/.config/omadive/config.toml and finds the OpenRouter key.
 package config
 
 import (
@@ -76,7 +76,7 @@ func Default() Config {
 		GateModel:       "typesafe/jev-1.16",
 		GateThreshold:   0.6,
 		ASRThreads:      4,
-		ModelsDir:       filepath.Join(dataHome(home), "jac", "models"),
+		ModelsDir:       filepath.Join(dataHome(home), "omadive", "models"),
 		ShotWidth:       1280,
 		ShotHeight:      800,
 		ShotQuality:     70,
@@ -84,7 +84,7 @@ func Default() Config {
 		BindPushToTalk:  "SUPER + ALT + SPACE",
 		BindStop:        "SUPER + CTRL + ESCAPE",
 		BindCommandBar:  "SUPER + ALT + J",
-		CommandBarCmd:   "omarchy-shell shell toggle jac.panel",
+		CommandBarCmd:   "omarchy-shell shell toggle omadive.panel",
 		StopOnMouseMove: true,
 		CursorGlideMs:   110,
 		HideCursor:      true,
@@ -107,7 +107,7 @@ func Path() string {
 		home, _ := os.UserHomeDir()
 		dir = filepath.Join(home, ".config")
 	}
-	return filepath.Join(dir, "jac", "config.toml")
+	return filepath.Join(dir, "omadive", "config.toml")
 }
 
 // Load reads the config file over the defaults. A missing file is not an error.
@@ -150,7 +150,7 @@ func keyringLookup() string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "secret-tool", "lookup", "service", "jac", "key", "openrouter").Output()
+	out, err := exec.CommandContext(ctx, "secret-tool", "lookup", "service", "omadive", "key", "openrouter").Output()
 	if err != nil {
 		return ""
 	}
@@ -164,7 +164,7 @@ func StoreKey(key string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "secret-tool", "store", "--label=JAC OpenRouter API key", "service", "jac", "key", "openrouter")
+	cmd := exec.CommandContext(ctx, "secret-tool", "store", "--label=Omadive OpenRouter API key", "service", "omadive", "key", "openrouter")
 	cmd.Stdin = strings.NewReader(key)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

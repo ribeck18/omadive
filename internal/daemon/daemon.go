@@ -1,4 +1,4 @@
-// Package daemon wires JAC together: voice in, agent loop, desktop hands,
+// Package daemon wires Omadive together: voice in, agent loop, desktop hands,
 // and the control socket the CLI and the Omarchy plugin talk to.
 package daemon
 
@@ -15,20 +15,20 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ribeck18/jac/internal/agent"
-	"github.com/ribeck18/jac/internal/cdp"
-	"github.com/ribeck18/jac/internal/config"
-	"github.com/ribeck18/jac/internal/hypr"
-	"github.com/ribeck18/jac/internal/input"
-	"github.com/ribeck18/jac/internal/ipc"
-	"github.com/ribeck18/jac/internal/llm"
-	"github.com/ribeck18/jac/internal/screen"
-	"github.com/ribeck18/jac/internal/voice"
+	"github.com/ribeck18/omadive/internal/agent"
+	"github.com/ribeck18/omadive/internal/cdp"
+	"github.com/ribeck18/omadive/internal/config"
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/input"
+	"github.com/ribeck18/omadive/internal/ipc"
+	"github.com/ribeck18/omadive/internal/llm"
+	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/voice"
 )
 
 const Version = "0.1.0"
 
-// Daemon is the long-lived JAC process.
+// Daemon is the long-lived Omadive process.
 type Daemon struct {
 	cfg    config.Config
 	exe    string
@@ -74,7 +74,7 @@ func Run(ctx context.Context) error {
 	d.shotOpts = screen.Options{MaxWidth: cfg.ShotWidth, MaxHeight: cfg.ShotHeight, Quality: cfg.ShotQuality}
 
 	if d.hypr, err = hypr.New(); err != nil {
-		return fmt.Errorf("JAC needs a running Hyprland session: %w", err)
+		return fmt.Errorf("Omadive needs a running Hyprland session: %w", err)
 	}
 	d.glide = &glidePointer{d: d, h: d.hypr}
 
@@ -84,7 +84,7 @@ func Run(ctx context.Context) error {
 	}
 	defer d.server.Close()
 	d.repairCursor()
-	log.Printf("jac %s listening on %s", Version, ipc.SocketPath())
+	log.Printf("omadive %s listening on %s", Version, ipc.SocketPath())
 
 	t0 := time.Now()
 	var wg sync.WaitGroup
@@ -120,7 +120,7 @@ func Run(ctx context.Context) error {
 	key := cfg.ResolveAPIKey()
 	d.llm = llm.New(cfg.BaseURL, key)
 	if key == "" {
-		d.fail("no OpenRouter API key: run `jac setup`")
+		d.fail("no OpenRouter API key: run `omadive setup`")
 	} else {
 		go d.warmLLM(ctx)
 	}
@@ -246,11 +246,11 @@ func (d *Daemon) refreshReady() {
 	})
 }
 
-// setupHint explains what is missing, or "" when JAC is ready.
+// setupHint explains what is missing, or "" when Omadive is ready.
 func (d *Daemon) setupHint() string {
 	switch {
 	case d.llm == nil || d.llm.Key == "":
-		return "no OpenRouter API key: run `jac setup`"
+		return "no OpenRouter API key: run `omadive setup`"
 	case d.dev == nil:
 		return "no keyboard/mouse access: /dev/uinput is not writable"
 	}
@@ -323,7 +323,7 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 
 func (d *Daemon) startVoice(ctx context.Context) {
 	if !voice.ModelsPresent(d.cfg.ModelsDir) {
-		d.fail("speech models missing: run `jac setup` (typed commands still work)")
+		d.fail("speech models missing: run `omadive setup` (typed commands still work)")
 		return
 	}
 	t0 := time.Now()
@@ -614,7 +614,7 @@ func friendly(err error) string {
 	if errors.As(err, &ae) {
 		switch ae.Status {
 		case 401, 403:
-			return "OpenRouter rejected the API key: run `jac setup`"
+			return "OpenRouter rejected the API key: run `omadive setup`"
 		case 402:
 			return "OpenRouter says the account is out of credits"
 		case 429:
@@ -643,7 +643,7 @@ func (d *Daemon) warmLLM(ctx context.Context) {
 	if err != nil {
 		var ae *llm.APIError
 		if errors.As(err, &ae) && (ae.Status == 401 || ae.Status == 403) {
-			d.fail("OpenRouter rejected the API key: run `jac setup`")
+			d.fail("OpenRouter rejected the API key: run `omadive setup`")
 		} else {
 			log.Printf("openrouter warmup: %v", err)
 		}
@@ -654,7 +654,7 @@ func (d *Daemon) warmLLM(ctx context.Context) {
 }
 
 // keepCacheWarm primes the prompt cache (system prompt + tools) at startup
-// and keeps it alive while JAC is in active use, so the first request of a
+// and keeps it alive while Omadive is in active use, so the first request of a
 // task reads the long prefix from cache instead of re-processing it.
 func (d *Daemon) keepCacheWarm(ctx context.Context) {
 	prime := func() {
@@ -692,7 +692,7 @@ func luaString(s string) string {
 func (d *Daemon) bindLua() string {
 	exe := d.exe
 	if exe == "" {
-		exe = "jac"
+		exe = "omadive"
 	}
 	q := func(args string) string { return luaString("'" + exe + "' " + args) }
 	var sb strings.Builder
@@ -705,13 +705,13 @@ func (d *Daemon) bindLua() string {
 	unbind(d.cfg.BindStop)
 	unbind(d.cfg.BindCommandBar)
 	if k := d.cfg.BindPushToTalk; k != "" {
-		fmt.Fprintf(&sb, "o.bind_hold(%s, %s, %s, %s, %s) ", luaString(k), luaString("JAC: talk (hold)"), q("ptt start"), luaString("JAC: stop talking"), q("ptt stop"))
+		fmt.Fprintf(&sb, "o.bind_hold(%s, %s, %s, %s, %s) ", luaString(k), luaString("Omadive: talk (hold)"), q("ptt start"), luaString("Omadive: stop talking"), q("ptt stop"))
 	}
 	if k := d.cfg.BindStop; k != "" {
-		fmt.Fprintf(&sb, "o.bind(%s, %s, %s) ", luaString(k), luaString("JAC: stop"), q("stop"))
+		fmt.Fprintf(&sb, "o.bind(%s, %s, %s) ", luaString(k), luaString("Omadive: stop"), q("stop"))
 	}
 	if k := d.cfg.BindCommandBar; k != "" && d.cfg.CommandBarCmd != "" {
-		fmt.Fprintf(&sb, "o.bind(%s, %s, %s) ", luaString(k), luaString("JAC: command bar"), luaString(d.cfg.CommandBarCmd))
+		fmt.Fprintf(&sb, "o.bind(%s, %s, %s) ", luaString(k), luaString("Omadive: command bar"), luaString(d.cfg.CommandBarCmd))
 	}
 	return sb.String()
 }

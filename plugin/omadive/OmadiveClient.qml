@@ -2,20 +2,20 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// Speaks the JAC control protocol (docs/PROTOCOL.md): one long-lived
+// Speaks the Omadive control protocol (docs/PROTOCOL.md): one long-lived
 // subscription socket that the daemon pushes NDJSON events down, plus a
 // short-lived socket per command. Reconnects with backoff while the daemon is
 // not running, so nothing here polls a running daemon.
 Item {
   id: root
 
-  // JAC_SOCKET overrides the path, so the plugin can be driven by
+  // OMADIVE_SOCKET overrides the path, so the plugin can be driven by
   // tools/fake-daemon.py.
   readonly property string socketPath: {
-    var override = Quickshell.env("JAC_SOCKET")
+    var override = Quickshell.env("OMADIVE_SOCKET")
     if (override) return override
     var runtime = Quickshell.env("XDG_RUNTIME_DIR") || ("/run/user/" + Quickshell.env("UID"))
-    return runtime + "/jac/control.sock"
+    return runtime + "/omadive/control.sock"
   }
 
   // Connected and subscribed.
@@ -75,7 +75,7 @@ Item {
   function ask(text) { send({ cmd: "ask", text: String(text) }) }
   function setWake(enabled) { send({ cmd: "wake", enabled: enabled === true }) }
   function setAlwaysOn(enabled) { send({ cmd: "always_on", enabled: enabled === true }) }
-  function startDaemon() { Quickshell.execDetached(["jac", "start"]) }
+  function startDaemon() { Quickshell.execDetached(["omadive", "start"]) }
 
   function applyStatus(s) {
     if (!s) return

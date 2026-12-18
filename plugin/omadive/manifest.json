@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "id": "jac.panel",
-  "name": "JAC",
+  "id": "omadive.panel",
+  "name": "Omadive",
   "version": "0.1.0",
   "author": "Riley Beck",
   "license": "MIT",
@@ -14,8 +14,8 @@
     "overlay": "CommandBar.qml"
   },
   "barWidget": {
-    "displayName": "JAC",
-    "description": "JAC state, last transcript and reply, wake word switch and Stop.",
+    "displayName": "Omadive",
+    "description": "Omadive state, last transcript and reply, wake word switch and Stop.",
     "category": "Status",
     "allowMultiple": false,
     "defaultSection": "right"

@@ -1,0 +1,19 @@
+[Unit]
+Description=Omadive voice computer-use agent
+Documentation=https://github.com/ribeck18/omadive
+After=graphical-session.target pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/omadive daemon
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10
+UMask=0077
+
+# Not enabled by default: start Omadive from the app launcher (`omadive start`).
+# `systemctl --user enable omadive.service` opts in to launching at login.
+[Install]
+WantedBy=graphical-session.target

@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ribeck18/jac/internal/config"
-	"github.com/ribeck18/jac/internal/hypr"
-	"github.com/ribeck18/jac/internal/ipc"
-	"github.com/ribeck18/jac/internal/llm"
+	"github.com/ribeck18/omadive/internal/config"
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/ipc"
+	"github.com/ribeck18/omadive/internal/llm"
 )
 
 func TestWorthJudging(t *testing.T) {
@@ -25,8 +25,8 @@ func TestWorthJudging(t *testing.T) {
 
 // TestGateLive asks the real decision model about phrases (costs ~$0.0001).
 func TestGateLive(t *testing.T) {
-	if os.Getenv("JAC_LIVE_GATE") != "1" {
-		t.Skip("set JAC_LIVE_GATE=1 to call the OpenRouter decision model")
+	if os.Getenv("OMADIVE_LIVE_GATE") != "1" {
+		t.Skip("set OMADIVE_LIVE_GATE=1 to call the OpenRouter decision model")
 	}
 	cfg := config.Default()
 	key := cfg.ResolveAPIKey()

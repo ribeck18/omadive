@@ -5,7 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 
 // Drive-mode border: a thin glowing frame on every monitor's edge, shown while
-// JAC has control. Click-through, never takes the keyboard, and at most 6 px
+// Omadive has control. Click-through, never takes the keyboard, and at most 6 px
 // deep so the screenshots the agent takes of the screen stay readable.
 Item {
   id: root
@@ -53,7 +53,7 @@ Item {
       mask: Region {}
       WlrLayershell.layer: WlrLayer.Overlay
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-      WlrLayershell.namespace: "jac-glow"
+      WlrLayershell.namespace: "omadive-glow"
 
       Item {
         id: fade

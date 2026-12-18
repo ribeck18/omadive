@@ -1,11 +1,11 @@
-# JAC — Just Another Computer-use
+# Omadive
 
 A fast voice computer-use agent for [Omarchy](https://omarchy.org) (Hyprland).
-Hold a key or say **"Benson, …"** and JAC drives your real keyboard and mouse
+Hold a key or say **"Benson, …"** and Omadive drives your real keyboard and mouse
 like you would: your own Hyprland keybinds, Omarchy commands, apps, and Chrome
 DevTools when a Chromium browser is open. Replies are text on screen only.
 
-JAC is a Go rewrite of the macOS app Benson for Linux, with speed as the goal.
+Omadive is a Go rewrite of the macOS app Benson for Linux, with speed as the goal.
 
 ## How it works
 
@@ -13,7 +13,7 @@ JAC is a Go rewrite of the macOS app Benson for Linux, with speed as the goal.
 mic (pw-record, always warm) ──► Parakeet TDT 0.6B v2 on CPU ──► text
          └► "Benson" keyword spotter + Silero VAD                │
                                                                  ▼
-Hyprland bind (hold) ─► jac ptt start/stop ─► daemon ◄── jac ask / command bar
+Hyprland bind (hold) ─► omadive ptt start/stop ─► daemon ◄── omadive ask / command bar
                                                 │
            screenshot (grim, taken during STT) ─┤
                                                 ▼
@@ -26,9 +26,9 @@ Hyprland bind (hold) ─► jac ptt start/stop ─► daemon ◄── jac ask /
                    via the control socket          reply card, command bar)
 ```
 
-What you see: a small smiling pill floats on screen while JAC runs. It perks
+What you see: a small smiling pill floats on screen while Omadive runs. It perks
 up when it hears you, listens with sound waves while you talk, glances around
-while it thinks, and hops with every action. When JAC drives the mouse, the
+while it thinks, and hops with every action. When Omadive drives the mouse, the
 pill turns into a glowing orb that *is* the cursor, leaving a comet trail like
 a fairy. The bar widget shows the same state, with a popup for the wake word,
 always-on, and stop.
@@ -58,48 +58,48 @@ What makes it fast:
 make dist && cd packaging && makepkg -si
 ```
 
-Then open **JAC** from the app launcher (or run `jac start`). The first start
-runs `jac setup`, which:
+Then open **Omadive** from the app launcher (or run `omadive start`). The first start
+runs `omadive setup`, which:
 
 1. asks for an [OpenRouter key](https://openrouter.ai/keys), checks it, and
-   stores it in your keyring (`secret-tool`), or in `~/.config/jac/config.toml`;
-2. downloads the speech models (about 650 MB, once) to `~/.local/share/jac/models`;
+   stores it in your keyring (`secret-tool`), or in `~/.config/omadive/config.toml`;
+2. downloads the speech models (about 650 MB, once) to `~/.local/share/omadive/models`;
 3. checks `/dev/uinput` access (the package ships a udev rule; log out and back
    in once if it fails);
 4. links and enables the bar plugin.
 
-JAC does not start at login. Run `jac start` after a reboot, or opt in with
-`systemctl --user enable jac.service`.
+Omadive does not start at login. Run `omadive start` after a reboot, or opt in with
+`systemctl --user enable omadive.service`.
 
 ## Use
 
 | | |
 |---|---|
 | **Super + Alt + Space** (hold) | push-to-talk |
-| **"Benson, …"** | wake word (toggle with `jac wake` or the bar popup) |
-| **Always-on** | `always_on = true` or `jac always-on on`: just say what you want. Each phrase is judged by a decision model on OpenRouter (`typesafe/jev-1.16`, ~150 ms, ~$0.00001); chatter, calls, and media audio are ignored. `jac watch` shows each judgement. |
+| **"Benson, …"** | wake word (toggle with `omadive wake` or the bar popup) |
+| **Always-on** | `always_on = true` or `omadive always-on on`: just say what you want. Each phrase is judged by a decision model on OpenRouter (`typesafe/jev-1.16`, ~150 ms, ~$0.00001); chatter, calls, and media audio are ignored. `omadive watch` shows each judgement. |
 | **Super + Alt + J** | typed command bar |
 | **Super + Ctrl + Escape**, or move the mouse | stop immediately |
 
-The keybinds are registered at runtime through Hyprland's IPC. JAC never edits
-your Hyprland config. Change them in `~/.config/jac/config.toml`.
+The keybinds are registered at runtime through Hyprland's IPC. Omadive never edits
+your Hyprland config. Change them in `~/.config/omadive/config.toml`.
 
-CLI: `jac ask <text>`, `jac stop`, `jac status`, `jac watch` (live event
-stream), `jac binds` (the cheat sheet the agent sees), `jac quit`. See `jac help`.
+CLI: `omadive ask <text>`, `omadive stop`, `omadive status`, `omadive watch` (live event
+stream), `omadive binds` (the cheat sheet the agent sees), `omadive quit`. See `omadive help`.
 
 ### Faster browser control
 
-With a Chromium-based browser started with `--remote-debugging-port=9222`, JAC
+With a Chromium-based browser started with `--remote-debugging-port=9222`, Omadive
 opens URLs, reads page elements, clicks, and types through DevTools instead of
 pixels. On Omarchy, add the flag to `~/.config/chromium-flags.conf`.
 
 ## Configuration
 
-`~/.config/jac/config.toml` lists every setting with a short description and
+`~/.config/omadive/config.toml` lists every setting with a short description and
 its default, commented out. Uncomment a line to change it; lines left commented
-follow JAC's defaults, including better defaults in later versions. When an
-update adds settings, JAC appends them to the file (commented out) the next
-time it starts, and `jac config` does the same on demand and prints the path.
+follow Omadive's defaults, including better defaults in later versions. When an
+update adds settings, Omadive appends them to the file (commented out) the next
+time it starts, and `omadive config` does the same on demand and prints the path.
 
 The settings, with their defaults:
 
@@ -124,14 +124,14 @@ bind_stop         = "SUPER + CTRL + ESCAPE"
 bind_command_bar  = "SUPER + ALT + J"
 stop_on_mouse_move = true
 cursor_glide_ms    = 110                        # pointer glide for long moves; 0 = jump
-hide_cursor        = true                       # the fairy stands in for the cursor while JAC drives
+hide_cursor        = true                       # the fairy stands in for the cursor while Omadive drives
 pill_enabled       = true
 pill_color         = ""                         # "#rrggbb"; empty = Omarchy theme accent
 pill_position      = "bottom-center"            # bottom-left|bottom-right|top-center|top-left|top-right
 ```
 
-After editing, `jac config-reload` applies pill, gate, and cursor settings
-without a restart; other settings need `jac quit && jac start`.
+After editing, `omadive config-reload` applies pill, gate, and cursor settings
+without a restart; other settings need `omadive quit && omadive start`.
 
 The API key is looked up in `OPENROUTER_API_KEY`, then the keyring, then
 `api_key` in this file.
@@ -140,19 +140,19 @@ The API key is looked up in `OPENROUTER_API_KEY`, then the keyring, then
 
 ```bash
 go test ./...                                     # unit tests
-JAC_LIVE_INPUT=1 go test -run TestLiveDrive ./internal/agent   # types into a throwaway foot window
-JAC_TEST_TTS=1 go test ./internal/voice           # synthetic-speech tests (needs models)
+OMADIVE_LIVE_INPUT=1 go test -run TestLiveDrive ./internal/agent   # types into a throwaway foot window
+OMADIVE_TEST_TTS=1 go test ./internal/voice           # synthetic-speech tests (needs models)
 python3 tools/mock-openrouter.py 18777 /tmp/req.log   # fake provider for end-to-end runs
 ```
 
 Docs: [architecture](docs/ARCHITECTURE.md), [control protocol](docs/PROTOCOL.md),
-[bar plugin](plugin/jac/README.md).
+[bar plugin](plugin/omadive/README.md).
 
-Layout: `cmd/jac` (CLI and daemon entry), `internal/daemon` (wiring),
+Layout: `cmd/omadive` (CLI and daemon entry), `internal/daemon` (wiring),
 `internal/agent` (loop, prompt, actions, fast paths), `internal/llm`
 (OpenRouter streaming), `internal/voice`, `internal/hypr`, `internal/screen`,
 `internal/input`, `internal/cdp`, `internal/ipc`, `internal/config`,
-`plugin/jac` (Omarchy shell plugin), `packaging` (PKGBUILD).
+`plugin/omadive` (Omarchy shell plugin), `packaging` (PKGBUILD).
 
 ## License
 

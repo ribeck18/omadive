@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ribeck18/jac/internal/hypr"
+	"github.com/ribeck18/omadive/internal/hypr"
 )
 
 func TestParseCombo(t *testing.T) {
@@ -106,7 +106,7 @@ func TestSetupStructSize(t *testing.T) {
 }
 
 func TestDevicesListed(t *testing.T) {
-	if !devicesListed([]byte(`{"mice":[{"name":"jac-virtual-input"}]}`)) || devicesListed([]byte(`{"mice":[]}`)) {
+	if !devicesListed([]byte(`{"mice":[{"name":"omadive-virtual-input"}]}`)) || devicesListed([]byte(`{"mice":[]}`)) {
 		t.Error("devicesListed")
 	}
 }
@@ -125,7 +125,7 @@ func TestLiveDevice(t *testing.T) {
 		t.Skip(err)
 	}
 	pre, _ := c.Request("j/devices")
-	daemonDevice := devicesListed(pre) // a running JAC daemon owns one already
+	daemonDevice := devicesListed(pre) // a running Omadive daemon owns one already
 	st := time.Now()
 	d, err := Open()
 	if err != nil {

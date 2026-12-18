@@ -77,7 +77,7 @@ func (c *Client) Eval(ctx context.Context, id, js string) (string, error) {
 
 // Elements lists visible interactive elements in the tab, top to bottom,
 // capped at limit (default 150). It also stamps each returned element with
-// data-jac-idx=<Index>, so a later ClickElement or TypeInto uses the same
+// data-omadive-idx=<Index>, so a later ClickElement or TypeInto uses the same
 // numbering until the next Elements call.
 func (c *Client) Elements(ctx context.Context, id string, limit int) ([]Element, error) {
 	if limit <= 0 {
@@ -176,5 +176,5 @@ func (c *Client) TypeInto(ctx context.Context, id string, elem int, text string,
 }
 
 func selector(idx int) string {
-	return fmt.Sprintf(`[data-jac-idx="%d"]`, idx)
+	return fmt.Sprintf(`[data-omadive-idx="%d"]`, idx)
 }

@@ -1,4 +1,4 @@
-// Package voice implements JAC's ears: a warm microphone (pw-record),
+// Package voice implements Omadive's ears: a warm microphone (pw-record),
 // NVIDIA Parakeet TDT speech recognition on CPU via sherpa-onnx, a tiny
 // streaming keyword spotter for the wake word, and Silero VAD for finding
 // the end of a wake-word command.
@@ -52,7 +52,7 @@ const (
 	// Hearing: always-on speech started (Value 1) or ended without a phrase (Value 0).
 	Hearing
 	// Heard: an always-on phrase, transcribed. Value is 1 when it began with
-	// the wake word (already stripped from Text): the user addressed JAC.
+	// the wake word (already stripped from Text): the user addressed Omadive.
 	Heard
 )
 
@@ -137,7 +137,7 @@ func New(cfg Config) (*Engine, error) {
 	}
 	if cfg.ModelsDir == "" {
 		home, _ := os.UserHomeDir()
-		cfg.ModelsDir = filepath.Join(home, ".local/share/jac/models")
+		cfg.ModelsDir = filepath.Join(home, ".local/share/omadive/models")
 	}
 	if !ModelsPresent(cfg.ModelsDir) {
 		return nil, fmt.Errorf("voice models missing in %s (run EnsureModels)", cfg.ModelsDir)

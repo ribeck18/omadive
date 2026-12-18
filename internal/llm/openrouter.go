@@ -165,8 +165,8 @@ func New(baseURL, key string) *Client {
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Key:     key,
-		Referer: "https://github.com/ribeck18/jac",
-		Title:   "JAC",
+		Referer: "https://github.com/ribeck18/omadive",
+		Title:   "Omadive",
 		http:    &http.Client{Transport: tr},
 	}
 }

@@ -1,5 +1,5 @@
-// Package ipc implements JAC's control protocol: newline-delimited JSON over a
-// unix socket at $XDG_RUNTIME_DIR/jac/control.sock. See docs/PROTOCOL.md.
+// Package ipc implements Omadive's control protocol: newline-delimited JSON over a
+// unix socket at $XDG_RUNTIME_DIR/omadive/control.sock. See docs/PROTOCOL.md.
 package ipc
 
 import (
@@ -75,14 +75,14 @@ type Event struct {
 
 // SocketPath returns the control socket location.
 func SocketPath() string {
-	if p := os.Getenv("JAC_SOCKET"); p != "" {
+	if p := os.Getenv("OMADIVE_SOCKET"); p != "" {
 		return p
 	}
 	dir := os.Getenv("XDG_RUNTIME_DIR")
 	if dir == "" {
-		dir = filepath.Join(os.TempDir(), fmt.Sprintf("jac-%d", os.Getuid()))
+		dir = filepath.Join(os.TempDir(), fmt.Sprintf("omadive-%d", os.Getuid()))
 	}
-	return filepath.Join(dir, "jac", "control.sock")
+	return filepath.Join(dir, "omadive", "control.sock")
 }
 
 // Handler answers one request. It must be fast; long work runs asynchronously.
@@ -98,7 +98,7 @@ type Server struct {
 	subs map[chan []byte]struct{}
 }
 
-// Subscribers is the number of connected event subscribers (bar plugin, jac watch).
+// Subscribers is the number of connected event subscribers (bar plugin, omadive watch).
 func (s *Server) Subscribers() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,7 +112,7 @@ func Listen(path string, h Handler, snapshot func() Status) (*Server, error) {
 	}
 	if c, err := net.DialTimeout("unix", path, 200*time.Millisecond); err == nil {
 		c.Close()
-		return nil, errors.New("jac daemon already running")
+		return nil, errors.New("omadive daemon already running")
 	}
 	_ = os.Remove(path)
 	ln, err := net.Listen("unix", path)
@@ -227,7 +227,7 @@ func Call(ctx context.Context, req Request) (Reply, error) {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", SocketPath())
 	if err != nil {
-		return Reply{}, fmt.Errorf("jac daemon not running: %w", err)
+		return Reply{}, fmt.Errorf("omadive daemon not running: %w", err)
 	}
 	defer c.Close()
 	if dl, ok := ctx.Deadline(); ok {
@@ -256,7 +256,7 @@ func Subscribe(ctx context.Context, fn func(Event)) error {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", SocketPath())
 	if err != nil {
-		return fmt.Errorf("jac daemon not running: %w", err)
+		return fmt.Errorf("omadive daemon not running: %w", err)
 	}
 	defer c.Close()
 	go func() { <-ctx.Done(); c.Close() }()

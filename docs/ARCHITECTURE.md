@@ -1,8 +1,8 @@
-# JAC architecture
+# Omadive architecture
 
-JAC (Just Another Computer-use) is a voice-driven computer-use agent for
+Omadive is a voice-driven computer-use agent for
 Omarchy (Hyprland on Arch). You hold a key or say "Benson", say what you want,
-and JAC takes over the keyboard and mouse ("drive mode") until the job is done.
+and Omadive takes over the keyboard and mouse ("drive mode") until the job is done.
 
 Speed is the product. Every design choice below exists to cut latency:
 
@@ -10,7 +10,7 @@ Speed is the product. Every design choice below exists to cut latency:
   speech models, the uinput device, the Hyprland socket, the HTTP/2 connection
   to OpenRouter and any Chrome DevTools sockets.
 - The screenshot for turn 1 is taken in parallel with speech-to-text.
-- The model answers with one batched `act` tool call per turn, and JAC executes
+- The model answers with one batched `act` tool call per turn, and Omadive executes
   each action the moment its JSON object finishes streaming.
 - Screenshots are small (1280 px wide JPEG) and the static prompt prefix
   (rules, the user's own keybind cheat sheet, the Omarchy command list) is
@@ -20,10 +20,10 @@ Speed is the product. Every design choice below exists to cut latency:
 ## Processes
 
 ```
-Hyprland binds ──exec──> jac ptt start|stop / jac stop / jac ask "..."
+Hyprland binds ──exec──> omadive ptt start|stop / omadive stop / omadive ask "..."
                                 │  (short-lived CLI, NDJSON over unix socket)
                                 ▼
-                    jac daemon (long-lived, systemd --user jac.service)
+                    omadive daemon (long-lived, systemd --user omadive.service)
    ┌────────────┬───────────┬──────────┬──────────┬──────────┬──────────┐
    │ voice      │ screen    │ input    │ hypr     │ cdp      │ llm      │
    │ pw-record  │ grim→Go   │ uinput + │ .socket  │ DevTools │ OpenRouter│
@@ -36,11 +36,11 @@ Hyprland binds ──exec──> jac ptt start|stop / jac stop / jac ask "..."
             reply card, command bar
 ```
 
-Control socket: `$XDG_RUNTIME_DIR/jac/control.sock`, see `docs/PROTOCOL.md`.
+Control socket: `$XDG_RUNTIME_DIR/omadive/control.sock`, see `docs/PROTOCOL.md`.
 
 ## Packages and contracts
 
-Module path: `github.com/ribeck18/jac`. Go 1.27. Keep dependencies minimal.
+Module path: `github.com/ribeck18/omadive`. Go 1.27. Keep dependencies minimal.
 Each package lives under `internal/` and must be testable on its own.
 
 ### internal/hypr — Hyprland IPC (Hyprland 0.57+, Lua config)
@@ -197,19 +197,19 @@ One tool, `act`, carries a batch of actions. Executes actions as they stream.
 
 ### internal/daemon — wiring, state machine, event broadcast
 ### internal/ipc — NDJSON protocol types, server and client
-### internal/config — `~/.config/jac/config.toml`, API key lookup
+### internal/config — `~/.config/omadive/config.toml`, API key lookup
 
 API key lookup order: `OPENROUTER_API_KEY` env, then the Secret Service
-(`secret-tool lookup service jac key openrouter`), then `api_key` in the config file.
+(`secret-tool lookup service omadive key openrouter`), then `api_key` in the config file.
 
 ## Packaging
 
-`packaging/PKGBUILD` builds `/usr/bin/jac` (cgo, links the sherpa-onnx shared
-libraries installed to `/usr/lib/jac/`), installs `jac.desktop`, a systemd user
-unit (not enabled: launching JAC from the app launcher starts it), a udev rule
+`packaging/PKGBUILD` builds `/usr/bin/omadive` (cgo, links the sherpa-onnx shared
+libraries installed to `/usr/lib/omadive/`), installs `omadive.desktop`, a systemd user
+unit (not enabled: launching Omadive from the app launcher starts it), a udev rule
 giving the logged-in user `/dev/uinput`, and the Omarchy plugin under
-`/usr/share/jac/omarchy-plugin/`. Models download on first run to
-`~/.local/share/jac/models`.
+`/usr/share/omadive/omarchy-plugin/`. Models download on first run to
+`~/.local/share/omadive/models`.
 
 ## Hyprland binds
 
@@ -219,8 +219,8 @@ user's config), and re-registered on the `configreloaded` event:
 | Default | Action |
 |---|---|
 | `SUPER + ALT + SPACE` (hold) | push-to-talk |
-| `SUPER + CTRL + ESCAPE` | stop JAC immediately |
+| `SUPER + CTRL + ESCAPE` | stop Omadive immediately |
 | `SUPER + ALT + J` | typed command bar |
 
 All configurable in `config.toml`. Moving the physical mouse during drive mode
-also stops JAC.
+also stops Omadive.

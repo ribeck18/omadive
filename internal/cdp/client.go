@@ -34,7 +34,7 @@ type Tab struct {
 }
 
 // Element is an interactive element found by Elements. Index is the value
-// stored in the element's data-jac-idx attribute and is what ClickElement and
+// stored in the element's data-omadive-idx attribute and is what ClickElement and
 // TypeInto take. X, Y, W, H are CSS pixels relative to the viewport.
 type Element struct {
 	Index int     `json:"index"`

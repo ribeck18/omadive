@@ -65,7 +65,7 @@ Item {
     exclusionMode: ExclusionMode.Normal
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-    WlrLayershell.namespace: "jac-reply"
+    WlrLayershell.namespace: "omadive-reply"
 
     BorderSurface {
       id: card
@@ -94,7 +94,7 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          text: "JAC"
+          text: "Omadive"
           color: Commons.Color.accent
           font.family: Style.font.family
           font.pixelSize: Style.font.caption

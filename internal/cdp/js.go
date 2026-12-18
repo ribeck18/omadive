@@ -2,11 +2,11 @@ package cdp
 
 // elementsJS collects visible interactive elements. __LIMIT__ is replaced
 // with the cap. The result is an array of plain objects; each returned element
-// gets data-jac-idx equal to its position in the array.
+// gets data-omadive-idx equal to its position in the array.
 const elementsJS = `(() => {
   const LIMIT = __LIMIT__;
   const SEL = 'a[href], button, input, textarea, select, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=textbox], [contenteditable=true], [onclick], summary';
-  for (const old of document.querySelectorAll('[data-jac-idx]')) old.removeAttribute('data-jac-idx');
+  for (const old of document.querySelectorAll('[data-omadive-idx]')) old.removeAttribute('data-omadive-idx');
   const vw = window.innerWidth, vh = window.innerHeight;
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const shown = (el) => {
@@ -79,7 +79,7 @@ const elementsJS = `(() => {
   const out = [];
   for (const o of found.slice(0, LIMIT)) {
     const i = out.length;
-    o.el.setAttribute('data-jac-idx', String(i));
+    o.el.setAttribute('data-omadive-idx', String(i));
     out.push({
       index: i,
       role: roleOf(o.el),

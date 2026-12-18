@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ribeck18/jac/internal/llm"
-	"github.com/ribeck18/jac/internal/screen"
+	"github.com/ribeck18/omadive/internal/llm"
+	"github.com/ribeck18/omadive/internal/screen"
 )
 
 // Settings tune the loop.

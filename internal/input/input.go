@@ -15,11 +15,11 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/ribeck18/jac/internal/hypr"
+	"github.com/ribeck18/omadive/internal/hypr"
 )
 
 // DeviceName is the uinput device name.
-const DeviceName = "jac virtual input"
+const DeviceName = "omadive virtual input"
 
 // Button is a mouse button.
 type Button int
@@ -170,7 +170,7 @@ func (d *Device) waitRegistered() {
 
 func devicesListed(b []byte) bool {
 	s := strings.ToLower(string(b))
-	return strings.Contains(s, "jac-virtual-input") || strings.Contains(s, "jac virtual input")
+	return strings.Contains(s, "omadive-virtual-input") || strings.Contains(s, "omadive virtual input")
 }
 
 // Close destroys the device. Safe to call more than once.

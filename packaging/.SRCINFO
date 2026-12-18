@@ -1,9 +1,9 @@
-pkgbase = jac
+pkgbase = omadive
 	pkgdesc = Voice computer-use agent for Omarchy (Hyprland): hold a key or say "Benson" and it drives the desktop
 	pkgver = 0.1.0
 	pkgrel = 1
-	url = https://github.com/ribeck18/jac
-	install = jac.install
+	url = https://github.com/ribeck18/omadive
+	install = omadive.install
 	arch = x86_64
 	license = MIT
 	makedepends = go
@@ -18,11 +18,11 @@ pkgbase = jac
 	optdepends = chromium: faster browser control through DevTools (--remote-debugging-port=9222)
 	options = !lto
 	options = !debug
-	source = jac-0.1.0.tar.gz
-	source = jac.service
-	source = jac.desktop
-	source = jac.svg
-	source = 70-jac-uinput.rules
+	source = omadive-0.1.0.tar.gz
+	source = omadive.service
+	source = omadive.desktop
+	source = omadive.svg
+	source = 70-omadive-uinput.rules
 	source = LICENSE
 	sha256sums = SKIP
 	sha256sums = SKIP
@@ -31,4 +31,4 @@ pkgbase = jac
 	sha256sums = SKIP
 	sha256sums = SKIP
 
-pkgname = jac
+pkgname = omadive

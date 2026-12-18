@@ -1,0 +1,31 @@
+post_install() {
+  udevadm control --reload 2>/dev/null || true
+  udevadm trigger --subsystem-match=misc --sysname-match=uinput 2>/dev/null || true
+  cat <<'EOF'
+
+==> Omadive is installed. Open it from the app launcher, or run as your user:
+
+    omadive setup    # OpenRouter key, speech models (~650 MB, once), bar plugin
+    omadive start
+
+    Hold Super+Alt+Space to talk, or say "Benson, ...". Moving the mouse or
+    Super+Ctrl+Escape stops it. Omadive does not start at login unless you run:
+      systemctl --user enable omadive.service
+
+    If Omadive can't open /dev/uinput, log out and back in once.
+EOF
+}
+
+post_upgrade() {
+  udevadm control --reload 2>/dev/null || true
+  echo "==> Restart Omadive to use the new version: omadive quit && omadive start"
+}
+
+post_remove() {
+  udevadm control --reload 2>/dev/null || true
+  cat <<'EOF'
+==> If the bar plugin was installed, remove its link:
+    omarchy plugin disable omadive.panel; rm ~/.config/omarchy/plugins/omadive.panel
+    Models in ~/.local/share/omadive and settings in ~/.config/omadive are kept.
+EOF
+}

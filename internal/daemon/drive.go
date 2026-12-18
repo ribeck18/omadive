@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ribeck18/jac/internal/hypr"
-	"github.com/ribeck18/jac/internal/ipc"
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/ipc"
 )
 
 // Drive mode visuals: the agent's pointer glides instead of teleporting, the
@@ -59,14 +59,14 @@ func (d *Daemon) publishCursor(x, y float64, ms int) {
 	d.server.Publish(ipc.Event{Type: "cursor", X: &x, Y: &y, Ms: ms})
 }
 
-// cursorMarker records that JAC hid the cursor, so a crash mid-task can be
+// cursorMarker records that Omadive hid the cursor, so a crash mid-task can be
 // repaired on the next start.
 func cursorMarker() string {
 	dir := os.Getenv("XDG_RUNTIME_DIR")
 	if dir == "" {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, "jac", "cursor-hidden")
+	return filepath.Join(dir, "omadive", "cursor-hidden")
 }
 
 // beginDrive hides the real cursor once per task, when the overlay is

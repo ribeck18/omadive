@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ribeck18/jac/internal/hypr"
+	"github.com/ribeck18/omadive/internal/hypr"
 )
 
 // Options controls the output size and quality.

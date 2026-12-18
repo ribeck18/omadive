@@ -6,5 +6,5 @@
 /packaging/src/
 /packaging/*.pkg.tar.*
 /packaging/*.tar.gz
-/jac
+/omadive
 /packaging/gopath/

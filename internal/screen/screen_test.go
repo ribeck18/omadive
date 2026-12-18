@@ -11,7 +11,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/ribeck18/jac/internal/hypr"
+	"github.com/ribeck18/omadive/internal/hypr"
 )
 
 func TestParsePPM(t *testing.T) {
