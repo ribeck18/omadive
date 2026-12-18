@@ -36,14 +36,23 @@ func rmsOf(s []float32) float64 {
 	return math.Sqrt(sum / float64(len(s)))
 }
 
+// knownVariants lists, per wake word, the spellings an ASR model may produce
+// for it, the word itself first. A space means two spoken words (it also
+// matches a hyphen). The keyword spotter gets a line for each non-plural one.
+var knownVariants = map[string][]string{
+	// "oma-dive": OH-muh-dive.
+	"omadive": {"omadive", "oma dive", "omma dive", "ohma dive", "ohmadive", "omadives"},
+	"benson":  {"benson", "bensen", "ben son", "benzon", "bensons"},
+}
+
 // wakeVariants returns spellings an ASR model may produce for the wake word.
 func wakeVariants(word string) []string {
 	w := strings.ToLower(strings.TrimSpace(word))
 	if w == "" {
 		return nil
 	}
-	if w == "benson" {
-		return []string{"benson", "bensen", "ben son", "benzon", "bensons"}
+	if vs, ok := knownVariants[w]; ok {
+		return vs
 	}
 	return []string{w}
 }
@@ -55,7 +64,7 @@ func wakeRegexp(word string) *regexp.Regexp {
 	}
 	parts := make([]string, len(vs))
 	for i, v := range vs {
-		parts[i] = strings.ReplaceAll(regexp.QuoteMeta(v), `\ `, `\s+`)
+		parts[i] = strings.ReplaceAll(regexp.QuoteMeta(v), " ", `[\s-]+`)
 	}
 	// Optional greeting, then the wake word within the first few words.
 	return regexp.MustCompile(`(?i)^(?:\W*\b\w+\b){0,2}?\W*\b(?:` + strings.Join(parts, "|") + `)\b[\s,.:;!?\-]*`)

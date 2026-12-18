@@ -1,7 +1,7 @@
 # Omadive architecture
 
 Omadive is a voice-driven computer-use agent for
-Omarchy (Hyprland on Arch). You hold a key or say "Benson", say what you want,
+Omarchy (Hyprland on Arch). You hold a key or say "Omadive", say what you want,
 and Omadive takes over the keyboard and mouse ("drive mode") until the job is done.
 
 Speed is the product. Every design choice below exists to cut latency:
@@ -128,11 +128,11 @@ type Button int // Left, Right, Middle
 Modeled on Superwhisper for Linux: warm microphone, CPU speech recognition
 with NVIDIA Parakeet TDT 0.6B through sherpa-onnx (official Go bindings,
 `github.com/k2-fsa/sherpa-onnx-go-linux`), a tiny streaming keyword spotter
-for the wake word "Benson", and Silero VAD to find the end of a wake-word
+for the wake word "Omadive", and Silero VAD to find the end of a wake-word
 command.
 
 ```go
-type Config struct { ModelsDir string; WakeWord string /*"benson"*/; WakeEnabled bool; Threads int; Device string }
+type Config struct { ModelsDir string; WakeWord string /*"omadive"*/; WakeEnabled bool; Threads int; Device string }
 type Engine struct{}
 func New(cfg Config) (*Engine, error)               // loads models (slow, once)
 func (e *Engine) Start(ctx context.Context) error   // starts pw-record (16 kHz mono f32) + wake loop

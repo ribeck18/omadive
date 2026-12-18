@@ -67,7 +67,7 @@ func testEngine(t *testing.T) *Engine {
 		t.Skip("voice models not present; run TestEnsureModels with OMADIVE_TEST_DOWNLOAD=1")
 	}
 	engOnce.Do(func() {
-		eng, engErr = New(Config{ModelsDir: modelsDir(), WakeWord: "benson", WakeEnabled: true})
+		eng, engErr = New(Config{ModelsDir: modelsDir(), WakeWord: "omadive", WakeEnabled: true})
 	})
 	if engErr != nil {
 		t.Fatal(engErr)
@@ -273,8 +273,8 @@ func TestWakeFlowTTS(t *testing.T) {
 		wantWake bool
 		want     string
 	}{
-		{"Benson, open YouTube.", true, "open youtube"},
-		{"Hey Benson, what is the weather today?", true, "what is the weather today"},
+		{"Omadive, open YouTube.", true, "open youtube"},
+		{"Hey Omadive, what is the weather today?", true, "what is the weather today"},
 		{"Open YouTube and search for cat videos.", false, ""},
 	}
 	for _, c := range cases {
@@ -324,7 +324,7 @@ func sawWake(evs []Event) bool {
 
 func TestWakeOnlyThenSilence(t *testing.T) {
 	e := testEngine(t)
-	sp := ttsSamples(t, "Benson.")
+	sp := ttsSamples(t, "Omadive.")
 	e.proc.requestReset()
 	evs, _, _ := feedAll(e, cat(silence(3), sp, silence(5)))
 	var types []string
@@ -473,12 +473,12 @@ func TestAlwaysOnTTS(t *testing.T) {
 		t.Fatalf("transcripts: %q / %q", heard[0].Text, heard[1].Text)
 	}
 
-	addr := ttsSamples(t, "Benson, close this window.")
+	addr := ttsSamples(t, "Omadive, close this window.")
 	evs, _, _ = feedAll(e, cat(silence(1), addr, silence(1.5)))
 	for _, ev := range evs {
 		if ev.Type == Heard {
 			t.Logf("addressed: %+v", ev)
-			if ev.Value != 1 || strings.Contains(strings.ToLower(ev.Text), "benson") {
+			if ev.Value != 1 || strings.Contains(strings.ToLower(ev.Text), "dive") {
 				t.Fatalf("wake word phrase not marked addressed/stripped: %+v", ev)
 			}
 			return

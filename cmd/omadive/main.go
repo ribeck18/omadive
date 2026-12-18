@@ -34,7 +34,7 @@ Usage:
   omadive ask <text>          run a typed request
   omadive ptt start|stop      push-to-talk (bound to a Hyprland key by the daemon)
   omadive stop                stop the current task immediately
-  omadive wake [on|off]       toggle the "Benson" wake word
+  omadive wake [on|off]       toggle the "Omadive" wake word
   omadive always-on [on|off]  listen without wake word or key (a decision model filters chatter)
   omadive config              bring the settings file up to date and print its path
   omadive config-reload       apply pill, gate and cursor settings from config.toml
@@ -246,7 +246,7 @@ func start() error {
 	refreshShellPlugin()
 	for i := 0; i < 50; i++ {
 		if running() {
-			notify("Omadive is ready. Hold Super+Alt+Space or say \"Benson\".")
+			notify("Omadive is ready. Hold Super+Alt+Space or say \"Omadive\".")
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -369,7 +369,7 @@ func setup() error {
 		fmt.Println("✗ bar plugin:", err)
 	}
 
-	fmt.Println("\nDone. Hold Super+Alt+Space to talk, or say \"Benson, ...\".")
+	fmt.Println("\nDone. Hold Super+Alt+Space to talk, or say \"Omadive, ...\".")
 	fmt.Println("Super+Ctrl+Escape (or moving your mouse) stops Omadive.")
 	if thenStart {
 		return start()

@@ -71,7 +71,7 @@ func Default() Config {
 		DeepEffort:      "low",
 		MaxSteps:        25,
 		ProviderSort:    "latency",
-		WakeWord:        "benson",
+		WakeWord:        "omadive",
 		WakeEnabled:     true,
 		GateModel:       "typesafe/jev-1.16",
 		GateThreshold:   0.6,

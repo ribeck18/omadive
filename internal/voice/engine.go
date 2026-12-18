@@ -85,7 +85,7 @@ type Event struct {
 
 type Config struct {
 	ModelsDir   string
-	WakeWord    string // "benson"
+	WakeWord    string // "omadive"
 	WakeEnabled bool
 	AlwaysOn    bool // transcribe every phrase (the daemon decides what is a command)
 	Threads     int  // ASR threads (default 4)
@@ -133,7 +133,7 @@ func New(cfg Config) (*Engine, error) {
 		cfg.Threads = 4
 	}
 	if cfg.WakeWord == "" {
-		cfg.WakeWord = "benson"
+		cfg.WakeWord = "omadive"
 	}
 	if cfg.ModelsDir == "" {
 		home, _ := os.UserHomeDir()

@@ -118,7 +118,7 @@ func (d *Daemon) onHeard(text string, addressed bool) {
 	now := time.Now()
 	recent := d.amb.context(now)
 	d.amb.add(text, now)
-	if addressed { // "Benson, ..." needs no gate
+	if addressed { // "Omadive, ..." needs no gate
 		go d.runTask(text, nil, nil)
 		return
 	}

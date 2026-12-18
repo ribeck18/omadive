@@ -13,7 +13,7 @@
   "popup.stop": "Stop",
   "popup.commandBar": "Type a command",
   "popup.wake": "Wake word",
-  "popup.wake.description": "Say \"Benson\" to start",
+  "popup.wake.description": "Say \"Omadive\" to start",
   "popup.alwaysOn": "Always listening",
   "popup.alwaysOn.description": "Hear commands without the wake word",
   "popup.transcript": "You said",

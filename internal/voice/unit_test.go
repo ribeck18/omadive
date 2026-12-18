@@ -67,6 +67,57 @@ func TestStripWake(t *testing.T) {
 	}
 }
 
+func TestStripWakeOmadive(t *testing.T) {
+	cases := []struct{ in, out string }{
+		{"Omadive, open YouTube.", "open YouTube."},
+		{"omadive open youtube", "open youtube"},
+		{"Hey Omadive, what's the weather?", "what's the weather?"},
+		{"Oma dive, close this window", "close this window"},
+		{"Oma-dive. Open Firefox", "Open Firefox"},
+		{"Oma  dive go home", "go home"},
+		{"Ohma dive, mute", "mute"},
+		{"Omadive", ""},
+		{"Omadive!", ""},
+		{"open YouTube", "open YouTube"},
+		{"Um, so Omadive, go home", "go home"},
+	}
+	for _, c := range cases {
+		got, ok := StripWakeStrict(c.in, "omadive")
+		if got != c.out || ok != (c.in != "open YouTube") {
+			t.Errorf("StripWakeStrict(%q) = %q, %v; want %q", c.in, got, ok, c.out)
+		}
+	}
+	for _, s := range []string{"Omadyve, open mail", "Omedive, open mail", "Amadive, open mail"} {
+		if got, ok := StripWakeStrict(s, "omadive"); !ok || got != "open mail" {
+			t.Errorf("fuzzy %q: %q %v", s, got, ok)
+		}
+	}
+	for _, s := range []string{"open mail and send it", "we made it home", "take my dive gear", "Oh my, dive in"} {
+		if _, ok := StripWakeStrict(s, "omadive"); ok {
+			t.Errorf("%q should not match", s)
+		}
+	}
+}
+
+func TestKeywordLinesOmadive(t *testing.T) {
+	// Pieces from the gigaspeech KWS model's tokens.txt.
+	vocab := map[string]bool{}
+	for _, p := range strings.Fields("▁O ▁OH MA M DI VE ▁DI") {
+		vocab[p] = true
+	}
+	got := KeywordLines("omadive", vocab, 1, 0.1)
+	want := []string{
+		"▁O MA DI VE :1 #0.1 @OMADIVE",
+		"▁O MA ▁DI VE :1 #0.1 @OMADIVE",
+		"▁O M MA ▁DI VE :1 #0.1 @OMADIVE",
+		"▁OH MA ▁DI VE :1 #0.1 @OMADIVE",
+		"▁OH MA DI VE :1 #0.1 @OMADIVE",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 func TestKeywordLines(t *testing.T) {
 	vocab := map[string]bool{}
 	for _, p := range strings.Fields("▁BE N S ON EN ▁SO ▁B ▁BEN") {

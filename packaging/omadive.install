@@ -8,7 +8,7 @@ post_install() {
     omadive setup    # OpenRouter key, speech models (~650 MB, once), bar plugin
     omadive start
 
-    Hold Super+Alt+Space to talk, or say "Benson, ...". Moving the mouse or
+    Hold Super+Alt+Space to talk, or say "Omadive, ...". Moving the mouse or
     Super+Ctrl+Escape stops it. Omadive does not start at login unless you run:
       systemctl --user enable omadive.service
 

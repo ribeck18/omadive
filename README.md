@@ -1,7 +1,7 @@
 # Omadive
 
 A fast voice computer-use agent for [Omarchy](https://omarchy.org) (Hyprland).
-Hold a key or say **"Benson, …"** and Omadive drives your real keyboard and mouse
+Hold a key or say **"Omadive, …"** (oma-dive) and it drives your real keyboard and mouse
 like you would: your own Hyprland keybinds, Omarchy commands, apps, and Chrome
 DevTools when a Chromium browser is open. Replies are text on screen only.
 
@@ -11,7 +11,7 @@ Omadive is a Go rewrite of the macOS app Benson for Linux, with speed as the goa
 
 ```
 mic (pw-record, always warm) ──► Parakeet TDT 0.6B v2 on CPU ──► text
-         └► "Benson" keyword spotter + Silero VAD                │
+         └► "Omadive" keyword spotter + Silero VAD               │
                                                                  ▼
 Hyprland bind (hold) ─► omadive ptt start/stop ─► daemon ◄── omadive ask / command bar
                                                 │
@@ -76,7 +76,7 @@ Omadive does not start at login. Run `omadive start` after a reboot, or opt in w
 | | |
 |---|---|
 | **Super + Alt + Space** (hold) | push-to-talk |
-| **"Benson, …"** | wake word (toggle with `omadive wake` or the bar popup) |
+| **"Omadive, …"** | wake word, said oma-dive (toggle with `omadive wake` or the bar popup) |
 | **Always-on** | `always_on = true` or `omadive always-on on`: just say what you want. Each phrase is judged by a decision model on OpenRouter (`typesafe/jev-1.16`, ~150 ms, ~$0.00001); chatter, calls, and media audio are ignored. `omadive watch` shows each judgement. |
 | **Super + Alt + J** | typed command bar |
 | **Super + Ctrl + Escape**, or move the mouse | stop immediately |
@@ -110,7 +110,7 @@ reasoning      = "none"                         # fast model thinking
 deep_reasoning = "low"
 max_steps      = 25
 provider_sort  = "latency"
-wake_word      = "benson"
+wake_word      = "omadive"
 wake_enabled   = true
 always_on      = false                          # listen without wake word or key
 gate_model     = "typesafe/jev-1.16"            # decides if an always-on phrase is a command

@@ -1,5 +1,5 @@
 pkgbase = omadive
-	pkgdesc = Voice computer-use agent for Omarchy (Hyprland): hold a key or say "Benson" and it drives the desktop
+	pkgdesc = Voice computer-use agent for Omarchy (Hyprland): hold a key or say "Omadive" and it drives the desktop
 	pkgver = 0.1.0
 	pkgrel = 1
 	url = https://github.com/ribeck18/omadive

@@ -50,7 +50,7 @@ var settings = []setting{
 	{"provider_sort", "OpenRouter", `OpenRouter provider routing: "latency", "throughput", "price", or "" for OpenRouter's choice.`},
 
 	{"wake_word", "Voice", "Wake word."},
-	{"wake_enabled", "Voice", `Listen for the wake word ("Benson, ...").`},
+	{"wake_enabled", "Voice", `Listen for the wake word ("Omadive, ...", said oma-dive).`},
 	{"mic_device", "Voice", `Microphone (a PipeWire node name, see "pw-record --list-targets"). "" = default.`},
 	{"asr_threads", "Voice", "CPU threads for speech recognition."},
 	{"models_dir", "Voice", "Where the speech models live."},

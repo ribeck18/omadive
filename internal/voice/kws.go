@@ -33,8 +33,8 @@ func loadVocab(tokensPath string) (map[string]bool, error) {
 }
 
 // newKWS builds the keyword spotter for word. Keyword token sequences are
-// derived from the model's own vocabulary (see KeywordLines); for "benson"
-// the sentencepiece model gives "▁BE N S ON".
+// derived from the model's own vocabulary (see KeywordLines); for "omadive"
+// the sentencepiece model gives "▁O MA DI VE".
 func newKWS(dir, word string) (*sherpa.KeywordSpotter, string, error) {
 	vocab, err := loadVocab(filepath.Join(dir, "tokens.txt"))
 	if err != nil {
