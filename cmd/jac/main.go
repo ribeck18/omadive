@@ -107,6 +107,11 @@ func main() {
 			err = pluginInstall()
 		case len(args) > 1 && args[1] == "uninstall":
 			err = pluginUninstall()
+		case len(args) > 1 && args[1] == "loaded": // the shell was restarted by hand
+			var src string
+			if src, err = pluginSource(); err == nil {
+				markPluginLoaded(src)
+			}
 		default:
 			err = errors.New("usage: jac plugin install|uninstall")
 		}
@@ -229,6 +234,7 @@ func start() error {
 		}
 		fmt.Println("logging to", logPath)
 	}
+	refreshShellPlugin()
 	for i := 0; i < 50; i++ {
 		if running() {
 			notify("JAC is ready. Hold Super+Alt+Space or say \"Benson\".")

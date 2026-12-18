@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +76,7 @@ func pluginInstall() error {
 	if err != nil {
 		return fmt.Errorf("omarchy plugin enable: %s", strings.TrimSpace(string(out)))
 	}
+	markPluginLoaded(src) // enabling loads the current files
 	fmt.Println("✓ enabled on the Omarchy bar")
 	return nil
 }
@@ -97,4 +101,65 @@ func pluginUninstall() error {
 	}
 	fmt.Println("✓ bar plugin removed")
 	return nil
+}
+
+// pluginHash fingerprints the plugin's files.
+func pluginHash(dir string) string {
+	h := sha256.New()
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(dir, p)
+		h.Write([]byte(rel))
+		h.Write(b)
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// refreshShellPlugin restarts the Omarchy shell when the installed plugin
+// changed since JAC last started. The shell keeps a plugin's service alive
+// across reloads and caches its compiled QML, so after a package update
+// only a restart loads the new code. Nothing happens on an ordinary start.
+func refreshShellPlugin() {
+	src, err := pluginSource()
+	if err != nil {
+		return
+	}
+	if out, err := exec.Command("omarchy", "plugin", "list").Output(); err != nil ||
+		!strings.Contains(string(out), pluginID) || strings.Contains(lineOf(string(out), pluginID), "disabled") {
+		return // not on the bar: nothing to refresh
+	}
+	sum := pluginHash(src)
+	prev, err := os.ReadFile(pluginMark())
+	markPluginLoaded(src)
+	if err != nil || strings.TrimSpace(string(prev)) == sum {
+		return // first run records the current files; unchanged means loaded
+	}
+	fmt.Println("JAC's bar plugin was updated; restarting the Omarchy shell to load it")
+	if out, err := exec.Command("omarchy", "restart", "shell").CombinedOutput(); err != nil {
+		fmt.Println("  omarchy restart shell:", strings.TrimSpace(string(out)))
+	}
+}
+
+func lineOf(text, needle string) string {
+	for _, l := range strings.Split(text, "\n") {
+		if strings.Contains(l, needle) {
+			return l
+		}
+	}
+	return ""
+}
+
+func pluginMark() string { return filepath.Join(stateDir(), "plugin-loaded") }
+
+// markPluginLoaded records which plugin files the shell has loaded.
+func markPluginLoaded(src string) {
+	_ = os.MkdirAll(filepath.Dir(pluginMark()), 0o700)
+	_ = os.WriteFile(pluginMark(), []byte(pluginHash(src)), 0o600)
 }

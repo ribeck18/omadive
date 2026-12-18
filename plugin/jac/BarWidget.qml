@@ -92,7 +92,7 @@ BarWidget {
     text: root.glyph
     foreground: root.glyphColor
     active: root.liveState === "error"
-    tooltipText: root.online ? strings.t("tooltip.base").arg(root.stateLabel) : strings.t("tooltip.offline")
+    tooltipText: root.online ? strings.t("tooltip.base").replace("%1", root.stateLabel) : strings.t("tooltip.offline")
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         if (root.online) root.jac.stop()
