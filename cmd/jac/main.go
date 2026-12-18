@@ -36,6 +36,7 @@ Usage:
   jac stop                stop the current task immediately
   jac wake [on|off]       toggle the "Benson" wake word
   jac always-on [on|off]  listen without wake word or key (a decision model filters chatter)
+  jac config              bring the settings file up to date and print its path
   jac config-reload       apply pill, gate and cursor settings from config.toml
   jac status [--json]     show the daemon state
   jac watch               print the live event stream
@@ -73,6 +74,14 @@ func main() {
 		err = call(ipc.Request{Cmd: "ptt_" + args[1]})
 	case "stop":
 		err = call(ipc.Request{Cmd: "stop"})
+	case "config":
+		var msg string
+		if msg, err = config.Sync(); err == nil {
+			if msg != "" {
+				fmt.Println(msg)
+			}
+			fmt.Println(config.Path())
+		}
 	case "config-reload", "reload":
 		err = call(ipc.Request{Cmd: "config_reload"})
 	case "wake":
@@ -333,10 +342,12 @@ func setup() error {
 			break
 		}
 	}
-	if _, err := os.Stat(config.Path()); errors.Is(err, os.ErrNotExist) {
-		if err := config.Save(cfg); err == nil {
-			fmt.Println("✓ wrote", config.Path())
-		}
+	if msg, err := config.Sync(); err != nil {
+		fmt.Println("✗ settings file:", err)
+	} else if msg != "" {
+		fmt.Println("✓", msg)
+	} else {
+		fmt.Println("✓ settings in", config.Path())
 	}
 
 	// 2. Speech models

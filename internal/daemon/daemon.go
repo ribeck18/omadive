@@ -59,6 +59,11 @@ type Daemon struct {
 func Run(ctx context.Context) error {
 	ctx, quit := context.WithCancel(ctx)
 	defer quit()
+	if msg, err := config.Sync(); err != nil {
+		log.Printf("config file: %v", err)
+	} else if msg != "" {
+		log.Print(msg)
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		log.Printf("config: %v (using defaults)", err)

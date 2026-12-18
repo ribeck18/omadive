@@ -95,7 +95,13 @@ pixels. On Omarchy, add the flag to `~/.config/chromium-flags.conf`.
 
 ## Configuration
 
-`~/.config/jac/config.toml` (all optional):
+`~/.config/jac/config.toml` lists every setting with a short description and
+its default, commented out. Uncomment a line to change it; lines left commented
+follow JAC's defaults, including better defaults in later versions. When an
+update adds settings, JAC appends them to the file (commented out) the next
+time it starts, and `jac config` does the same on demand and prints the path.
+
+The settings, with their defaults:
 
 ```toml
 model          = "anthropic/claude-haiku-5.5"   # fast model, any OpenRouter id

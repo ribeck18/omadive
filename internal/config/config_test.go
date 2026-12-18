@@ -1,0 +1,158 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/BurntSushi/toml"
+)
+
+func useDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	return filepath.Join(dir, "jac", "config.toml")
+}
+
+func TestSettingsCoverConfig(t *testing.T) {
+	listed := map[string]bool{}
+	for _, s := range settings {
+		if listed[s.key] {
+			t.Errorf("%s listed twice", s.key)
+		}
+		listed[s.key] = true
+	}
+	for key := range fieldValues(Default()) {
+		if !listed[key] {
+			t.Errorf("config key %q has no entry in settings (template.go)", key)
+		}
+	}
+	for key := range listed {
+		if _, ok := fieldValues(Default())[key]; !ok {
+			t.Errorf("settings lists %q, which Config doesn't have", key)
+		}
+	}
+}
+
+// The default template has every setting commented out, so it decodes to
+// exactly the built-in defaults, and every setting appears in it.
+func TestTemplateDefaults(t *testing.T) {
+	text := Template(Default())
+	c := Default()
+	md, err := toml.Decode(text, &c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(md.Keys()) != 0 {
+		t.Fatalf("default template sets keys: %v", md.Keys())
+	}
+	if m := missing(text); len(m) != 0 {
+		t.Fatalf("template omits %v", m)
+	}
+	for _, want := range []string{"# always_on = false", `# pill_color = ""`, `# gate_model = "typesafe/jev-1.16"`, "# cursor_glide_ms = 110"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("template lacks %q", want)
+		}
+	}
+}
+
+func TestSaveKeepsChangedValues(t *testing.T) {
+	useDir(t)
+	c := Default()
+	c.AlwaysOn = true
+	c.PillColor = "#ff79c6"
+	c.APIKey = "sk-or-test"
+	if err := Save(c); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, c) {
+		t.Fatalf("round trip:\n got %+v\nwant %+v", got, c)
+	}
+	b, _ := os.ReadFile(Path())
+	for _, want := range []string{"\nalways_on = true\n", "\npill_color = \"#ff79c6\"\n", "\napi_key = \"sk-or-test\"\n", "# wake_enabled = true"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("file lacks %q", want)
+		}
+	}
+}
+
+func TestSyncMigratesLegacyFile(t *testing.T) {
+	p := useDir(t)
+	legacy := legacyHeader + "\n" + `base_url = "https://openrouter.ai/api/v1"
+model = "anthropic/claude-haiku-5.5"
+wake_enabled = false
+max_steps = 25
+stop_on_mouse_move = true
+`
+	os.MkdirAll(filepath.Dir(p), 0o700)
+	os.WriteFile(p, []byte(legacy), 0o600)
+	msg, err := Sync()
+	if err != nil || !strings.Contains(msg, "rewrote") {
+		t.Fatalf("Sync: %q, %v", msg, err)
+	}
+	b, _ := os.ReadFile(p)
+	text := string(b)
+	if !strings.Contains(text, "\nwake_enabled = false\n") {
+		t.Error("lost the user's non-default value")
+	}
+	if !strings.Contains(text, `# model = "anthropic/claude-haiku-5.5"`) {
+		t.Error("default-valued line was not turned into a comment")
+	}
+	if bak, _ := os.ReadFile(p + ".bak"); string(bak) != legacy {
+		t.Error("backup missing or wrong")
+	}
+	if msg, _ := Sync(); msg != "" {
+		t.Errorf("second Sync changed something: %q", msg)
+	}
+}
+
+func TestSyncAppendsMissingSettings(t *testing.T) {
+	p := useDir(t)
+	mine := "# my settings\nalways_on = true\n# pill_color = \"#000000\"\n"
+	os.MkdirAll(filepath.Dir(p), 0o700)
+	os.WriteFile(p, []byte(mine), 0o600)
+	msg, err := Sync()
+	if err != nil || !strings.Contains(msg, "added new settings") {
+		t.Fatalf("Sync: %q, %v", msg, err)
+	}
+	b, _ := os.ReadFile(p)
+	text := string(b)
+	if !strings.HasPrefix(text, mine) {
+		t.Fatal("user's lines were changed")
+	}
+	if strings.Count(text, "always_on") != 1 || strings.Count(text, "pill_color =") != 1 {
+		t.Error("re-added a setting the file already mentions")
+	}
+	if !strings.Contains(text, "# pill_position = \"bottom-center\"") {
+		t.Error("missing setting not appended")
+	}
+	c, err := Load()
+	if err != nil || !c.AlwaysOn || c.PillColor != "" {
+		t.Fatalf("Load after sync: %+v %v", c, err)
+	}
+	if msg, _ := Sync(); msg != "" {
+		t.Errorf("second Sync changed something: %q", msg)
+	}
+}
+
+func TestSyncCreatesFile(t *testing.T) {
+	p := useDir(t)
+	if _, err := Sync(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || !strings.HasPrefix(string(b), header) {
+		t.Fatalf("no template written: %v", err)
+	}
+	fi, _ := os.Stat(p)
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v", fi.Mode().Perm())
+	}
+}

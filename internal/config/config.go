@@ -2,7 +2,6 @@
 package config
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -127,22 +126,11 @@ func Load() (Config, error) {
 	return c, nil
 }
 
-// Save writes the config (mode 0600: it may hold the key).
+// Save writes c as a documented template: settings that differ from the
+// defaults are active, the rest are listed commented out (mode 0600: it may
+// hold the key).
 func Save(c Config) error {
-	p := Path()
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
-	}
-	var buf bytes.Buffer
-	buf.WriteString("# JAC configuration. See `jac help config`.\n")
-	if err := toml.NewEncoder(&buf).Encode(c); err != nil {
-		return err
-	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return writeAtomic(Path(), []byte(Template(c)))
 }
 
 // APIKey finds the OpenRouter key: env, then Secret Service, then the config file.
