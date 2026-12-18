@@ -34,6 +34,7 @@ type Event struct {
 	Text    string
 	Step    int
 	Model   string
+	X, Y    *float64 // action: pointer target, global logical coordinates
 }
 
 // Env describes the desktop around the screenshot for the model.
@@ -149,7 +150,11 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 				if n == 1 {
 					a.emit(Event{Kind: "state", State: "acting", Step: step})
 				}
-				a.emit(Event{Kind: "action", Op: act.Op, Summary: act.Summary()})
+				ev := Event{Kind: "action", Op: act.Op, Summary: act.Summary()}
+				if gx, gy, ok := PointerTarget(act, curShot); ok {
+					ev.X, ev.Y = &gx, &gy
+				}
+				a.emit(ev)
 				out, err := a.Hands.Exec(ctx, act, curShot)
 				execMu.Lock()
 				lastOp = act.Op

@@ -34,6 +34,11 @@ const (
 	wakeNoSpeech    = 3 * time.Second
 	wakeDebounce    = 1500 * time.Millisecond
 	minTranscribeMs = 120
+
+	ambientSilence   = 600 * time.Millisecond // end of an always-on phrase
+	ambientMaxSpeech = 15 * time.Second
+	ambientMinSpeech = 350 * time.Millisecond
+	ambientQuiet     = 1200 * time.Millisecond // speech flag clears after this without a phrase
 )
 
 type EventType int
@@ -44,6 +49,11 @@ const (
 	Utterance
 	Level
 	Error
+	// Hearing: always-on speech started (Value 1) or ended without a phrase (Value 0).
+	Hearing
+	// Heard: an always-on phrase, transcribed. Value is 1 when it began with
+	// the wake word (already stripped from Text): the user addressed JAC.
+	Heard
 )
 
 func (t EventType) String() string {
@@ -58,6 +68,10 @@ func (t EventType) String() string {
 		return "Level"
 	case Error:
 		return "Error"
+	case Hearing:
+		return "Hearing"
+	case Heard:
+		return "Heard"
 	}
 	return fmt.Sprintf("EventType(%d)", int(t))
 }
@@ -73,7 +87,8 @@ type Config struct {
 	ModelsDir   string
 	WakeWord    string // "benson"
 	WakeEnabled bool
-	Threads     int // ASR threads (default 4)
+	AlwaysOn    bool // transcribe every phrase (the daemon decides what is a command)
+	Threads     int  // ASR threads (default 4)
 	Device      string
 }
 
@@ -90,6 +105,8 @@ type Engine struct {
 	kwsLine string
 	vad     *sherpa.VoiceActivityDetector // used only by the processor goroutine
 
+	ambVAD *sherpa.VoiceActivityDetector // always-on phrase segmentation (processor goroutine)
+
 	gateMu  sync.Mutex
 	gateVAD *sherpa.VoiceActivityDetector // PTT: skip audio that holds no speech
 
@@ -97,6 +114,7 @@ type Engine struct {
 	events chan Event
 
 	wakeEnabled atomic.Bool
+	alwaysOn    atomic.Bool
 	pttActive   atomic.Bool
 	pttMark     atomic.Int64
 	capturing   atomic.Bool // wake capture in progress
@@ -132,6 +150,7 @@ func New(cfg Config) (*Engine, error) {
 		events: make(chan Event, 256),
 	}
 	e.wakeEnabled.Store(cfg.WakeEnabled)
+	e.alwaysOn.Store(cfg.AlwaysOn)
 
 	e.asr = newASR(e.paths.ASRDir, cfg.Threads)
 	if e.asr == nil {
@@ -145,6 +164,10 @@ func New(cfg Config) (*Engine, error) {
 	e.vad = newVAD(e.paths.VAD)
 	if e.vad == nil {
 		return nil, errors.New("failed to load Silero VAD")
+	}
+	e.ambVAD = newAmbientVAD(e.paths.VAD)
+	if e.ambVAD == nil {
+		return nil, errors.New("failed to load Silero VAD (always-on)")
 	}
 	e.gateVAD = newGateVAD(e.paths.VAD)
 	if e.gateVAD == nil {
@@ -180,6 +203,22 @@ func newVAD(model string) *sherpa.VoiceActivityDetector {
 		MinSpeechDuration:  0.15,
 		WindowSize:         512,
 		MaxSpeechDuration:  float32(wakeMaxCapture) / float32(time.Second),
+	}
+	c.SampleRate = sampleRate
+	c.NumThreads = 1
+	c.Provider = "cpu"
+	return sherpa.NewVoiceActivityDetector(&c, 30)
+}
+
+func newAmbientVAD(model string) *sherpa.VoiceActivityDetector {
+	c := sherpa.VadModelConfig{}
+	c.SileroVad = sherpa.SileroVadModelConfig{
+		Model:              model,
+		Threshold:          0.5,
+		MinSilenceDuration: float32(ambientSilence) / float32(time.Second),
+		MinSpeechDuration:  float32(ambientMinSpeech) / float32(time.Second),
+		WindowSize:         512,
+		MaxSpeechDuration:  float32(ambientMaxSpeech) / float32(time.Second),
 	}
 	c.SampleRate = sampleRate
 	c.NumThreads = 1
@@ -229,6 +268,10 @@ func (e *Engine) Close() {
 	if e.proc != nil {
 		e.proc.close()
 	}
+	if e.ambVAD != nil {
+		sherpa.DeleteVoiceActivityDetector(e.ambVAD)
+		e.ambVAD = nil
+	}
 	if e.gateVAD != nil {
 		sherpa.DeleteVoiceActivityDetector(e.gateVAD)
 		e.gateVAD = nil
@@ -262,6 +305,15 @@ func (e *Engine) SetWake(enabled bool) {
 	e.wakeEnabled.Store(enabled)
 	e.proc.requestReset()
 }
+
+// SetAlwaysOn enables or disables always-on listening.
+func (e *Engine) SetAlwaysOn(enabled bool) {
+	e.alwaysOn.Store(enabled)
+	e.proc.requestReset()
+}
+
+// AlwaysOn reports whether always-on listening is enabled.
+func (e *Engine) AlwaysOn() bool { return e.alwaysOn.Load() }
 
 // BeginPTT marks the start of a push-to-talk recording (with pre-roll).
 func (e *Engine) BeginPTT() {

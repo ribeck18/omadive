@@ -270,6 +270,24 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 	return "", fmt.Errorf("unknown op %q", a.Op)
 }
 
+// PointerTarget is where a pointer action will put the cursor, in global
+// logical coordinates (for drags, where the drag ends).
+func PointerTarget(a Action, shot *screen.Shot) (float64, float64, bool) {
+	x, y := a.X, a.Y
+	switch a.Op {
+	case "click", "double_click", "right_click", "middle_click", "move":
+	case "drag":
+		x, y = a.EndX, a.EndY
+	default:
+		return 0, 0, false
+	}
+	if x == nil || y == nil || shot == nil {
+		return 0, 0, false
+	}
+	gx, gy := shot.ToGlobal(clampF(*x, shot.Width), clampF(*y, shot.Height))
+	return gx, gy, true
+}
+
 func (h *Hands) moveTo(x, y *float64, shot *screen.Shot) error {
 	if x == nil || y == nil {
 		return fmt.Errorf("needs x and y")

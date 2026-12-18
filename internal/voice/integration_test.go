@@ -438,3 +438,51 @@ func TestLiveCapture(t *testing.T) {
 	}
 	_ = fmt.Sprint
 }
+
+// TestAlwaysOnTTS: with always-on enabled, every phrase is transcribed and
+// reported as Heard; a phrase that starts with the wake word is marked
+// addressed (Value 1) with the wake word stripped.
+func TestAlwaysOnTTS(t *testing.T) {
+	e := testEngine(t)
+	cmd := ttsSamples(t, "Open YouTube and play some music.")
+	chat := ttsSamples(t, "I told him we would be there by six.")
+	e.SetWake(false)
+	e.SetAlwaysOn(true)
+	defer func() { e.SetAlwaysOn(false); e.SetWake(true) }()
+	feedAll(e, silence(0.5))
+	evs, slowest, _ := feedAll(e, cat(silence(1), cmd, silence(1.5), chat, silence(1.5)))
+	var heard []Event
+	hearingOn := 0
+	for _, ev := range evs {
+		switch ev.Type {
+		case Heard:
+			heard = append(heard, ev)
+		case Hearing:
+			if ev.Value == 1 {
+				hearingOn++
+			}
+		case Utterance, WakeDetected:
+			t.Fatalf("unexpected %v with wake disabled", ev.Type)
+		}
+	}
+	t.Logf("heard=%+v hearing=%d slowest chunk=%v", heard, hearingOn, slowest)
+	if len(heard) != 2 || hearingOn < 2 {
+		t.Fatalf("want 2 phrases with Hearing starts, got %d phrases, %d starts", len(heard), hearingOn)
+	}
+	if !strings.Contains(strings.ToLower(heard[0].Text), "youtube") || !strings.Contains(strings.ToLower(heard[1].Text), "six") {
+		t.Fatalf("transcripts: %q / %q", heard[0].Text, heard[1].Text)
+	}
+
+	addr := ttsSamples(t, "Benson, close this window.")
+	evs, _, _ = feedAll(e, cat(silence(1), addr, silence(1.5)))
+	for _, ev := range evs {
+		if ev.Type == Heard {
+			t.Logf("addressed: %+v", ev)
+			if ev.Value != 1 || strings.Contains(strings.ToLower(ev.Text), "benson") {
+				t.Fatalf("wake word phrase not marked addressed/stripped: %+v", ev)
+			}
+			return
+		}
+	}
+	t.Fatal("no Heard event for the addressed phrase")
+}

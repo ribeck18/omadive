@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +20,9 @@ type processor struct {
 	lastWake   int64 // ring position of last detection/finish (debounce)
 	detPos     int64
 	speechSeen bool
+
+	ambSpeaking bool  // always-on: Hearing(1) sent, phrase not finished
+	ambLastVoc  int64 // ring position of the last chunk Silero called speech
 }
 
 func newProcessor(e *Engine) *processor {
@@ -67,6 +71,7 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		p.capturing = false
 		e.capturing.Store(false)
 		e.vad.Reset()
+		p.ambientReset()
 	}
 	ptt := e.pttActive.Load()
 	if ptt || p.capturing {
@@ -78,6 +83,9 @@ func (p *processor) handle(chunk []float32, pos int64) {
 	if p.capturing {
 		p.captureStep(chunk, pos)
 		return
+	}
+	if e.alwaysOn.Load() {
+		p.ambientStep(chunk, pos)
 	}
 	if !e.wakeEnabled.Load() {
 		return
@@ -95,6 +103,7 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		}
 		p.lastWake = pos
 		p.detPos = pos
+		p.ambientReset() // the wake capture owns this phrase now
 		p.speechSeen = false
 		p.capturing = true
 		e.capturing.Store(true)
@@ -143,5 +152,54 @@ func (p *processor) captureStep(chunk []float32, pos int64) {
 	case !p.speechSeen && elapsed >= samplesOf(wakeNoSpeech):
 		p.finish(pos)
 		e.emit(Event{Type: Utterance, Text: ""})
+	}
+}
+
+func (p *processor) ambientReset() {
+	if p.e.ambVAD != nil {
+		p.e.ambVAD.Reset()
+	}
+	if p.ambSpeaking {
+		p.ambSpeaking = false
+		p.e.emit(Event{Type: Hearing, Value: 0})
+	}
+}
+
+// ambientStep segments always-on audio into phrases with Silero and
+// transcribes each one. Deciding whether a phrase is a command is the
+// daemon's job.
+func (p *processor) ambientStep(chunk []float32, pos int64) {
+	e := p.e
+	v := e.ambVAD
+	v.AcceptWaveform(chunk)
+	if v.IsSpeech() {
+		p.ambLastVoc = pos
+		if !p.ambSpeaking {
+			p.ambSpeaking = true
+			e.emit(Event{Type: Hearing, Value: 1})
+		}
+	}
+	if p.ambSpeaking {
+		e.emit(Event{Type: Level, Value: levelFromRMS(rmsOf(chunk))})
+	}
+	for !v.IsEmpty() {
+		seg := v.Front()
+		samples := append([]float32(nil), seg.Samples...)
+		v.Pop()
+		p.ambSpeaking = false
+		text, err := e.Transcribe(samples)
+		if err != nil {
+			e.emit(Event{Type: Error, Err: err})
+			continue
+		}
+		addressed := 0.0
+		if out, ok := StripWakeStrict(text, e.cfg.WakeWord); ok {
+			text, addressed = out, 1
+		}
+		e.emit(Event{Type: Heard, Text: strings.TrimSpace(text), Value: addressed})
+	}
+	if p.ambSpeaking && pos-p.ambLastVoc > samplesOf(ambientQuiet) {
+		p.ambSpeaking = false // too short to be a phrase
+		e.emit(Event{Type: Hearing, Value: 0})
 	}
 }
