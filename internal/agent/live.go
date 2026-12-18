@@ -1056,12 +1056,13 @@ func (s *Session) finishTick(ctx context.Context, r tickResult) {
 		s.idle = 0
 	}
 	switch {
+	case len(oc.held) > 0:
+		// A trailing done cannot finish commands that still need a final tick.
+		s.doneFor = ""
 	case oc.done && t.final:
 		s.res.Done = true // finished: no need to look at the result
 	case oc.done:
 		s.doneFor = strings.Join(normWords(t.heard), " ")
-	case len(oc.held) > 0:
-		// Nothing new to see until the user finishes speaking.
 	case oc.acted > 0 || oc.escalate:
 		s.startAwait(ctx)
 	}

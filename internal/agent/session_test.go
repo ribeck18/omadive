@@ -491,3 +491,21 @@ func TestLiveWaitOnlyBetweenCommands(t *testing.T) {
 		t.Fatalf("took %v: waits not capped", el)
 	}
 }
+
+func TestHeldSendOverridesEarlyDone(t *testing.T) {
+	ctx := context.Background()
+	s := &Session{ctx: ctx}
+	const heard = "go ahead and send it"
+	s.finishTick(ctx, tickResult{
+		t:       &tickRun{heard: heard},
+		claimed: true,
+		reply:   "key ctrl+Return\ndone",
+		oc:      tickOutcome{held: []string{"key ctrl+Return"}, done: true},
+	})
+	if s.res.Done || s.alreadyDone(heard) {
+		t.Fatal("held send must leave the matching final transcript open")
+	}
+	if !strings.Contains(strings.Join(s.results, " "), "key ctrl+Return") {
+		t.Fatal("missing held send in feedback to the model")
+	}
+}
