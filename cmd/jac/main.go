@@ -38,7 +38,7 @@ Usage:
   jac status [--json]     show the daemon state
   jac watch               print the live event stream
   jac models [download]   check or download speech models
-  jac plugin install      install the Omarchy bar plugin
+  jac plugin install      add the Omarchy bar plugin (uninstall removes it)
   jac binds               print the keybind cheat sheet the agent sees
   jac daemon              run the daemon in the foreground
   jac version
@@ -88,11 +88,14 @@ func main() {
 	case "models":
 		err = models(len(args) > 1 && args[1] == "download")
 	case "plugin":
-		if len(args) < 2 || args[1] != "install" {
-			err = errors.New("usage: jac plugin install")
-			break
+		switch {
+		case len(args) > 1 && args[1] == "install":
+			err = pluginInstall()
+		case len(args) > 1 && args[1] == "uninstall":
+			err = pluginUninstall()
+		default:
+			err = errors.New("usage: jac plugin install|uninstall")
 		}
-		err = pluginInstall()
 	case "binds":
 		err = printBinds()
 	case "version", "--version", "-v":

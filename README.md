@@ -1,0 +1,134 @@
+# JAC — Just Another Computer-use
+
+A fast voice computer-use agent for [Omarchy](https://omarchy.org) (Hyprland).
+Hold a key or say **"Benson, …"** and JAC drives your real keyboard and mouse
+like you would: your own Hyprland keybinds, Omarchy commands, apps, and Chrome
+DevTools when a Chromium browser is open. Replies are text on screen only.
+
+JAC is a Go rewrite of the macOS app Benson for Linux, with speed as the goal.
+
+## How it works
+
+```
+mic (pw-record, always warm) ──► Parakeet TDT 0.6B v2 on CPU ──► text
+         └► "Benson" keyword spotter + Silero VAD                │
+                                                                 ▼
+Hyprland bind (hold) ─► jac ptt start/stop ─► daemon ◄── jac ask / command bar
+                                                │
+           screenshot (grim, taken during STT) ─┤
+                                                ▼
+                      OpenRouter (Haiku 5.5, Sonnet 5.5 to escalate)
+                      one streamed `act` call ─► each action runs as soon
+                      as its JSON closes: uinput keys/mouse, Hyprland cursor,
+                      wtype text, omarchy commands, app launch, CDP
+                                                │
+                   omarchy-shell plugin ◄───────┘  (bar widget, edge glow,
+                   via the control socket          reply card, command bar)
+```
+
+What makes it fast:
+
+- **Everything stays warm.** One daemon keeps the speech models in memory, the
+  mic open, the uinput device created, the OpenRouter HTTP/2 connection pinged,
+  and the prompt cache primed. Nothing loads when you press the key.
+- **Speech-to-text in about 230 ms** from releasing the key, on an i5-10600.
+- **The screenshot is taken while speech is transcribed**, so turn 1 has no
+  extra wait. Screenshots take about 120 ms (full-resolution PPM, parallel
+  downscale in Go).
+- **Actions stream.** The model batches several actions into one call, and
+  each one runs as soon as its JSON object is complete, while the rest are
+  still generating.
+- **Local fast path.** "Open Obsidian" or "go to github.com" needs no model:
+  calculator was on screen 240 ms after the request.
+- **Keyboard first.** The system prompt includes a cheat sheet of *your*
+  Hyprland binds (read live from Hyprland, refreshed when your config reloads)
+  and the Omarchy command catalog, so the agent uses shortcuts and commands
+  instead of hunting for things to click.
+
+## Install
+
+```bash
+make dist && cd packaging && makepkg -si
+```
+
+Then open **JAC** from the app launcher (or run `jac start`). The first start
+runs `jac setup`, which:
+
+1. asks for an [OpenRouter key](https://openrouter.ai/keys), checks it, and
+   stores it in your keyring (`secret-tool`), or in `~/.config/jac/config.toml`;
+2. downloads the speech models (about 650 MB, once) to `~/.local/share/jac/models`;
+3. checks `/dev/uinput` access (the package ships a udev rule; log out and back
+   in once if it fails);
+4. links and enables the bar plugin.
+
+JAC does not start at login. Run `jac start` after a reboot, or opt in with
+`systemctl --user enable jac.service`.
+
+## Use
+
+| | |
+|---|---|
+| **Super + Alt + Space** (hold) | push-to-talk |
+| **"Benson, …"** | wake word (toggle with `jac wake` or the bar popup) |
+| **Super + Alt + J** | typed command bar |
+| **Super + Ctrl + Escape**, or move the mouse | stop immediately |
+
+The keybinds are registered at runtime through Hyprland's IPC. JAC never edits
+your Hyprland config. Change them in `~/.config/jac/config.toml`.
+
+CLI: `jac ask <text>`, `jac stop`, `jac status`, `jac watch` (live event
+stream), `jac binds` (the cheat sheet the agent sees), `jac quit`. See `jac help`.
+
+### Faster browser control
+
+With a Chromium-based browser started with `--remote-debugging-port=9222`, JAC
+opens URLs, reads page elements, clicks, and types through DevTools instead of
+pixels. On Omarchy, add the flag to `~/.config/chromium-flags.conf`.
+
+## Configuration
+
+`~/.config/jac/config.toml` (all optional):
+
+```toml
+model          = "anthropic/claude-haiku-5.5"   # fast model, any OpenRouter id
+deep_model     = "anthropic/claude-sonnet-5.5"  # used when the agent escalates
+reasoning      = "none"                         # fast model thinking
+deep_reasoning = "low"
+max_steps      = 25
+provider_sort  = "latency"
+wake_word      = "benson"
+wake_enabled   = true
+mic_device     = ""                             # pw-record --target
+screenshot_width  = 1280
+screenshot_height = 800
+cdp_port       = 9222
+bind_push_to_talk = "SUPER + ALT + SPACE"
+bind_stop         = "SUPER + CTRL + ESCAPE"
+bind_command_bar  = "SUPER + ALT + J"
+stop_on_mouse_move = true
+```
+
+The API key is looked up in `OPENROUTER_API_KEY`, then the keyring, then
+`api_key` in this file.
+
+## Development
+
+```bash
+go test ./...                                     # unit tests
+JAC_LIVE_INPUT=1 go test -run TestLiveDrive ./internal/agent   # types into a throwaway foot window
+JAC_TEST_TTS=1 go test ./internal/voice           # synthetic-speech tests (needs models)
+python3 tools/mock-openrouter.py 18777 /tmp/req.log   # fake provider for end-to-end runs
+```
+
+Docs: [architecture](docs/ARCHITECTURE.md), [control protocol](docs/PROTOCOL.md),
+[bar plugin](plugin/jac/README.md).
+
+Layout: `cmd/jac` (CLI and daemon entry), `internal/daemon` (wiring),
+`internal/agent` (loop, prompt, actions, fast paths), `internal/llm`
+(OpenRouter streaming), `internal/voice`, `internal/hypr`, `internal/screen`,
+`internal/input`, `internal/cdp`, `internal/ipc`, `internal/config`,
+`plugin/jac` (Omarchy shell plugin), `packaging` (PKGBUILD).
+
+## License
+
+MIT
