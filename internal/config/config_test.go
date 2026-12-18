@@ -64,6 +64,7 @@ func TestSaveKeepsChangedValues(t *testing.T) {
 	c := Default()
 	c.AlwaysOn = true
 	c.Palette = "ember"
+	c.WindowWorkspace = "new"
 	c.APIKey = "sk-or-test"
 	if err := Save(c); err != nil {
 		t.Fatal(err)
@@ -169,6 +170,30 @@ func TestLookNamesFallBack(t *testing.T) {
 	c.Character, c.Palette = "cube", "#ff79c6"
 	if c.CharacterName() != "pill" || c.PaletteName() != "aurora" {
 		t.Fatalf("unknown values: %q %q", c.CharacterName(), c.PaletteName())
+	}
+}
+
+func TestSTTProviderConfig(t *testing.T) {
+	c := Default()
+	if c.STTProviderName() != "local" {
+		t.Fatalf("default stt provider: %q", c.STTProviderName())
+	}
+	c.STTProvider = " Deepgram "
+	if c.STTProviderName() != "deepgram" {
+		t.Fatalf("normalised stt provider: %q", c.STTProviderName())
+	}
+	c.STTProvider = "unknown"
+	if c.STTProviderName() != "local" {
+		t.Fatalf("fallback stt provider: %q", c.STTProviderName())
+	}
+	t.Setenv("DEEPGRAM_API_KEY", "dg-env-key")
+	c.DeepgramAPIKey = "dg-file-key"
+	if got := c.ResolveDeepgramAPIKey(); got != "dg-env-key" {
+		t.Fatalf("env key: got %q", got)
+	}
+	t.Setenv("DEEPGRAM_API_KEY", "")
+	if got := c.ResolveDeepgramAPIKey(); got != "dg-file-key" {
+		t.Fatalf("file key: got %q", got)
 	}
 }
 

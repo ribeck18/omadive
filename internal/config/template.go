@@ -24,7 +24,7 @@ const header = `# Omadive settings.
 # follow Omadive's defaults, including improved defaults in future versions.
 #
 # Apply changes with:  omadive quit && omadive start
-# (pill, cursor and always-on gate settings also apply with: omadive config-reload)
+# (window workspace, pill, cursor and always-on gate settings also apply with: omadive config-reload)
 `
 
 // legacyHeader starts files written by Omadive 0.1.0's setup, which pinned every
@@ -57,6 +57,11 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 ~/.local/state/omadive/providers.json; delete that file to choose again), so the prompt cache stays warm.`},
 	{"live_loop", "OpenRouter", "Act while you are still talking: live transcripts and screen frames feed a continuous model loop.\nfalse = the classic listen, then screenshot-and-act turns."},
 
+	{"stt_provider", "Voice", `Speech-to-text backend: "local" (on-device Parakeet via sherpa-onnx) or "deepgram" (cloud streaming WebSocket).`},
+	{"deepgram_api_key", "Voice", `Deepgram API key (when stt_provider = "deepgram"). Prefer DEEPGRAM_API_KEY or the keyring.`},
+	{"deepgram_model", "Voice", `Deepgram streaming model (e.g. "nova-3", "nova-2").`},
+	{"deepgram_language", "Voice", `Deepgram language code: "en", "multi" (multilingual), etc.`},
+	{"deepgram_keyterms", "Voice", `Extra words or names boosted on Deepgram nova-3 (e.g. ["Omadive", "Omarchy", "Hyprland", "git"]). Note: Deepgram charges a small add-on fee when keyterms are non-empty.`},
 	{"wake_word", "Voice", "Wake word."},
 	{"wake_enabled", "Voice", `Listen for the wake word ("Omadive, ...", said oma-dive).`},
 	{"mic_device", "Voice", `Microphone (a PipeWire node name, see "pw-record --list-targets"). "" = default.`},
@@ -72,6 +77,8 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 	{"screenshot_quality", "Screen", "JPEG quality (1 to 100)."},
 
 	{"cdp_port", "Browser", "Chrome DevTools port. Start Chromium with --remote-debugging-port=<this> for faster browser control."},
+
+	{"window_workspace", "Windows", `Where Omadive opens new windows: "current" for the active workspace or "new" for the next empty workspace. Already open apps and browser tabs can still be reused.`},
 
 	{"bind_push_to_talk", "Keybinds", `Hold to talk. Registered with Hyprland while Omadive runs; your Hyprland config is never edited. "" = no bind.`},
 	{"bind_stop", "Keybinds", "Stop the current task."},

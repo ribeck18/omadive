@@ -81,6 +81,16 @@ func (c *Client) Dispatch(luaExpr string) error {
 	return okReply("dispatch", b)
 }
 
+// ExecInEmptyWorkspace builds a launch dispatcher that targets the next
+// empty workspace on the focused monitor when the new window opens.
+func ExecInEmptyWorkspace(name string, args ...string) string {
+	words := append([]string{name}, args...)
+	for i, word := range words {
+		words[i] = "'" + strings.ReplaceAll(word, "'", "'\"'\"'") + "'"
+	}
+	return fmt.Sprintf(`hl.dsp.exec_cmd(%q, { workspace = "emptynm" })`, strings.Join(words, " "))
+}
+
 // Eval runs Lua code in the compositor.
 func (c *Client) Eval(lua string) error {
 	b, err := c.Request("eval " + lua)

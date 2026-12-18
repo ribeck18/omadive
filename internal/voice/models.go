@@ -46,7 +46,14 @@ func kwsPresent(d string) bool {
 	return fileOK(filepath.Join(d, "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx")) && fileOK(filepath.Join(d, "tokens.txt"))
 }
 
-// ModelsPresent reports whether all required models exist under dir.
+// CoreModelsPresent reports whether the lightweight local models needed for
+// VAD and wake-word spotting exist under dir (used by cloud STT backends).
+func CoreModelsPresent(dir string) bool {
+	p := pathsFor(dir)
+	return kwsPresent(p.KWSDir) && fileOK(p.VAD)
+}
+
+// ModelsPresent reports whether all required models (including local Parakeet ASR) exist under dir.
 func ModelsPresent(dir string) bool {
 	p := pathsFor(dir)
 	return asrPresent(p.ASRDir) && kwsPresent(p.KWSDir) && fileOK(p.VAD)
@@ -171,9 +178,8 @@ func downloadTarBz2(ctx context.Context, url, dir, want, name string, progress f
 	return nil
 }
 
-// EnsureModels downloads and extracts any missing models into dir.
-// progress (optional) receives (model name, bytes done, total bytes).
-func EnsureModels(ctx context.Context, dir string, progress func(name string, done, total int64)) error {
+// EnsureCoreModels downloads and extracts the VAD and wake-word models into dir.
+func EnsureCoreModels(ctx context.Context, dir string, progress func(name string, done, total int64)) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -188,6 +194,19 @@ func EnsureModels(ctx context.Context, dir string, progress func(name string, do
 			return err
 		}
 	}
+	if !CoreModelsPresent(dir) {
+		return fmt.Errorf("core voice models incomplete after download in %s", dir)
+	}
+	return nil
+}
+
+// EnsureModels downloads and extracts any missing models into dir.
+// progress (optional) receives (model name, bytes done, total bytes).
+func EnsureModels(ctx context.Context, dir string, progress func(name string, done, total int64)) error {
+	if err := EnsureCoreModels(ctx, dir, progress); err != nil {
+		return err
+	}
+	p := pathsFor(dir)
 	if !asrPresent(p.ASRDir) {
 		if err := downloadTarBz2(ctx, releaseBase+"asr-models/"+asrDirName+".tar.bz2", dir, asrDirName, "parakeet-tdt-0.6b-v2", progress); err != nil {
 			return err

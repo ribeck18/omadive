@@ -1,7 +1,7 @@
 // Package voice implements Omadive's ears: a warm microphone (pw-record),
-// NVIDIA Parakeet TDT speech recognition on CPU via sherpa-onnx, a tiny
-// streaming keyword spotter for the wake word, and Silero VAD for finding
-// the end of a wake-word command.
+// speech recognition (local NVIDIA Parakeet TDT on CPU via sherpa-onnx or
+// cloud streaming via Deepgram), a tiny streaming keyword spotter for the wake
+// word, and Silero VAD for speech detection and segmentation.
 package voice
 
 import (
@@ -96,12 +96,18 @@ type Event struct {
 }
 
 type Config struct {
-	ModelsDir   string
-	WakeWord    string // "omadive"
-	WakeEnabled bool
-	AlwaysOn    bool // transcribe every phrase (the daemon decides what is a command)
-	Threads     int  // ASR threads (default 4)
-	Device      string
+	ModelsDir        string
+	WakeWord         string // "omadive"
+	WakeEnabled      bool
+	AlwaysOn         bool // transcribe every phrase (the daemon decides what is a command)
+	Threads          int  // ASR threads (default 4)
+	Device           string
+	STTProvider      string   // "local" (default) | "deepgram"
+	DeepgramAPIKey   string
+	DeepgramModel    string   // default "nova-3"
+	DeepgramLanguage string   // default "en"
+	DeepgramKeyterms []string // extra terms boosted on nova-3
+	DeepgramURL      string   // optional override (tests or proxy)
 }
 
 // Engine owns the microphone, models and wake loop. All methods are safe for
@@ -112,6 +118,13 @@ type Engine struct {
 
 	asrMu sync.Mutex
 	asr   *sherpa.OfflineRecognizer
+
+	useDeepgram  bool
+	dgCfg        deepgramConfig
+	streamCtx    context.Context
+	streamCancel context.CancelFunc
+	pttStreamMu  sync.Mutex
+	pttStream    *deepgramStream
 
 	kws     *sherpa.KeywordSpotter
 	kwsLine string
@@ -140,13 +153,15 @@ type Engine struct {
 
 	// Live transcripts. partGen identifies the current utterance; partials
 	// from an older one are dropped. emitMu orders partials before the final.
-	partGen  atomic.Uint64
-	partMu   sync.Mutex
-	partJob  *partialJob
-	partLast partialResult
-	partSig  chan struct{}
-	partStop chan struct{}
-	emitMu   sync.Mutex
+	partGen      atomic.Uint64
+	partMu       sync.Mutex
+	partJob      *partialJob
+	partLast     partialResult
+	partSig      chan struct{}
+	partStop     chan struct{}
+	emitMu       sync.Mutex
+	partLastText string
+	partLastGen  uint64
 }
 
 type partialMode int
@@ -181,46 +196,102 @@ func New(cfg Config) (*Engine, error) {
 		home, _ := os.UserHomeDir()
 		cfg.ModelsDir = filepath.Join(home, ".local/share/omadive/models")
 	}
-	if !ModelsPresent(cfg.ModelsDir) {
-		return nil, fmt.Errorf("voice models missing in %s (run EnsureModels)", cfg.ModelsDir)
+	provider := strings.ToLower(strings.TrimSpace(cfg.STTProvider))
+	if provider == "" {
+		provider = "local"
 	}
+	switch provider {
+	case "local":
+		if !ModelsPresent(cfg.ModelsDir) {
+			return nil, fmt.Errorf("voice models missing in %s (run EnsureModels)", cfg.ModelsDir)
+		}
+	case "deepgram":
+		if strings.TrimSpace(cfg.DeepgramAPIKey) == "" {
+			return nil, errors.New("deepgram STT selected but no API key set (set DEEPGRAM_API_KEY or deepgram_api_key)")
+		}
+		if !CoreModelsPresent(cfg.ModelsDir) {
+			return nil, fmt.Errorf("core voice models (VAD/KWS) missing in %s (run EnsureCoreModels)", cfg.ModelsDir)
+		}
+	default:
+		return nil, fmt.Errorf("unknown stt_provider %q (want local or deepgram)", cfg.STTProvider)
+	}
+	cfg.STTProvider = provider
+
 	t0 := time.Now()
+	sctx, scancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:      cfg,
-		paths:    pathsFor(cfg.ModelsDir),
-		ring:     newRing(ringSeconds * sampleRate),
-		events:   make(chan Event, 256),
-		partSig:  make(chan struct{}, 1),
-		partStop: make(chan struct{}),
+		cfg:          cfg,
+		paths:        pathsFor(cfg.ModelsDir),
+		ring:         newRing(ringSeconds * sampleRate),
+		events:       make(chan Event, 256),
+		partSig:      make(chan struct{}, 1),
+		partStop:     make(chan struct{}),
+		streamCtx:    sctx,
+		streamCancel: scancel,
 	}
 	e.wakeEnabled.Store(cfg.WakeEnabled)
 	e.alwaysOn.Store(cfg.AlwaysOn)
 
-	e.asr = newASR(e.paths.ASRDir, cfg.Threads)
-	if e.asr == nil {
-		return nil, errors.New("failed to load Parakeet model")
+	if provider == "deepgram" {
+		model := strings.TrimSpace(cfg.DeepgramModel)
+		if model == "" {
+			model = defaultDeepgramModel
+		}
+		lang := strings.TrimSpace(cfg.DeepgramLanguage)
+		if lang == "" {
+			lang = defaultDeepgramLang
+		}
+		e.useDeepgram = true
+		e.dgCfg = deepgramConfig{
+			URL:      cfg.DeepgramURL,
+			APIKey:   strings.TrimSpace(cfg.DeepgramAPIKey),
+			Model:    model,
+			Language: lang,
+			Keyterms: cfg.DeepgramKeyterms,
+		}
+	} else {
+		e.asr = newASR(e.paths.ASRDir, cfg.Threads)
+		if e.asr == nil {
+			scancel()
+			return nil, errors.New("failed to load Parakeet model")
+		}
 	}
 	spotter, line, err := newKWS(e.paths.KWSDir, cfg.WakeWord)
 	if err != nil {
+		scancel()
 		return nil, err
 	}
 	e.kws, e.kwsLine = spotter, line
 	e.vad = newVAD(e.paths.VAD)
 	if e.vad == nil {
+		scancel()
 		return nil, errors.New("failed to load Silero VAD")
 	}
 	e.ambVAD = newAmbientVAD(e.paths.VAD)
 	if e.ambVAD == nil {
+		scancel()
 		return nil, errors.New("failed to load Silero VAD (always-on)")
 	}
 	e.gateVAD = newGateVAD(e.paths.VAD)
 	if e.gateVAD == nil {
+		scancel()
 		return nil, errors.New("failed to load Silero VAD (gate)")
 	}
 	e.proc = newProcessor(e)
-	go e.partialLoop()
+	if !e.useDeepgram {
+		go e.partialLoop()
+	}
 	e.LoadTime = time.Since(t0)
 	return e, nil
+}
+
+// Provider describes the active speech-to-text backend (e.g. "local (parakeet)"
+// or "deepgram (nova-3)").
+func (e *Engine) Provider() string {
+	if e.useDeepgram {
+		return "deepgram (" + e.dgCfg.Model + ")"
+	}
+	return "local (parakeet)"
 }
 
 // newUtterance starts a new live-transcript generation: partials still being
@@ -255,9 +326,49 @@ func (e *Engine) lastPartial(pos int64) (string, bool) {
 	return p.raw, true
 }
 
+func (e *Engine) emitPartial(raw string, gen uint64, mode partialMode) {
+	text, addressed := raw, 0.0
+	switch mode {
+	case partialWake:
+		// Same check as the final transcript: if ASR doesn't hear the
+		// wake word, the keyword spotter misfired and nothing is acted on.
+		if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
+			text = out
+		} else {
+			text = ""
+		}
+	case partialAmbient:
+		if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
+			text, addressed = out, 1
+		}
+	}
+	text = strings.TrimSpace(text)
+	// A one-word partial is never actionable yet (and local Parakeet can make up
+	// a word on near-silence): wait for at least two words.
+	if len(strings.Fields(text)) < 2 {
+		return
+	}
+	e.emitMu.Lock()
+	defer e.emitMu.Unlock()
+	if gen != e.partGen.Load() {
+		return
+	}
+	if text == e.partLastText && gen == e.partLastGen {
+		return
+	}
+	e.partLastText, e.partLastGen = text, gen
+	e.emit(Event{Type: Partial, Text: text, Value: addressed})
+}
+
+func (e *Engine) startDeepgramStream(from, pos int64, mode partialMode) *deepgramStream {
+	gen := e.partGen.Load()
+	preRoll := e.ring.Slice(from, pos)
+	return newDeepgramStream(e.streamCtx, e.dgCfg, preRoll, pos, func(raw string) {
+		e.emitPartial(raw, gen, mode)
+	})
+}
+
 func (e *Engine) partialLoop() {
-	var lastText string
-	var lastGen uint64
 	for {
 		select {
 		case <-e.partStop:
@@ -278,33 +389,7 @@ func (e *Engine) partialLoop() {
 		e.partMu.Lock()
 		e.partLast = partialResult{raw: raw, to: job.to, gen: job.gen}
 		e.partMu.Unlock()
-		text, addressed := raw, 0.0
-		switch job.mode {
-		case partialWake:
-			// Same check as the final transcript: if ASR doesn't hear the
-			// wake word, the keyword spotter misfired and nothing is acted on.
-			if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
-				text = out
-			} else {
-				text = ""
-			}
-		case partialAmbient:
-			if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
-				text, addressed = out, 1
-			}
-		}
-		text = strings.TrimSpace(text)
-		// Parakeet makes up a word ("Yeah.") on near-silence, and a
-		// one-word partial is never actionable yet: wait for more.
-		if len(strings.Fields(text)) < 2 || (text == lastText && job.gen == lastGen) {
-			continue
-		}
-		lastText, lastGen = text, job.gen
-		e.emitMu.Lock()
-		if job.gen == e.partGen.Load() {
-			e.emit(Event{Type: Partial, Text: text, Value: addressed})
-		}
-		e.emitMu.Unlock()
+		e.emitPartial(raw, job.gen, job.mode)
 	}
 }
 
@@ -398,6 +483,15 @@ func (e *Engine) Close() {
 	default:
 		close(e.partStop)
 	}
+	if e.streamCancel != nil {
+		e.streamCancel()
+	}
+	e.pttStreamMu.Lock()
+	if e.pttStream != nil {
+		e.pttStream.Cancel()
+		e.pttStream = nil
+	}
+	e.pttStreamMu.Unlock()
 	e.asrMu.Lock()
 	defer e.asrMu.Unlock()
 	if e.proc != nil {
@@ -452,12 +546,22 @@ func (e *Engine) AlwaysOn() bool { return e.alwaysOn.Load() }
 
 // BeginPTT marks the start of a push-to-talk recording (with pre-roll).
 func (e *Engine) BeginPTT() {
-	mark := e.ring.Pos() - int64(pttPreRoll*sampleRate/time.Second)
+	pos := e.ring.Pos()
+	mark := pos - int64(pttPreRoll*sampleRate/time.Second)
 	if mark < 0 {
 		mark = 0
 	}
 	e.newUtterance()
 	e.pttMark.Store(mark)
+	if e.useDeepgram {
+		st := e.startDeepgramStream(mark, pos, partialPTT)
+		e.pttStreamMu.Lock()
+		if e.pttStream != nil {
+			e.pttStream.Cancel()
+		}
+		e.pttStream = st
+		e.pttStreamMu.Unlock()
+	}
 	e.pttActive.Store(true)
 }
 
@@ -465,6 +569,12 @@ func (e *Engine) BeginPTT() {
 func (e *Engine) CancelPTT() {
 	e.newUtterance()
 	e.pttActive.Store(false)
+	e.pttStreamMu.Lock()
+	if e.pttStream != nil {
+		e.pttStream.Cancel()
+		e.pttStream = nil
+	}
+	e.pttStreamMu.Unlock()
 	e.proc.requestReset()
 }
 
@@ -473,19 +583,39 @@ func (e *Engine) EndPTT() (string, error) {
 	if !e.pttActive.Swap(false) {
 		return "", nil
 	}
-	samples := e.ring.Slice(e.pttMark.Load(), e.ring.Pos())
+	endPos := e.ring.Pos()
+	samples := e.ring.Slice(e.pttMark.Load(), endPos)
+	e.pttStreamMu.Lock()
+	st := e.pttStream
+	e.pttStream = nil
+	e.pttStreamMu.Unlock()
 	e.newUtterance()
 	e.proc.requestReset()
 	if !e.hasSpeech(samples) {
+		if st != nil {
+			st.Cancel()
+		}
 		return "", nil
+	}
+	if st != nil {
+		st.SendFromRing(e.ring, endPos)
+		ctx, cancel := context.WithTimeout(e.streamCtx, deepgramDialTimeout+deepgramFinishTimeout)
+		defer cancel()
+		return st.Finish(ctx)
 	}
 	return e.Transcribe(samples)
 }
 
-// Transcribe runs Parakeet on 16 kHz mono samples.
+// Transcribe runs speech recognition on 16 kHz mono samples.
 func (e *Engine) Transcribe(samples []float32) (string, error) {
 	if len(samples)*1000/sampleRate < minTranscribeMs {
 		return "", nil
+	}
+	if e.useDeepgram {
+		st := newDeepgramStream(e.streamCtx, e.dgCfg, samples, 0, nil)
+		ctx, cancel := context.WithTimeout(e.streamCtx, deepgramDialTimeout+deepgramFinishTimeout)
+		defer cancel()
+		return st.Finish(ctx)
 	}
 	// Parakeet is happier with a little silence padding at the end.
 	padded := make([]float32, len(samples)+sampleRate/4)

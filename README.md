@@ -59,7 +59,9 @@ Keybinds are registered dynamically via Hyprland IPC while Omadive runs.
 
 **Common CLI commands:** `omadive start`, `omadive quit`, `omadive ask "<text>"`, `omadive stop`, `omadive wake [on|off]`, `omadive always-on [on|off]`, `omadive status`, `omadive watch`, `omadive binds`.
 
-**Configuration:** Run `omadive config` to view/sync `~/.config/omadive/config.toml`. Every option (models, wake word, always-on gate, keybinds, pill appearance) is documented in the file with its default commented out — uncomment a line to override it, then run `omadive config-reload` (for pill, cursor, and gate changes) or `omadive quit && omadive start`.
+**Configuration:** Run `omadive config` to view/sync `~/.config/omadive/config.toml`. Every option is documented in the file with its default commented out. Uncomment a line to override it, then run `omadive config-reload` for window workspace, pill, cursor, and gate changes, or `omadive quit && omadive start` for other changes.
+
+**Window placement:** Set `window_workspace = "new"` to launch new windows on the next empty workspace on the focused monitor. Use `window_workspace = "current"` (the default) to open them on the active workspace. Omadive can still focus an app that's already open or reuse a browser tab.
 
 ## Docs & License
 

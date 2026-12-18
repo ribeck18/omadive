@@ -32,8 +32,13 @@ type Config struct {
 	LiveLoop bool `toml:"live_loop"`
 
 	// Voice
-	WakeWord    string `toml:"wake_word"`
-	WakeEnabled bool   `toml:"wake_enabled"`
+	STTProvider      string   `toml:"stt_provider"`      // "local" (Parakeet) | "deepgram"
+	DeepgramAPIKey   string   `toml:"deepgram_api_key"`  // prefer DEEPGRAM_API_KEY or the keyring
+	DeepgramModel    string   `toml:"deepgram_model"`    // default "nova-3"
+	DeepgramLanguage string   `toml:"deepgram_language"` // default "en" ("multi" for multilingual)
+	DeepgramKeyterms []string `toml:"deepgram_keyterms"` // extra terms boosted on nova-3
+	WakeWord         string   `toml:"wake_word"`
+	WakeEnabled      bool     `toml:"wake_enabled"`
 	// Always-on: listen to every phrase, no wake word or key. A decision
 	// model on OpenRouter judges whether each phrase is a command.
 	AlwaysOn      bool    `toml:"always_on"`
@@ -50,6 +55,9 @@ type Config struct {
 
 	// Browser
 	CDPPort int `toml:"cdp_port"`
+
+	// Where Omadive launches new windows: current or new.
+	WindowWorkspace string `toml:"window_workspace"`
 
 	// Hyprland binds (registered at runtime, never written to your config)
 	BindPushToTalk string `toml:"bind_push_to_talk"`
@@ -68,6 +76,9 @@ type Config struct {
 	Palette      string `toml:"palette"`       // one of Palettes
 	PillPosition string `toml:"pill_position"` // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
 }
+
+// STTProviders are the supported speech-to-text backends. The first is the default.
+var STTProviders = []string{"local", "deepgram"}
 
 // Characters are the looks the companion can take. Each one has its own
 // cursor form for drive mode. The first is the default.
@@ -88,6 +99,9 @@ func oneOf(v string, list []string) string {
 	return list[0]
 }
 
+// STTProviderName is the configured STT provider, or "local" if unset/unknown.
+func (c Config) STTProviderName() string { return oneOf(c.STTProvider, STTProviders) }
+
 // CharacterName is the configured character, or the default if the value
 // isn't one of Characters.
 func (c Config) CharacterName() string { return oneOf(c.Character, Characters) }
@@ -107,8 +121,12 @@ func Default() Config {
 		MaxSteps:        25,
 		ProviderSort:    "latency",
 		ProviderOrder:   []string{},
-		LiveLoop:        true,
-		WakeWord:        "omadive",
+		LiveLoop:         true,
+		STTProvider:      "local",
+		DeepgramModel:    "nova-3",
+		DeepgramLanguage: "en",
+		DeepgramKeyterms: []string{},
+		WakeWord:         "omadive",
 		WakeEnabled:     true,
 		GateModel:       "typesafe/jev-1.16",
 		GateThreshold:   0.6,
@@ -118,6 +136,7 @@ func Default() Config {
 		ShotHeight:      800,
 		ShotQuality:     70,
 		CDPPort:         9222,
+		WindowWorkspace: "current",
 		BindPushToTalk:  "SUPER + ALT + SPACE",
 		BindStop:        "SUPER + CTRL + ESCAPE",
 		BindCommandBar:  "SUPER + ALT + J",
@@ -188,34 +207,54 @@ func (c Config) ResolveAPIKey() string {
 	if k := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); k != "" {
 		return k
 	}
-	if k := keyringLookup(); k != "" {
+	if k := keyringLookup("openrouter"); k != "" {
 		return k
 	}
 	return strings.TrimSpace(c.APIKey)
 }
 
-func keyringLookup() string {
+// ResolveDeepgramAPIKey finds the Deepgram key: env, then Secret Service, then the config file.
+func (c Config) ResolveDeepgramAPIKey() string {
+	if k := strings.TrimSpace(os.Getenv("DEEPGRAM_API_KEY")); k != "" {
+		return k
+	}
+	if k := keyringLookup("deepgram"); k != "" {
+		return k
+	}
+	return strings.TrimSpace(c.DeepgramAPIKey)
+}
+
+func keyringLookup(key string) string {
 	if _, err := exec.LookPath("secret-tool"); err != nil {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "secret-tool", "lookup", "service", "omadive", "key", "openrouter").Output()
+	out, err := exec.CommandContext(ctx, "secret-tool", "lookup", "service", "omadive", "key", key).Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
 }
 
-// StoreKey saves the key in the Secret Service keyring.
+// StoreKey saves the OpenRouter key in the Secret Service keyring.
 func StoreKey(key string) error {
+	return storeKeyringKey("Omadive OpenRouter API key", "openrouter", key)
+}
+
+// StoreDeepgramKey saves the Deepgram key in the Secret Service keyring.
+func StoreDeepgramKey(key string) error {
+	return storeKeyringKey("Omadive Deepgram API key", "deepgram", key)
+}
+
+func storeKeyringKey(label, keyName, secret string) error {
 	if _, err := exec.LookPath("secret-tool"); err != nil {
 		return errors.New("secret-tool not found")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "secret-tool", "store", "--label=Omadive OpenRouter API key", "service", "omadive", "key", "openrouter")
-	cmd.Stdin = strings.NewReader(key)
+	cmd := exec.CommandContext(ctx, "secret-tool", "store", "--label="+label, "service", "omadive", "key", keyName)
+	cmd.Stdin = strings.NewReader(secret)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return errors.New(strings.TrimSpace(string(out)) + ": " + err.Error())

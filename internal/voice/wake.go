@@ -25,6 +25,9 @@ type processor struct {
 	ambLastVoc  int64 // ring position of the last chunk Silero called speech
 	ambStart    int64 // ring position where the current always-on phrase began
 
+	wakeStream *deepgramStream
+	ambStream  *deepgramStream
+
 	lastPartial int64 // ring position of the last live-transcript request
 }
 
@@ -41,7 +44,23 @@ func newProcessor(e *Engine) *processor {
 	return &processor{e: e, stream: sherpa.NewKeywordStream(e.kws), lastWake: -1 << 40}
 }
 
+func (p *processor) cancelWakeStream() {
+	if p.wakeStream != nil {
+		p.wakeStream.Cancel()
+		p.wakeStream = nil
+	}
+}
+
+func (p *processor) cancelAmbStream() {
+	if p.ambStream != nil {
+		p.ambStream.Cancel()
+		p.ambStream = nil
+	}
+}
+
 func (p *processor) close() {
+	p.cancelWakeStream()
+	p.cancelAmbStream()
 	if p.stream != nil {
 		sherpa.DeleteOnlineStream(p.stream)
 		p.stream = nil
@@ -80,6 +99,7 @@ func (p *processor) handle(chunk []float32, pos int64) {
 	e := p.e
 	if p.reset.Swap(false) {
 		p.freshStream()
+		p.cancelWakeStream()
 		p.capturing = false
 		e.capturing.Store(false)
 		e.vad.Reset()
@@ -90,7 +110,14 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		e.emit(Event{Type: Level, Value: levelFromRMS(rmsOf(chunk))})
 	}
 	if ptt {
-		if p.partialDue(pos) {
+		if e.useDeepgram {
+			e.pttStreamMu.Lock()
+			st := e.pttStream
+			e.pttStreamMu.Unlock()
+			if st != nil {
+				st.SendFromRing(e.ring, pos)
+			}
+		} else if p.partialDue(pos) {
 			e.requestPartial(e.pttMark.Load(), pos, partialPTT)
 		}
 		return
@@ -125,6 +152,10 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		p.capturing = true
 		e.capturing.Store(true)
 		e.vad.Reset()
+		if e.useDeepgram {
+			p.cancelWakeStream()
+			p.wakeStream = e.startDeepgramStream(pos-samplesOf(wakePreRoll), pos, partialWake)
+		}
 		e.emit(Event{Type: WakeDetected})
 		return
 	}
@@ -141,6 +172,9 @@ func (p *processor) finish(pos int64) {
 
 func (p *processor) captureStep(chunk []float32, pos int64) {
 	e := p.e
+	if p.wakeStream != nil {
+		p.wakeStream.SendFromRing(e.ring, pos)
+	}
 	e.vad.AcceptWaveform(chunk)
 	elapsed := pos - p.detPos
 	if !p.speechSeen && e.vad.IsSpeech() {
@@ -155,22 +189,36 @@ func (p *processor) captureStep(chunk []float32, pos int64) {
 	}
 	switch {
 	case segDone || elapsed >= samplesOf(wakeMaxCapture):
-		// The newest live transcript is the final one when it already
-		// covers all the speech (it usually does: they keep coming during
-		// the trailing silence), which saves a whole transcription.
-		// Silero ends a segment after wakeSilence of quiet: speech ended
-		// about then.
-		text, ok := "", false
-		if segDone {
-			text, ok = e.lastPartial(pos - samplesOf(wakeSilence-150*time.Millisecond))
-		}
-		p.finish(pos)
-		if !ok {
+		var text string
+		if st := p.wakeStream; st != nil {
+			p.wakeStream = nil
+			p.finish(pos)
+			ctx, cancel := context.WithTimeout(e.streamCtx, deepgramDialTimeout+deepgramFinishTimeout)
 			var err error
-			text, err = e.Transcribe(e.ring.Slice(p.detPos-samplesOf(wakePreRoll), pos))
+			text, err = st.Finish(ctx)
+			cancel()
 			if err != nil {
 				e.emit(Event{Type: Error, Err: err})
 				return
+			}
+		} else {
+			// The newest live transcript is the final one when it already
+			// covers all the speech (it usually does: they keep coming during
+			// the trailing silence), which saves a whole transcription.
+			// Silero ends a segment after wakeSilence of quiet: speech ended
+			// about then.
+			ok := false
+			if segDone {
+				text, ok = e.lastPartial(pos - samplesOf(wakeSilence-150*time.Millisecond))
+			}
+			p.finish(pos)
+			if !ok {
+				var err error
+				text, err = e.Transcribe(e.ring.Slice(p.detPos-samplesOf(wakePreRoll), pos))
+				if err != nil {
+					e.emit(Event{Type: Error, Err: err})
+					return
+				}
 			}
 		}
 		out, ok := StripWakeStrict(text, e.cfg.WakeWord)
@@ -179,16 +227,18 @@ func (p *processor) captureStep(chunk []float32, pos int64) {
 		}
 		e.emit(Event{Type: Utterance, Text: out})
 	case !p.speechSeen && elapsed >= samplesOf(wakeNoSpeech):
+		p.cancelWakeStream()
 		p.finish(pos)
 		e.emit(Event{Type: Utterance, Text: ""})
 	default:
-		if p.speechSeen && p.partialDue(pos) {
+		if !e.useDeepgram && p.speechSeen && p.partialDue(pos) {
 			e.requestPartial(p.detPos-samplesOf(wakePreRoll), pos, partialWake)
 		}
 	}
 }
 
 func (p *processor) ambientReset() {
+	p.cancelAmbStream()
 	if p.e.ambVAD != nil {
 		p.e.ambVAD.Reset()
 	}
@@ -214,22 +264,44 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 			p.lastPartial = pos
 			e.newUtterance()
 			e.emit(Event{Type: Hearing, Value: 1})
+			if e.useDeepgram {
+				p.cancelAmbStream()
+				p.ambStream = e.startDeepgramStream(p.ambStart, pos, partialAmbient)
+			}
 		}
 	}
 	if p.ambSpeaking {
 		e.emit(Event{Type: Level, Value: levelFromRMS(rmsOf(chunk))})
+		if p.ambStream != nil {
+			p.ambStream.SendFromRing(e.ring, pos)
+		}
 	}
 	for !v.IsEmpty() {
 		v.Pop()
 		p.ambSpeaking = false
-		text, ok := e.lastPartial(pos - samplesOf(ambientSilence-150*time.Millisecond))
-		e.newUtterance()
-		if !ok {
+		var text string
+		if st := p.ambStream; st != nil {
+			p.ambStream = nil
+			e.newUtterance()
+			ctx, cancel := context.WithTimeout(e.streamCtx, deepgramDialTimeout+deepgramFinishTimeout)
 			var err error
-			// Use the same lead-in as live transcripts. Silero can miss the first word.
-			if text, err = e.Transcribe(e.ring.Slice(p.ambStart, pos)); err != nil {
+			text, err = st.Finish(ctx)
+			cancel()
+			if err != nil {
 				e.emit(Event{Type: Error, Err: err})
 				continue
+			}
+		} else {
+			var ok bool
+			text, ok = e.lastPartial(pos - samplesOf(ambientSilence-150*time.Millisecond))
+			e.newUtterance()
+			if !ok {
+				var err error
+				// Use the same lead-in as live transcripts. Silero can miss the first word.
+				if text, err = e.Transcribe(e.ring.Slice(p.ambStart, pos)); err != nil {
+					e.emit(Event{Type: Error, Err: err})
+					continue
+				}
 			}
 		}
 		addressed := 0.0
@@ -239,12 +311,13 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 		e.emit(Event{Type: Heard, Text: strings.TrimSpace(text), Value: addressed})
 	}
 	if p.ambSpeaking && pos-p.ambLastVoc > samplesOf(ambientQuiet) {
+		p.cancelAmbStream()
 		p.ambSpeaking = false // too short to be a phrase
 		e.newUtterance()
 		e.emit(Event{Type: Hearing, Value: 0})
 		return
 	}
-	if p.ambSpeaking && p.partialDue(pos) {
+	if !e.useDeepgram && p.ambSpeaking && p.partialDue(pos) {
 		e.requestPartial(p.ambStart, pos, partialAmbient)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ribeck18/omadive/internal/cdp"
+	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/screen"
 )
@@ -50,6 +51,8 @@ type Hands struct {
 	Run      Runner
 	// Start launches a detached program (apps keep running after Omadive).
 	Start func(name string, args ...string) error
+	// NewWindowWorkspace reports whether new windows should use an empty workspace.
+	NewWindowWorkspace func() bool
 
 	mu       sync.Mutex
 	expected [2]float64 // where Omadive last put the cursor (global logical)
@@ -381,10 +384,40 @@ func (h *Hands) launch(ctx context.Context, name string) (string, error) {
 	if score < 0.6 {
 		return "", fmt.Errorf("no installed app matches %q", name)
 	}
-	if err := h.Start("omarchy-launch-or-focus", app.WindowPattern(), "uwsm-app -- "+app.ID); err != nil {
+	if err := h.startWindow(ctx, app.WindowPattern(), "uwsm-app", "--", app.ID); err != nil {
 		return "", err
 	}
 	return "opened " + app.Name, nil
+}
+
+// startWindow applies placement to the launch command. The focus branch of
+// omarchy-launch-or-focus can still reuse a window on any workspace.
+func (h *Hands) startWindow(ctx context.Context, windowPattern, name string, args ...string) error {
+	inNewWorkspace := h.NewWindowWorkspace != nil && h.NewWindowWorkspace()
+	if inNewWorkspace {
+		if name == "uwsm-app" {
+			// A scope keeps the app in the process tree matched by Hyprland's
+			// exec rule. A systemd service starts it in a separate process tree.
+			args = append([]string{"-t", "scope"}, args...)
+		}
+		args = []string{"dispatch", hypr.ExecInEmptyWorkspace(name, args...)}
+		name = "hyprctl"
+	}
+	if windowPattern != "" {
+		args = append([]string{windowPattern, "--", name}, args...)
+		name = "omarchy-launch-or-focus"
+	}
+	if inNewWorkspace {
+		out, err := h.Run(ctx, name, args...)
+		if err != nil {
+			return fmt.Errorf("open in new workspace: %w: %s", err, strings.TrimSpace(out))
+		}
+		if reply := strings.TrimSpace(out); reply != "ok" && (reply != "" || windowPattern == "") {
+			return fmt.Errorf("open in new workspace: unexpected Hyprland reply %q", reply)
+		}
+		return nil
+	}
+	return h.Start(name, args...)
 }
 
 func normalizeURL(raw string) (string, error) {
@@ -434,7 +467,7 @@ func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, 
 			}
 		}
 	}
-	if err := h.Start("xdg-open", target); err != nil {
+	if err := h.startWindow(ctx, "", "xdg-open", target); err != nil {
 		return "", err
 	}
 	return "opened", nil

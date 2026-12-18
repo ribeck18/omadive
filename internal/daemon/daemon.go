@@ -146,6 +146,11 @@ func Run(ctx context.Context) error {
 			return string(out), err
 		},
 		Start: startDetached,
+		NewWindowWorkspace: func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return strings.EqualFold(strings.TrimSpace(d.cfg.WindowWorkspace), "new")
+		},
 	}
 	d.agent = &agent.Agent{
 		LLM: d.llm,
@@ -313,6 +318,7 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.cfg.Character, d.cfg.Palette = cfg.Character, cfg.Palette
 			d.cfg.GateModel, d.cfg.GateThreshold = cfg.GateModel, cfg.GateThreshold
 			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
+			d.cfg.WindowWorkspace = cfg.WindowWorkspace
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
 		}
@@ -327,14 +333,34 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 // ---- voice ----
 
 func (d *Daemon) startVoice(ctx context.Context) {
-	if !voice.ModelsPresent(d.cfg.ModelsDir) {
+	provider := d.cfg.STTProviderName()
+	dgKey := d.cfg.ResolveDeepgramAPIKey()
+	if provider == "deepgram" {
+		if dgKey == "" {
+			d.fail("no Deepgram API key: set DEEPGRAM_API_KEY, run `omadive setup`, or set deepgram_api_key in config.toml")
+			return
+		}
+		if !voice.CoreModelsPresent(d.cfg.ModelsDir) {
+			d.fail("core speech models missing: run `omadive setup` (typed commands still work)")
+			return
+		}
+	} else if !voice.ModelsPresent(d.cfg.ModelsDir) {
 		d.fail("speech models missing: run `omadive setup` (typed commands still work)")
 		return
 	}
 	t0 := time.Now()
 	eng, err := voice.New(voice.Config{
-		ModelsDir: d.cfg.ModelsDir, WakeWord: d.cfg.WakeWord, WakeEnabled: d.cfg.WakeEnabled, AlwaysOn: d.cfg.AlwaysOn,
-		Threads: d.cfg.ASRThreads, Device: d.cfg.MicDevice,
+		ModelsDir:        d.cfg.ModelsDir,
+		WakeWord:         d.cfg.WakeWord,
+		WakeEnabled:      d.cfg.WakeEnabled,
+		AlwaysOn:         d.cfg.AlwaysOn,
+		Threads:          d.cfg.ASRThreads,
+		Device:           d.cfg.MicDevice,
+		STTProvider:      provider,
+		DeepgramAPIKey:   dgKey,
+		DeepgramModel:    d.cfg.DeepgramModel,
+		DeepgramLanguage: d.cfg.DeepgramLanguage,
+		DeepgramKeyterms: d.cfg.DeepgramKeyterms,
 	})
 	if err != nil {
 		d.fail("speech engine: " + err.Error())
@@ -347,7 +373,8 @@ func (d *Daemon) startVoice(ctx context.Context) {
 	d.mu.Lock()
 	d.voice = eng
 	d.mu.Unlock()
-	log.Printf("voice ready in %s", time.Since(t0).Round(time.Millisecond))
+	log.Printf("voice ready in %s (%s)", time.Since(t0).Round(time.Millisecond), eng.Provider())
+	d.setState("", func(s *ipc.Status) { s.STT = eng.Provider() })
 	if d.snapshot().State == "error" {
 		d.setState("idle", nil)
 		d.refreshReady()
