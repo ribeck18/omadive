@@ -17,6 +17,7 @@ Send one line, read one line back, close. A reply with `"ok":false` carries `"er
 | `ask` | `text` | `{"ok":true}` run a typed command |
 | `stop` | | `{"ok":true}` cancel the running task and listening |
 | `wake` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` |
+| `always_on` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` (field carries the new always-on value) |
 | `config_reload` | | `{"ok":true}` |
 
 ## Subscription
@@ -37,7 +38,14 @@ The first event is always a full `status`.
   "reply": "",                // last text the agent showed the user
   "error": "",
   "step": 0,                  // current turn in the task
-  "since": 1765900000123      // unix ms when the state began
+  "since": 1765900000123,     // unix ms when the state began
+  "always_on": false,         // listening for commands without wake word or key
+  "hearing": false,           // always-on: someone is speaking; not yet judged a command
+  "pill": {                   // floating companion, from config.toml
+    "enabled": true,
+    "color": "",              // "#rrggbb"; empty = Omarchy theme accent
+    "position": "bottom-center" // bottom-center|bottom-left|bottom-right|top-center|top-left|top-right
+  }
 }
 ```
 
@@ -48,7 +56,8 @@ The first event is always a full `status`.
 | `status` | `status` (Status) — sent on every state change |
 | `level` | `value` 0..1 microphone level while listening (≈ 20 Hz) |
 | `transcript` | `text`, `final` (bool) |
-| `action` | `op`, `summary` (short human text, e.g. "click Send") |
+| `action` | `op`, `summary` (short human text, e.g. "click Send"); `x`, `y` for pointer ops (click, double_click, right_click, middle_click, move, drag end) |
+| `cursor` | `x`, `y`, `ms` — the agent's pointer glides from where it is to (`x`,`y`) over `ms` milliseconds (ease-out). The real cursor is hidden while the agent drives, so the overlay draws it. |
 | `reply` | `text` — the agent's message for the reply card |
 | `error` | `message` |
 
@@ -64,7 +73,13 @@ Example:
 {"type":"status","status":{"state":"idle",...}}
 ```
 
+Coordinates in `cursor` and `action` are global logical Hyprland layout
+coordinates (the same space as `hyprctl cursorpos` and monitor `x`/`y`).
+
+The agent "drives" from its first `cursor` event of a task until the state
+returns to `idle` or `error`.
+
 ## CLI mapping
 
-`jac ptt start|stop`, `jac ask <text>`, `jac stop`, `jac wake [on|off]`,
+`jac ptt start|stop`, `jac ask <text>`, `jac stop`, `jac wake [on|off]`, `jac always-on [on|off]`,
 `jac status [--json]`, `jac watch` (prints the event stream).

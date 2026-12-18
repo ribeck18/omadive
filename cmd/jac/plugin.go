@@ -67,6 +67,10 @@ func pluginInstall() error {
 	_ = exec.Command("omarchy-shell", "-q", "shell", "rescanPlugins").Run()
 	out, err := exec.Command("omarchy", "plugin", "enable", pluginID, "right", "--before", "omarchy.clock").CombinedOutput()
 	if err != nil {
+		// The clock isn't always in the right section; any spot there works.
+		out, err = exec.Command("omarchy", "plugin", "enable", pluginID, "right").CombinedOutput()
+	}
+	if err != nil {
 		return fmt.Errorf("omarchy plugin enable: %s", strings.TrimSpace(string(out)))
 	}
 	fmt.Println("✓ enabled on the Omarchy bar")

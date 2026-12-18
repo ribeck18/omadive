@@ -45,6 +45,16 @@ type Status struct {
 	Error      string `json:"error"`
 	Step       int    `json:"step"`
 	Since      int64  `json:"since"`
+	AlwaysOn   bool   `json:"always_on"` // listening without wake word or key
+	Hearing    bool   `json:"hearing"`   // always-on: speech in progress, not yet a command
+	Pill       Pill   `json:"pill"`
+}
+
+// Pill is the floating on-screen companion's appearance (from config.toml).
+type Pill struct {
+	Enabled  bool   `json:"enabled"`
+	Color    string `json:"color"`    // "#rrggbb"; "" = Omarchy theme accent
+	Position string `json:"position"` // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
 }
 
 // Event is pushed to subscribers.
@@ -57,6 +67,10 @@ type Event struct {
 	Op      string  `json:"op,omitempty"`
 	Summary string  `json:"summary,omitempty"`
 	Message string  `json:"message,omitempty"`
+	// cursor and action events: global logical (Hyprland layout) coordinates
+	X  *float64 `json:"x,omitempty"`
+	Y  *float64 `json:"y,omitempty"`
+	Ms int      `json:"ms,omitempty"` // cursor: glide duration
 }
 
 // SocketPath returns the control socket location.
