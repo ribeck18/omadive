@@ -1,0 +1,399 @@
+// Package voice implements JAC's ears: a warm microphone (pw-record),
+// NVIDIA Parakeet TDT speech recognition on CPU via sherpa-onnx, a tiny
+// streaming keyword spotter for the wake word, and Silero VAD for finding
+// the end of a wake-word command.
+package voice
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	sherpa "github.com/k2-fsa/sherpa-onnx-go-linux"
+)
+
+const (
+	sampleRate   = 16000
+	chunkSamples = 800 // 50 ms -> 20 Hz level events
+	ringSeconds  = 30
+
+	pttPreRoll      = 250 * time.Millisecond
+	wakePreRoll     = 1000 * time.Millisecond
+	wakeSilence     = 700 * time.Millisecond
+	wakeMaxCapture  = 12 * time.Second
+	wakeNoSpeech    = 3 * time.Second
+	wakeDebounce    = 1500 * time.Millisecond
+	minTranscribeMs = 120
+)
+
+type EventType int
+
+const (
+	WakeDetected EventType = iota + 1
+	UtteranceStart
+	Utterance
+	Level
+	Error
+)
+
+func (t EventType) String() string {
+	switch t {
+	case WakeDetected:
+		return "WakeDetected"
+	case UtteranceStart:
+		return "UtteranceStart"
+	case Utterance:
+		return "Utterance"
+	case Level:
+		return "Level"
+	case Error:
+		return "Error"
+	}
+	return fmt.Sprintf("EventType(%d)", int(t))
+}
+
+type Event struct {
+	Type  EventType
+	Text  string
+	Value float64
+	Err   error
+}
+
+type Config struct {
+	ModelsDir   string
+	WakeWord    string // "benson"
+	WakeEnabled bool
+	Threads     int // ASR threads (default 4)
+	Device      string
+}
+
+// Engine owns the microphone, models and wake loop. All methods are safe for
+// concurrent use.
+type Engine struct {
+	cfg   Config
+	paths modelPaths
+
+	asrMu sync.Mutex
+	asr   *sherpa.OfflineRecognizer
+
+	kws     *sherpa.KeywordSpotter
+	kwsLine string
+	vad     *sherpa.VoiceActivityDetector // used only by the processor goroutine
+
+	gateMu  sync.Mutex
+	gateVAD *sherpa.VoiceActivityDetector // PTT: skip audio that holds no speech
+
+	ring   *ring
+	events chan Event
+
+	wakeEnabled atomic.Bool
+	pttActive   atomic.Bool
+	pttMark     atomic.Int64
+	capturing   atomic.Bool // wake capture in progress
+	started     atomic.Bool
+
+	// LoadTime is how long New spent loading models.
+	LoadTime time.Duration
+
+	// feed is the audio path shared by the mic and by tests.
+	proc *processor
+}
+
+// New loads all models (slow; do it once).
+func New(cfg Config) (*Engine, error) {
+	if cfg.Threads <= 0 {
+		cfg.Threads = 4
+	}
+	if cfg.WakeWord == "" {
+		cfg.WakeWord = "benson"
+	}
+	if cfg.ModelsDir == "" {
+		home, _ := os.UserHomeDir()
+		cfg.ModelsDir = filepath.Join(home, ".local/share/jac/models")
+	}
+	if !ModelsPresent(cfg.ModelsDir) {
+		return nil, fmt.Errorf("voice models missing in %s (run EnsureModels)", cfg.ModelsDir)
+	}
+	t0 := time.Now()
+	e := &Engine{
+		cfg:    cfg,
+		paths:  pathsFor(cfg.ModelsDir),
+		ring:   newRing(ringSeconds * sampleRate),
+		events: make(chan Event, 256),
+	}
+	e.wakeEnabled.Store(cfg.WakeEnabled)
+
+	e.asr = newASR(e.paths.ASRDir, cfg.Threads)
+	if e.asr == nil {
+		return nil, errors.New("failed to load Parakeet model")
+	}
+	spotter, line, err := newKWS(e.paths.KWSDir, cfg.WakeWord)
+	if err != nil {
+		return nil, err
+	}
+	e.kws, e.kwsLine = spotter, line
+	e.vad = newVAD(e.paths.VAD)
+	if e.vad == nil {
+		return nil, errors.New("failed to load Silero VAD")
+	}
+	e.gateVAD = newGateVAD(e.paths.VAD)
+	if e.gateVAD == nil {
+		return nil, errors.New("failed to load Silero VAD (gate)")
+	}
+	e.proc = newProcessor(e)
+	e.LoadTime = time.Since(t0)
+	return e, nil
+}
+
+func newASR(dir string, threads int) *sherpa.OfflineRecognizer {
+	c := sherpa.OfflineRecognizerConfig{}
+	c.FeatConfig = sherpa.FeatureConfig{SampleRate: sampleRate, FeatureDim: 80}
+	c.ModelConfig.Transducer = sherpa.OfflineTransducerModelConfig{
+		Encoder: filepath.Join(dir, "encoder.int8.onnx"),
+		Decoder: filepath.Join(dir, "decoder.int8.onnx"),
+		Joiner:  filepath.Join(dir, "joiner.int8.onnx"),
+	}
+	c.ModelConfig.Tokens = filepath.Join(dir, "tokens.txt")
+	c.ModelConfig.NumThreads = threads
+	c.ModelConfig.Provider = "cpu"
+	c.ModelConfig.ModelType = "nemo_transducer"
+	c.DecodingMethod = "greedy_search"
+	return sherpa.NewOfflineRecognizer(&c)
+}
+
+func newVAD(model string) *sherpa.VoiceActivityDetector {
+	c := sherpa.VadModelConfig{}
+	c.SileroVad = sherpa.SileroVadModelConfig{
+		Model:              model,
+		Threshold:          0.5,
+		MinSilenceDuration: float32(wakeSilence) / float32(time.Second),
+		MinSpeechDuration:  0.15,
+		WindowSize:         512,
+		MaxSpeechDuration:  float32(wakeMaxCapture) / float32(time.Second),
+	}
+	c.SampleRate = sampleRate
+	c.NumThreads = 1
+	c.Provider = "cpu"
+	return sherpa.NewVoiceActivityDetector(&c, 30)
+}
+
+func newGateVAD(model string) *sherpa.VoiceActivityDetector {
+	c := sherpa.VadModelConfig{}
+	c.SileroVad = sherpa.SileroVadModelConfig{
+		Model: model, Threshold: 0.4, MinSilenceDuration: 0.2, MinSpeechDuration: 0.12,
+		WindowSize: 512, MaxSpeechDuration: 60,
+	}
+	c.SampleRate = sampleRate
+	c.NumThreads = 1
+	c.Provider = "cpu"
+	return sherpa.NewVoiceActivityDetector(&c, 60)
+}
+
+// hasSpeech reports whether Silero finds any speech in samples. Parakeet
+// hallucinates words ("Yeah.") on silence, so PTT audio is gated with this.
+func (e *Engine) hasSpeech(samples []float32) bool {
+	e.gateMu.Lock()
+	defer e.gateMu.Unlock()
+	if e.gateVAD == nil {
+		return true
+	}
+	v := e.gateVAD
+	v.Reset()
+	for i := 0; i < len(samples); i += 512 {
+		j := min(i+512, len(samples))
+		if j-i < 512 {
+			break
+		}
+		v.AcceptWaveform(samples[i:j])
+	}
+	v.Flush()
+	found := !v.IsEmpty()
+	v.Clear()
+	return found
+}
+
+// Close releases native resources. The engine must not be used afterwards.
+func (e *Engine) Close() {
+	e.asrMu.Lock()
+	defer e.asrMu.Unlock()
+	if e.proc != nil {
+		e.proc.close()
+	}
+	if e.gateVAD != nil {
+		sherpa.DeleteVoiceActivityDetector(e.gateVAD)
+		e.gateVAD = nil
+	}
+	if e.asr != nil {
+		sherpa.DeleteOfflineRecognizer(e.asr)
+		e.asr = nil
+	}
+}
+
+// Events returns the event stream. Level events are dropped when the
+// consumer is slow; the others are delivered (with a short timeout).
+func (e *Engine) Events() <-chan Event { return e.events }
+
+func (e *Engine) emit(ev Event) {
+	if ev.Type == Level {
+		select {
+		case e.events <- ev:
+		default:
+		}
+		return
+	}
+	select {
+	case e.events <- ev:
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// SetWake enables or disables the wake-word loop.
+func (e *Engine) SetWake(enabled bool) {
+	e.wakeEnabled.Store(enabled)
+	e.proc.requestReset()
+}
+
+// BeginPTT marks the start of a push-to-talk recording (with pre-roll).
+func (e *Engine) BeginPTT() {
+	mark := e.ring.Pos() - int64(pttPreRoll*sampleRate/time.Second)
+	if mark < 0 {
+		mark = 0
+	}
+	e.pttMark.Store(mark)
+	e.pttActive.Store(true)
+}
+
+// CancelPTT drops a push-to-talk recording.
+func (e *Engine) CancelPTT() {
+	e.pttActive.Store(false)
+	e.proc.requestReset()
+}
+
+// EndPTT transcribes everything since BeginPTT and returns the trimmed text.
+func (e *Engine) EndPTT() (string, error) {
+	if !e.pttActive.Swap(false) {
+		return "", nil
+	}
+	samples := e.ring.Slice(e.pttMark.Load(), e.ring.Pos())
+	e.proc.requestReset()
+	if !e.hasSpeech(samples) {
+		return "", nil
+	}
+	return e.Transcribe(samples)
+}
+
+// Transcribe runs Parakeet on 16 kHz mono samples.
+func (e *Engine) Transcribe(samples []float32) (string, error) {
+	if len(samples)*1000/sampleRate < minTranscribeMs {
+		return "", nil
+	}
+	// Parakeet is happier with a little silence padding at the end.
+	padded := make([]float32, len(samples)+sampleRate/4)
+	copy(padded, samples)
+	e.asrMu.Lock()
+	defer e.asrMu.Unlock()
+	if e.asr == nil {
+		return "", errors.New("engine closed")
+	}
+	st := sherpa.NewOfflineStream(e.asr)
+	defer sherpa.DeleteOfflineStream(st)
+	st.AcceptWaveform(sampleRate, padded)
+	e.asr.Decode(st)
+	return strings.TrimSpace(st.GetResult().Text), nil
+}
+
+// Start launches the long-lived pw-record process and the wake loop. It
+// returns once they are running; they stop when ctx is cancelled.
+func (e *Engine) Start(ctx context.Context) error {
+	if !e.started.CompareAndSwap(false, true) {
+		return errors.New("voice engine already started")
+	}
+	if _, err := exec.LookPath("pw-record"); err != nil {
+		e.started.Store(false)
+		return fmt.Errorf("pw-record not found: %w", err)
+	}
+	chunks := make(chan audioChunk, 400) // 20 s of slack
+	go e.proc.run(ctx, chunks)
+	go e.captureLoop(ctx, chunks)
+	return nil
+}
+
+// Feed pushes samples through the same path the microphone uses (ring
+// buffer, level, wake loop). Exposed for offline tests; call from one goroutine
+// after starting the processor with startOffline.
+func (e *Engine) feed(chunk []float32) {
+	e.ring.Write(chunk)
+	e.proc.handle(chunk, e.ring.Pos())
+}
+
+func (e *Engine) captureLoop(ctx context.Context, out chan<- audioChunk) {
+	backoff := 200 * time.Millisecond
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := e.runRecord(ctx, out)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) > 10*time.Second {
+			backoff = 200 * time.Millisecond
+		}
+		e.emit(Event{Type: Error, Err: fmt.Errorf("microphone capture stopped: %v (restarting)", err)})
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (e *Engine) runRecord(ctx context.Context, out chan<- audioChunk) error {
+	args := []string{"--raw", "--rate", "16000", "--channels", "1", "--format", "f32", "--latency", "50ms"}
+	if e.cfg.Device != "" {
+		args = append(args, "--target", e.cfg.Device)
+	}
+	args = append(args, "-")
+	cmd := exec.CommandContext(ctx, "pw-record", args...)
+	cmd.Stderr = io.Discard
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	buf := make([]byte, chunkSamples*4)
+	for {
+		if _, err := io.ReadFull(stdout, buf); err != nil {
+			return err
+		}
+		chunk := make([]float32, chunkSamples)
+		for i := range chunk {
+			v := math.Float32frombits(binary.LittleEndian.Uint32(buf[i*4:]))
+			if v != v || v > 4 || v < -4 { // NaN / garbage guard
+				v = 0
+			}
+			chunk[i] = v
+		}
+		// Ring is written here, immediately, so PTT never loses audio even if
+		// the processor is busy transcribing.
+		e.ring.Write(chunk)
+		select {
+		case out <- audioChunk{chunk, e.ring.Pos()}:
+		default: // processor far behind: drop wake audio, never block the mic
+		}
+	}
+}
