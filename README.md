@@ -1,159 +1,67 @@
-# Omadive
+<p align="center">
+  <img src="packaging/omadive.svg" width="80" height="80" alt="Omadive icon" />
+</p>
 
-A fast voice computer-use agent for [Omarchy](https://omarchy.org) (Hyprland).
-Hold a key or say **"Omadive, …"** (oma-dive) and it drives your real keyboard and mouse
-like you would: your own Hyprland keybinds, Omarchy commands, apps, and Chrome
-DevTools when a Chromium browser is open. Replies are text on screen only.
+<h1 align="center">Omadive</h1>
 
-Omadive is a Go rewrite of the macOS app Benson for Linux, with speed as the goal.
+<p align="center">
+  A fast voice &amp; vision computer-use agent built specifically for <a href="https://omarchy.org">Omarchy Linux</a> (Hyprland).<br />
+  Local speech recognition, native Hyprland integration, and streaming desktop control.<br />
+  <em>2027 is the year of the Linux desktop.</em>
+</p>
 
-## How it works
+---
 
-```
-mic (pw-record, always warm) ──► Parakeet TDT 0.6B v2 on CPU ──► text
-         └► "Omadive" keyword spotter + Silero VAD               │
-                                                                 ▼
-Hyprland bind (hold) ─► omadive ptt start/stop ─► daemon ◄── omadive ask / command bar
-                                                │
-           screenshot (grim, taken during STT) ─┤
-                                                ▼
-                      OpenRouter (Haiku 5.5, Sonnet 5.5 to escalate)
-                      one streamed `act` call ─► each action runs as soon
-                      as its JSON closes: uinput keys/mouse, Hyprland cursor,
-                      wtype text, omarchy commands, app launch, CDP
-                                                │
-                   omarchy-shell plugin ◄───────┘  (bar widget, edge glow,
-                   via the control socket          reply card, command bar)
-```
+Omadive lets you drive your Omarchy desktop with your voice or a quick typed command. It is inspired by [**Benson**](https://github.com/kenveroworks/benson) — by far the best Skydive clone on macOS that I have tried — and brings that same fast, native experience to Omarchy Linux in Go + QML.
 
-What you see: a small smiling pill floats on screen while Omadive runs. It perks
-up when it hears you, listens with sound waves while you talk, glances around
-while it thinks, and hops with every action. When Omadive drives the mouse, the
-pill turns into a glowing orb that *is* the cursor, leaving a comet trail like
-a fairy. The bar widget shows the same state, with a popup for the wake word,
-always-on, and stop.
+## What it does
 
-What makes it fast:
+- **100% local voice input:** Push-to-talk, hands-free wake word (**"Omadive, ..."** *oma-dive*), or opt-in always-on listening gated by a fast OpenRouter decision model (`typesafe/jev-1.16`) that ignores chatter and media.
+- **Keyboard-first native control:** Reads your *live* Hyprland keybindings and `omarchy commands` catalog (excluding `sudo` and destructive groups), drives real input via `/dev/uinput` + `wtype`, and controls Chromium tabs directly over DevTools when available.
+- **Built for speed:** One resident daemon keeps the mic, speech models, uinput device, HTTP/2 connection, and prompt cache warm. Turn-1 screenshots overlap with STT, actions stream and execute as each JSON object closes, and simple requests (*"open Obsidian"*, *"go to github.com"*) run locally for $0.
+- **Native Omarchy shell UI:** Includes a bar widget, subtle drive-mode screen glow, reply card, typed command bar (`Super + Alt + J`), and a floating companion pill that morphs into a glowing orb cursor while driving.
+- **Instant takeback:** Move your mouse, press `Super + Ctrl + Escape`, or say *"stop"* to cancel immediately.
 
-- **Everything stays warm.** One daemon keeps the speech models in memory, the
-  mic open, the uinput device created, the OpenRouter HTTP/2 connection pinged,
-  and the prompt cache primed. Nothing loads when you press the key.
-- **Speech-to-text in about 230 ms** from releasing the key, on an i5-10600.
-- **The screenshot is taken while speech is transcribed**, so turn 1 has no
-  extra wait. Screenshots take about 120 ms (full-resolution PPM, parallel
-  downscale in Go).
-- **Actions stream.** The model batches several actions into one call, and
-  each one runs as soon as its JSON object is complete, while the rest are
-  still generating.
-- **Local fast path.** "Open Obsidian" or "go to github.com" needs no model:
-  calculator was on screen 240 ms after the request.
-- **Keyboard first.** The system prompt includes a cheat sheet of *your*
-  Hyprland binds (read live from Hyprland, refreshed when your config reloads)
-  and the Omarchy command catalog, so the agent uses shortcuts and commands
-  instead of hunting for things to click.
+## Setup
 
-## Install
+Requires **Omarchy Linux** (Hyprland 0.57+), `go`, `git`, and an [OpenRouter API key](https://openrouter.ai/keys). Runtime dependencies (`pipewire-audio`, `grim`, `wtype`, `hyprland`, `gcc-libs`) are installed automatically by the package.
 
 ```bash
+git clone https://github.com/ribeck18/omadive.git
+cd omadive
 make dist && cd packaging && makepkg -si
 ```
 
-Then open **Omadive** from the app launcher (or run `omadive start`). The first start
-runs `omadive setup`, which:
-
-1. asks for an [OpenRouter key](https://openrouter.ai/keys), checks it, and
-   stores it in your keyring (`secret-tool`), or in `~/.config/omadive/config.toml`;
-2. downloads the speech models (about 650 MB, once) to `~/.local/share/omadive/models`;
-3. checks `/dev/uinput` access (the package ships a udev rule; log out and back
-   in once if it fails);
-4. links and enables the bar plugin.
-
-Omadive does not start at login. Run `omadive start` after a reboot, or opt in with
-`systemctl --user enable omadive.service`.
-
-## Use
-
-| | |
-|---|---|
-| **Super + Alt + Space** (hold) | push-to-talk |
-| **"Omadive, …"** | wake word, said oma-dive (toggle with `omadive wake` or the bar popup) |
-| **Always-on** | `always_on = true` or `omadive always-on on`: just say what you want. Each phrase is judged by a decision model on OpenRouter (`typesafe/jev-1.16`, ~150 ms, ~$0.00001); chatter, calls, and media audio are ignored. `omadive watch` shows each judgement. |
-| **Super + Alt + J** | typed command bar |
-| **Super + Ctrl + Escape**, or move the mouse | stop immediately |
-
-The keybinds are registered at runtime through Hyprland's IPC. Omadive never edits
-your Hyprland config. Change them in `~/.config/omadive/config.toml`.
-
-CLI: `omadive ask <text>`, `omadive stop`, `omadive status`, `omadive watch` (live event
-stream), `omadive binds` (the cheat sheet the agent sees), `omadive quit`. See `omadive help`.
-
-### Faster browser control
-
-With a Chromium-based browser started with `--remote-debugging-port=9222`, Omadive
-opens URLs, reads page elements, clicks, and types through DevTools instead of
-pixels. On Omarchy, add the flag to `~/.config/chromium-flags.conf`.
-
-## Configuration
-
-`~/.config/omadive/config.toml` lists every setting with a short description and
-its default, commented out. Uncomment a line to change it; lines left commented
-follow Omadive's defaults, including better defaults in later versions. When an
-update adds settings, Omadive appends them to the file (commented out) the next
-time it starts, and `omadive config` does the same on demand and prints the path.
-
-The settings, with their defaults:
-
-```toml
-model          = "anthropic/claude-haiku-5.5"   # fast model, any OpenRouter id
-deep_model     = "anthropic/claude-sonnet-5.5"  # used when the agent escalates
-reasoning      = "none"                         # fast model thinking
-deep_reasoning = "low"
-max_steps      = 25
-provider_sort  = "latency"
-wake_word      = "omadive"
-wake_enabled   = true
-always_on      = false                          # listen without wake word or key
-gate_model     = "typesafe/jev-1.16"            # decides if an always-on phrase is a command
-gate_threshold = 0.6
-mic_device     = ""                             # pw-record --target
-screenshot_width  = 1280
-screenshot_height = 800
-cdp_port       = 9222
-bind_push_to_talk = "SUPER + ALT + SPACE"
-bind_stop         = "SUPER + CTRL + ESCAPE"
-bind_command_bar  = "SUPER + ALT + J"
-stop_on_mouse_move = true
-cursor_glide_ms    = 110                        # pointer glide for long moves; 0 = jump
-hide_cursor        = true                       # the fairy stands in for the cursor while Omadive drives
-pill_enabled       = true
-pill_color         = ""                         # "#rrggbb"; empty = Omarchy theme accent
-pill_position      = "bottom-center"            # bottom-left|bottom-right|top-center|top-left|top-right
-```
-
-After editing, `omadive config-reload` applies pill, gate, and cursor settings
-without a restart; other settings need `omadive quit && omadive start`.
-
-The API key is looked up in `OPENROUTER_API_KEY`, then the keyring, then
-`api_key` in this file.
-
-## Development
+Then open **Omadive** from the app launcher, or run:
 
 ```bash
-go test ./...                                     # unit tests
-OMADIVE_LIVE_INPUT=1 go test -run TestLiveDrive ./internal/agent   # types into a throwaway foot window
-OMADIVE_TEST_TTS=1 go test ./internal/voice           # synthetic-speech tests (needs models)
-python3 tools/mock-openrouter.py 18777 /tmp/req.log   # fake provider for end-to-end runs
+omadive setup
+omadive start
 ```
 
-Docs: [architecture](docs/ARCHITECTURE.md), [control protocol](docs/PROTOCOL.md),
-[bar plugin](plugin/omadive/README.md).
+`omadive setup` validates and stores your OpenRouter key (in your keyring via `secret-tool`, or `~/.config/omadive/config.toml`), downloads the local speech models (~650 MB, once), checks `/dev/uinput` permissions (log out and back in once if needed after installing the udev rule), and enables the `omadive.panel` bar plugin.
 
-Layout: `cmd/omadive` (CLI and daemon entry), `internal/daemon` (wiring),
-`internal/agent` (loop, prompt, actions, fast paths), `internal/llm`
-(OpenRouter streaming), `internal/voice`, `internal/hypr`, `internal/screen`,
-`internal/input`, `internal/cdp`, `internal/ipc`, `internal/config`,
-`plugin/omadive` (Omarchy shell plugin), `packaging` (PKGBUILD).
+**Optional extras:**
+- **Start at login:** `systemctl --user enable omadive.service`
+- **Faster Chromium control:** Add `--remote-debugging-port=9222` to `~/.config/chromium-flags.conf` and restart Chromium.
 
-## License
+## Controls & Config
 
-MIT
+Keybinds are registered dynamically via Hyprland IPC while Omadive runs.
+
+| Trigger | Action |
+|---|---|
+| `Super + Alt + Space` *(hold)* | Push-to-talk |
+| `"Omadive, ..."` *(oma-dive)* | Wake word |
+| `Super + Alt + J` | Typed command bar |
+| `Super + Ctrl + Escape` *(or move mouse)* | Stop immediately |
+
+**Common CLI commands:** `omadive start`, `omadive quit`, `omadive ask "<text>"`, `omadive stop`, `omadive wake [on|off]`, `omadive always-on [on|off]`, `omadive status`, `omadive watch`, `omadive binds`.
+
+**Configuration:** Run `omadive config` to view/sync `~/.config/omadive/config.toml`. Every option (models, wake word, always-on gate, keybinds, pill appearance) is documented in the file with its default commented out — uncomment a line to override it, then run `omadive config-reload` (for pill, cursor, and gate changes) or `omadive quit && omadive start`.
+
+## Docs & License
+
+- Docs: [Architecture](docs/ARCHITECTURE.md) · [Control protocol](docs/PROTOCOL.md) · [Bar plugin](plugin/omadive/README.md)
+- Inspired by [**Benson**](https://github.com/kenveroworks/benson) for macOS.
+- Licensed under the [Apache License 2.0](LICENSE).

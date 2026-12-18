@@ -4,7 +4,7 @@
   "name": "Omadive",
   "version": "0.1.0",
   "author": "Riley Beck",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "description": "Voice computer-use agent: bar status, drive-mode screen glow, reply card and a typed command bar.",
   "kinds": ["service", "bar-widget", "overlay"],
   "keepLoaded": true,

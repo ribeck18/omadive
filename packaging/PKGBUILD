@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc='Voice computer-use agent for Omarchy (Hyprland): hold a key or say "Omadive" and it drives the desktop'
 arch=(x86_64)
 url='https://github.com/ribeck18/omadive'
-license=(MIT)
+license=(Apache-2.0)
 # pipewire-audio: pw-record. gcc-libs: libstdc++ / libgcc_s for the bundled sherpa-onnx and onnxruntime.
 depends=(glibc gcc-libs pipewire-audio wtype grim hyprland)
 makedepends=(go git)
