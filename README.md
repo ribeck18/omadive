@@ -26,6 +26,13 @@ Hyprland bind (hold) ─► jac ptt start/stop ─► daemon ◄── jac ask /
                    via the control socket          reply card, command bar)
 ```
 
+What you see: a small smiling pill floats on screen while JAC runs. It perks
+up when it hears you, listens with sound waves while you talk, glances around
+while it thinks, and hops with every action. When JAC drives the mouse, the
+pill turns into a glowing orb that *is* the cursor, leaving a comet trail like
+a fairy. The bar widget shows the same state, with a popup for the wake word,
+always-on, and stop.
+
 What makes it fast:
 
 - **Everything stays warm.** One daemon keeps the speech models in memory, the
@@ -70,6 +77,7 @@ JAC does not start at login. Run `jac start` after a reboot, or opt in with
 |---|---|
 | **Super + Alt + Space** (hold) | push-to-talk |
 | **"Benson, …"** | wake word (toggle with `jac wake` or the bar popup) |
+| **Always-on** | `always_on = true` or `jac always-on on`: just say what you want. Each phrase is judged by a decision model on OpenRouter (`typesafe/jev-1.16`, ~150 ms, ~$0.00001); chatter, calls, and media audio are ignored. `jac watch` shows each judgement. |
 | **Super + Alt + J** | typed command bar |
 | **Super + Ctrl + Escape**, or move the mouse | stop immediately |
 
@@ -98,6 +106,9 @@ max_steps      = 25
 provider_sort  = "latency"
 wake_word      = "benson"
 wake_enabled   = true
+always_on      = false                          # listen without wake word or key
+gate_model     = "typesafe/jev-1.16"            # decides if an always-on phrase is a command
+gate_threshold = 0.6
 mic_device     = ""                             # pw-record --target
 screenshot_width  = 1280
 screenshot_height = 800
@@ -106,7 +117,15 @@ bind_push_to_talk = "SUPER + ALT + SPACE"
 bind_stop         = "SUPER + CTRL + ESCAPE"
 bind_command_bar  = "SUPER + ALT + J"
 stop_on_mouse_move = true
+cursor_glide_ms    = 110                        # pointer glide for long moves; 0 = jump
+hide_cursor        = true                       # the fairy stands in for the cursor while JAC drives
+pill_enabled       = true
+pill_color         = ""                         # "#rrggbb"; empty = Omarchy theme accent
+pill_position      = "bottom-center"            # bottom-left|bottom-right|top-center|top-left|top-right
 ```
+
+After editing, `jac config-reload` applies pill, gate, and cursor settings
+without a restart; other settings need `jac quit && jac start`.
 
 The API key is looked up in `OPENROUTER_API_KEY`, then the keyring, then
 `api_key` in this file.

@@ -199,7 +199,8 @@ Item {
       if (t >= 1) flying = false
     }
 
-    var visible = morph > 0.05
+    var mo = Math.max(0, Math.min(1, morph))
+    var visible = mo > 0.05
     if (visible) {
       _hist.push({ x: orbX, y: orbY, t: now })
       while (_hist.length > 2 && now - _hist[0].t > 420) _hist.shift()
@@ -213,7 +214,7 @@ Item {
         var when = now - i * 19
         while (idx > 0 && _hist[idx].t > when) idx--
         var f = 1 - i / (trailCount + 1)
-        tr.push({ x: _hist[idx].x, y: _hist[idx].y, s: 2 + 8 * f * f, a: 0.7 * f * f * morph })
+        tr.push({ x: _hist[idx].x, y: _hist[idx].y, s: 2 + 8 * f * f, a: 0.7 * f * f * mo })
       }
     }
     trail = tr
@@ -233,7 +234,7 @@ Item {
       k.y += k.vy * dt
       k.vy += 14 * dt
       keep.push(k)
-      sp.push({ x: k.x, y: k.y, s: k.size * (1 - 0.6 * age), a: (1 - age) * morph, r: 45 + age * 90 })
+      sp.push({ x: k.x, y: k.y, s: k.size * (1 - 0.6 * age), a: (1 - age) * mo, r: 45 + age * 90 })
     }
     _sparkList = keep
     sparks = sp
@@ -321,7 +322,6 @@ Item {
     function onCursorReceived(x, y, ms) { root.onCursor(x, y, ms) }
     function onActionReceived(op, summary, hasPoint, x, y) { root.onAction(op, hasPoint, x, y) }
     function onReplyReceived(text) { root.replyPending = true }
-    function onErrorReceived(message) { root.errorLook = true; errorTimer.restart() }
   }
 
   property string _prevState: "idle"

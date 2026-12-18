@@ -36,6 +36,7 @@ Usage:
   jac stop                stop the current task immediately
   jac wake [on|off]       toggle the "Benson" wake word
   jac always-on [on|off]  listen without wake word or key (a decision model filters chatter)
+  jac config-reload       apply pill, gate and cursor settings from config.toml
   jac status [--json]     show the daemon state
   jac watch               print the live event stream
   jac models [download]   check or download speech models
@@ -72,6 +73,8 @@ func main() {
 		err = call(ipc.Request{Cmd: "ptt_" + args[1]})
 	case "stop":
 		err = call(ipc.Request{Cmd: "stop"})
+	case "config-reload", "reload":
+		err = call(ipc.Request{Cmd: "config_reload"})
 	case "wake":
 		req := ipc.Request{Cmd: "wake"}
 		if len(args) > 1 {
@@ -237,13 +240,8 @@ func start() error {
 }
 
 func quit() error {
-	if hasUserUnit() {
-		if out, err := exec.Command("systemctl", "--user", "stop", "jac.service").CombinedOutput(); err == nil {
-			return nil
-		} else if running() {
-			return fmt.Errorf("systemctl: %s", strings.TrimSpace(string(out)))
-		}
-	}
+	// Always through the socket: it reaches exactly the daemon JAC_SOCKET
+	// names, and a clean exit leaves the systemd unit stopped, not failed.
 	if !running() {
 		return nil
 	}

@@ -583,7 +583,13 @@ func (d *Daemon) shoot(ctx context.Context) (*screen.Shot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return screen.Capture(ctx, mon, d.shotOpts)
+	shot, err := screen.Capture(ctx, mon, d.shotOpts)
+	if err != nil && ctx.Err() == nil {
+		// grim occasionally returns nothing under load; one retry is cheap.
+		log.Printf("screenshot: %v (retrying)", err)
+		shot, err = screen.Capture(ctx, mon, d.shotOpts)
+	}
+	return shot, err
 }
 
 func (d *Daemon) describe(ctx context.Context) agent.Env {
