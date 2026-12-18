@@ -70,7 +70,7 @@ var settings = []setting{
 	{"bind_command_bar", "Keybinds", "Open the typed command bar."},
 	{"command_bar_command", "Keybinds", "What the command-bar bind runs."},
 
-	{"stop_on_mouse_move", "Drive mode", "Moving your mouse stops Omadive immediately."},
+	{"stop_on_mouse_move", "Drive mode", "Moving, clicking or scrolling your mouse or touchpad stops Omadive immediately."},
 	{"cursor_glide_ms", "Drive mode", "How long the pointer glides on long moves, in ms. 0 = jump instantly (fastest)."},
 	{"hide_cursor", "Drive mode", "Hide the real cursor while Omadive drives; the glowing orb stands in for it."},
 

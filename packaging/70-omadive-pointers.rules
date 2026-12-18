@@ -1,0 +1,11 @@
+# Omadive stops the moment you take the mouse. To tell your hand apart from
+# Hyprland moving the cursor by itself (it warps it on focus and workspace
+# changes), it reads the mice and touchpads directly. Give the logged-in (seat)
+# user read access to pointer devices only; keyboards stay closed. Omadive
+# reads only motion, mouse-button presses and wheel turns from them.
+# (A wireless receiver that presents mouse and keyboard as one device, like
+# some Logitech ones, is a pointer device too.)
+# Must sort before 73-seat-late.rules, which turns the uaccess tag into an ACL.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TABLET}=="1", TAG+="uaccess"

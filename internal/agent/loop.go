@@ -167,8 +167,12 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 					results = append(results, fmt.Sprintf("%d. %s: %s", n, act.Op, out))
 				}
 				execMu.Unlock()
-				// Moves made by keys (workspace switches) may warp the cursor.
-				if act.Op == "key" || act.Op == "launch" || act.Op == "omarchy" {
+				// Ops that can change focus or workspace may have the
+				// compositor warp the cursor. Warps that land later (the
+				// focus runs in the background) are told apart by the
+				// mouse watcher.
+				switch act.Op {
+				case "key", "launch", "omarchy", "open_url", "browser_navigate", "shell":
 					a.Hands.Rebaseline()
 				}
 			}

@@ -123,6 +123,16 @@ func ParseCombo(s string) ([]uint16, error)              // evdev codes; modifie
 type Button int // Left, Right, Middle
 ```
 
+`WatchPointers(ctx)` is how drive mode notices the user taking over. It reads
+the physical mice and touchpads (evdev nodes, found through world-readable
+sysfs; Omadive's own virtual device is skipped) and fires on a burst of real
+motion, a mouse-button press or a wheel turn. Cursor warps by Hyprland (focus
+and workspace changes, `cursor:no_warps = false`) don't show up there, so they
+never stop a task. Access comes from `70-omadive-pointers.rules` (pointer
+devices only). While a pointer can't be read, the daemon also watches the cursor
+position and forgives a jump that lands exactly on the focused window's or
+monitor's middle, which is where Hyprland warps it.
+
 ### internal/voice — microphone, wake word, push-to-talk, speech-to-text
 
 Modeled on Superwhisper for Linux: warm microphone, CPU speech recognition
@@ -206,8 +216,8 @@ API key lookup order: `OPENROUTER_API_KEY` env, then the Secret Service
 
 `packaging/PKGBUILD` builds `/usr/bin/omadive` (cgo, links the sherpa-onnx shared
 libraries installed to `/usr/lib/omadive/`), installs `omadive.desktop`, a systemd user
-unit (not enabled: launching Omadive from the app launcher starts it), a udev rule
-giving the logged-in user `/dev/uinput`, and the Omarchy plugin under
+unit (not enabled: launching Omadive from the app launcher starts it), udev rules
+giving the logged-in user `/dev/uinput` and read access to pointer devices, and the Omarchy plugin under
 `/usr/share/omadive/omarchy-plugin/`. Models download on first run to
 `~/.local/share/omadive/models`.
 
@@ -222,5 +232,5 @@ user's config), and re-registered on the `configreloaded` event:
 | `SUPER + CTRL + ESCAPE` | stop Omadive immediately |
 | `SUPER + ALT + J` | typed command bar |
 
-All configurable in `config.toml`. Moving the physical mouse during drive mode
-also stops Omadive.
+All configurable in `config.toml`. Moving, clicking or scrolling the physical
+mouse or touchpad during drive mode also stops Omadive (`stop_on_mouse_move`).

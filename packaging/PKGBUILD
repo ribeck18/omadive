@@ -20,8 +20,9 @@ source=("$pkgname-$pkgver.tar.gz"
         omadive.desktop
         omadive.svg
         70-omadive-uinput.rules
+        70-omadive-pointers.rules
         LICENSE)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 # cgo binary: LTO is meaningless and Go debug info trips debugedit.
 options=(!lto !debug)
 
@@ -84,6 +85,7 @@ package() {
   install -Dm644 "$srcdir/omadive.desktop" "$pkgdir/usr/share/applications/omadive.desktop"
   install -Dm644 "$srcdir/omadive.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omadive.svg"
   install -Dm644 "$srcdir/70-omadive-uinput.rules" "$pkgdir/usr/lib/udev/rules.d/70-omadive-uinput.rules"
+  install -Dm644 "$srcdir/70-omadive-pointers.rules" "$pkgdir/usr/lib/udev/rules.d/70-omadive-pointers.rules"
 
   # The Omarchy plugin, named after its id; `omadive plugin install` links it.
   local plugin="$pkgdir/usr/share/omadive/omarchy-plugin/omadive.panel"

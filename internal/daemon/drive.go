@@ -5,7 +5,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"time"
 
 	"github.com/ribeck18/omadive/internal/hypr"
@@ -18,9 +17,8 @@ import (
 // glidePointer is the agent's Pointer. Long moves ease out over a short
 // glide so the fairy cursor and the real one travel together.
 type glidePointer struct {
-	d       *Daemon
-	h       *hypr.Client
-	gliding atomic.Bool
+	d *Daemon
+	h *hypr.Client
 }
 
 func (g *glidePointer) CursorPos() (float64, float64, error) { return g.h.CursorPos() }
@@ -37,8 +35,6 @@ func (g *glidePointer) MoveCursor(x, y float64) error {
 	// Short hops are quicker: ~0.1 ms per px, between 45 ms and the cap.
 	ms := int(math.Min(float64(maxMs), math.Max(45, dist*0.1)))
 	g.d.publishCursor(x, y, ms)
-	g.gliding.Store(true)
-	defer g.gliding.Store(false)
 	const frame = 8 * time.Millisecond
 	steps := max(1, ms/int(frame/time.Millisecond))
 	t0 := time.Now()
@@ -105,4 +101,41 @@ func (d *Daemon) repairCursor() {
 		log.Printf("restoring the cursor hidden by a previous run")
 		d.showCursor()
 	}
+}
+
+// warpSlack is how close (logical px) the cursor must be to a warp target.
+const warpSlack = 3
+
+// atWarpTarget reports whether the cursor sits where Hyprland puts it when it
+// warps on a focus or workspace change: the middle of the focused window, or
+// of the focused monitor when there is no window. A hand on the mouse almost
+// never lands there to the pixel. With follow_mouse, a real move that changes
+// focus leaves the cursor wherever the user put it, so it still counts, which
+// is why this does not simply forgive any move near a focus event.
+func (d *Daemon) atWarpTarget() bool {
+	x, y, err := d.hypr.CursorPos()
+	if err != nil {
+		return false
+	}
+	w, _ := d.hypr.ActiveWindow()
+	var m *hypr.Monitor
+	if fm, err := d.hypr.FocusedMonitor(); err == nil {
+		m = &fm
+	}
+	return nearWarpTarget(x, y, w, m)
+}
+
+func nearWarpTarget(x, y float64, w *hypr.Window, m *hypr.Monitor) bool {
+	near := func(cx, cy float64) bool { return math.Abs(x-cx) <= warpSlack && math.Abs(y-cy) <= warpSlack }
+	if w != nil && w.Size[0] > 0 && w.Size[1] > 0 &&
+		near(float64(w.At[0])+float64(w.Size[0])/2, float64(w.At[1])+float64(w.Size[1])/2) {
+		return true
+	}
+	if m != nil {
+		lw, lh := m.LogicalSize()
+		if near(float64(m.X)+lw/2, float64(m.Y)+lh/2) {
+			return true
+		}
+	}
+	return false
 }

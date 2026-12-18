@@ -20,6 +20,7 @@ import (
 	"github.com/ribeck18/omadive/internal/config"
 	"github.com/ribeck18/omadive/internal/daemon"
 	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/ipc"
 	"github.com/ribeck18/omadive/internal/llm"
 	"github.com/ribeck18/omadive/internal/voice"
@@ -364,6 +365,19 @@ func setup() error {
 	} else {
 		f.Close()
 		fmt.Println("✓ keyboard/mouse access (/dev/uinput)")
+	}
+
+	// 3b. Reading the physical mouse, so taking it stops Omadive and the
+	// compositor moving the cursor doesn't.
+	switch readable, unreadable := input.PointerAccess(); {
+	case len(unreadable) > 0:
+		fmt.Printf("✗ can't read %s, so Omadive may stop by mistake when Hyprland moves the cursor\n", strings.Join(unreadable, ", "))
+		fmt.Println("  Install the package (it ships a udev rule), then run: sudo udevadm trigger --subsystem-match=input")
+		fmt.Println("  (or log out and back in).")
+	case len(readable) > 0:
+		fmt.Printf("✓ mouse access (%s)\n", strings.Join(readable, ", "))
+	default:
+		fmt.Println("✗ no mouse or touchpad found: moving the cursor yourself is detected by its position only")
 	}
 
 	// 4. Bar plugin

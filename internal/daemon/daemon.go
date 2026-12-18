@@ -53,6 +53,7 @@ type Daemon struct {
 	amb          ambientState
 	glide        *glidePointer
 	cursorHidden atomic.Bool
+	mouseNote    string // last logged mouse-watch mode (under mu)
 }
 
 // Run starts the daemon and blocks until ctx ends.
@@ -541,8 +542,49 @@ func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
 	d.setState("idle", func(s *ipc.Status) { s.Reply = res.Say })
 }
 
-// watchMouse stops the task when the user moves the physical mouse.
+// watchMouse stops the task when the user takes the mouse. It reads the
+// physical mice and touchpads directly, so the compositor moving the cursor
+// by itself (Hyprland warps it on focus and workspace changes) never counts.
+// While some pointer device can't be read (the udev rule isn't installed, or
+// its access hasn't been applied yet), it also falls back to watching the
+// cursor position.
 func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc) {
+	moved, readable, unreadable := input.WatchPointers(ctx)
+	d.noteMouseWatch(readable, unreadable)
+	if readable == 0 || unreadable > 0 {
+		go d.watchCursor(ctx, cancel)
+	}
+	select {
+	case <-ctx.Done():
+	case <-moved:
+		cancel(agent.ErrUserMoved)
+	}
+}
+
+// noteMouseWatch logs how the mouse is being watched, when that changes.
+func (d *Daemon) noteMouseWatch(readable, unreadable int) {
+	var note string
+	switch {
+	case unreadable == 0 && readable > 0:
+		note = fmt.Sprintf("mouse watch: reading %d pointer device(s) directly", readable)
+	case readable == 0 && unreadable == 0:
+		note = "mouse watch: no pointer devices found; watching the cursor position"
+	default:
+		note = fmt.Sprintf("mouse watch: %d pointer device(s) not readable, also watching the cursor position "+
+			"(install 70-omadive-pointers.rules, then: sudo udevadm trigger --subsystem-match=input)", unreadable)
+	}
+	d.mu.Lock()
+	changed := note != d.mouseNote
+	d.mouseNote = note
+	d.mu.Unlock()
+	if changed {
+		log.Print(note)
+	}
+}
+
+// watchCursor is the fallback: it stops the task when the cursor is far from
+// where Omadive left it, unless Hyprland itself warped it there.
+func (d *Daemon) watchCursor(ctx context.Context, cancel context.CancelCauseFunc) {
 	t := time.NewTicker(60 * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -550,18 +592,25 @@ func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc)
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if d.glide.gliding.Load() {
-				continue // our own glide is mid-flight
-			}
-			if d.hands.UserMoved(40) {
-				// Double-check to ride out a warp we triggered ourselves.
-				time.Sleep(80 * time.Millisecond)
-				if !d.glide.gliding.Load() && d.hands.UserMoved(40) {
-					cancel(agent.ErrUserMoved)
-					return
-				}
-			}
 		}
+		if !d.hands.UserMoved(40) {
+			continue
+		}
+		// Look again shortly: ride out a move of our own that was starting.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(80 * time.Millisecond):
+		}
+		if !d.hands.UserMoved(40) {
+			continue
+		}
+		if d.atWarpTarget() {
+			d.hands.Rebaseline()
+			continue
+		}
+		cancel(agent.ErrUserMoved)
+		return
 	}
 }
 
