@@ -7,8 +7,8 @@ One manifest, three kinds:
 
 | kind | entry | what it is |
 |---|---|---|
-| `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor and the reply card (`ReplyCard.qml`) |
-| `bar-widget` | `BarWidget.qml` | status glyph and popup (transcript, reply, wake-word switch, Stop, Start) |
+| `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor, the reply card (`ReplyCard.qml`) and the floating pill (`Pill.qml`) |
+| `bar-widget` | `BarWidget.qml` | status glyph and popup (transcript, reply, wake-word and always-listening switches, Stop, Start) |
 | `overlay` | `CommandBar.qml` | typed command bar |
 
 The service subscribes once (`{"v":1,"cmd":"subscribe"}`) and parses the pushed
@@ -19,6 +19,31 @@ socket path (default `$XDG_RUNTIME_DIR/jac/control.sock`).
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`
 or `acting`. The agent's own screenshots include it, which is why it is thin.
+
+## The pill and the fairy cursor
+
+`Pill.qml` (with `PillBody.qml` and `Orb.qml`) draws a floating companion on a
+click-through layer window per monitor (empty input region, no keyboard focus).
+It is hidden while the daemon is offline or `status.pill.enabled` is false, and
+is drawn in `pill.color` (or the theme accent), at `pill.position` on the
+focused monitor (bottom margin 28 px, top margin 52 px to clear the bar).
+
+At rest it is a 54x24 smiley pill that bobs gently and blinks. Expressions:
+`hearing` (always-on and `status.hearing`): eyes look up, slight lean;
+`listening`: widens, open mouth, sound-wave arcs and a bounce that follow the
+`level` event; `transcribing`/`thinking`: eyes glance side to side and three
+dots bounce above; every `action` event makes it hop; `error`: frown and a
+short shake for about 4 s; a reply followed by idle: a ^ ^ squint for 1.5 s.
+
+Drive mode starts with the first `cursor` event while the state is `thinking`
+or `acting`. The pill turns into a glowing orb whose centre is exactly the
+event's `x`,`y` (global logical layout coordinates; each monitor subtracts its
+own origin, and only the monitor holding the point draws it). It glides there
+over `ms` with ease-out, shedding a comet trail and a few sparkles. An `action`
+with `x`,`y` adds a ripple and squashes the orb; other actions pulse it. When
+the state returns to `idle` or `error` the orb flies home in 400 ms and becomes
+the pill again. Per-frame work only runs while the orb moves or its trail
+fades; each window is a small box at rest and full screen only during a flight.
 
 ## Command bar: Hyprland bind
 
@@ -66,13 +91,15 @@ then remove the link.
 ```bash
 python3 tools/fake-daemon.py                 # prints JAC_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
+python3 tools/fake-daemon.py --hearing --pill-color "#f5c542" --pill-position top-left
+python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout
 omarchy plugin validate .
 omarchy agent look plugin . --set forceState=listening forceLevel=0.7
 ```
 
 `forceState` (`idle`, `listening`, `transcribing`, `thinking`, `acting`,
 `error`, `offline`) and `forceLevel` are preview hooks on the bar widget. The
-look tool can't draw the popup, glow, reply card or command bar (they need
+look tool can't draw the popup, glow, pill, reply card or command bar (they need
 layer shell); see them with the fake daemon running and the plugin enabled.
 
 ## Strings

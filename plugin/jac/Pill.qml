@@ -228,7 +228,7 @@ Item {
     var keep = []
     for (var j = 0; j < _sparkList.length; j++) {
       var k = _sparkList[j]
-      var age = (now - k.born) / k.life
+      var age = Math.max(0, (now - k.born) / k.life)
       if (age >= 1) continue
       k.x += k.vx * dt
       k.y += k.vy * dt

@@ -84,7 +84,7 @@ Item {
   Item {
     id: inner
     anchors.fill: parent
-    rotation: body.look === "hearing" ? 4 : (body.look === "listening" ? 2 : 0)
+    rotation: body.look === "hearing" ? 4 : 0
     transform: Scale {
       origin.x: body.width / 2
       origin.y: body.height
@@ -117,7 +117,7 @@ Item {
           model: 2
           Shape {
             required property int index
-            readonly property real r: 7 + index * 5 + body.smoothLevel * 2
+            readonly property real r: 6.5 + index * 4.5 + body.smoothLevel * 2
             anchors.fill: parent
             opacity: index === 0 ? 0.35 + 0.65 * Math.min(1, body.smoothLevel * 1.6)
                                  : Math.max(0, Math.min(1, body.smoothLevel * 1.7 - 0.12))
@@ -127,7 +127,7 @@ Item {
               capStyle: ShapePath.RoundCap
               fillColor: "transparent"
               PathAngleArc {
-                centerX: body.width + 0.5 - 2
+                centerX: body.width - 3
                 centerY: body.height / 2
                 radiusX: r
                 radiusY: r
@@ -262,8 +262,8 @@ Item {
 
       // Listening: a small open mouth that breathes with the voice.
       Rectangle {
-        width: 5 + body.smoothLevel * 2.5
-        height: 5.5 + body.smoothLevel * 3.5
+        width: 5.5 + body.smoothLevel * 2.5
+        height: 6 + body.smoothLevel * 3.5
         radius: Math.min(width, height) / 2
         x: face.width / 2 - width / 2
         y: face.height / 2 + 4.6 - height / 2 + 0.6

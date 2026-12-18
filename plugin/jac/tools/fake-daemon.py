@@ -207,9 +207,10 @@ def session(text):
 def main_loop():
     if args.hearing:
         status["hearing"] = True
-    if args.state:
-        set_state(args.state, error="fake error" if args.state == "error" else "")
-        if args.state == "listening":
+    if args.state or args.hearing:
+        held = args.state or "idle"
+        set_state(held, error="fake error" if held == "error" else "")
+        if held == "listening":
             while True:
                 broadcast({"type": "level", "value": round(0.5 + 0.4 * math.sin(time.time() * 6), 3)})
                 time.sleep(0.05)

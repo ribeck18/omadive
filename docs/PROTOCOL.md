@@ -17,7 +17,7 @@ Send one line, read one line back, close. A reply with `"ok":false` carries `"er
 | `ask` | `text` | `{"ok":true}` run a typed command |
 | `stop` | | `{"ok":true}` cancel the running task and listening |
 | `wake` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` |
-| `always_on` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` (field carries the new always-on value) |
+| `always_on` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` (the reply reuses the `wake` field for the new always-on value) |
 | `config_reload` | | `{"ok":true}` |
 
 ## Subscription
