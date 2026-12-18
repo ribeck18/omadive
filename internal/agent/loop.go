@@ -1,0 +1,398 @@
+package agent
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ribeck18/jac/internal/llm"
+	"github.com/ribeck18/jac/internal/screen"
+)
+
+// Settings tune the loop.
+type Settings struct {
+	Model         string
+	DeepModel     string
+	Reasoning     string // none|low|medium|high for the fast model
+	DeepReasoning string
+	MaxSteps      int
+	ProviderSort  string
+	MaxTokens     int
+}
+
+// Event reports progress to the daemon/UI.
+type Event struct {
+	Kind    string // state | action | reply | step | usage | error
+	State   string // thinking | acting
+	Op      string
+	Summary string
+	Text    string
+	Step    int
+	Model   string
+}
+
+// Env describes the desktop around the screenshot for the model.
+type Env struct {
+	ActiveWindow string // "class — title"
+	Browser      bool   // CDP available
+}
+
+// Agent is the drive-mode loop.
+type Agent struct {
+	LLM      *llm.Client
+	Settings Settings
+	Hands    *Hands
+	Shoot    func(ctx context.Context) (*screen.Shot, error)
+	Describe func(ctx context.Context) Env
+	OnEvent  func(Event)
+
+	mu       sync.Mutex
+	system   string
+	variants map[string]int // model -> working reasoning variant index
+	lastTask string
+	lastSay  string
+}
+
+// SetSystem replaces the cached system prompt (e.g. after binds change).
+func (a *Agent) SetSystem(s string) {
+	a.mu.Lock()
+	a.system = s
+	a.mu.Unlock()
+}
+
+func (a *Agent) emit(e Event) {
+	if a.OnEvent != nil {
+		a.OnEvent(e)
+	}
+}
+
+// ErrUserMoved cancels a task when the user grabs the mouse.
+var ErrUserMoved = errors.New("stopped: you moved the mouse")
+
+// Result summarizes a finished task.
+type Result struct {
+	Say   string
+	Steps int
+	Done  bool
+}
+
+type actArgs struct {
+	Actions  []json.RawMessage `json:"actions"`
+	Say      string            `json:"say"`
+	Done     bool              `json:"done"`
+	Escalate bool              `json:"escalate"`
+}
+
+// Run drives the desktop until the task is done, MaxSteps is hit, or ctx ends.
+// first may be a screenshot taken while the user was still speaking.
+func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Result, error) {
+	a.mu.Lock()
+	system := a.system
+	prevTask, prevSay := a.lastTask, a.lastSay
+	a.mu.Unlock()
+
+	maxSteps := a.Settings.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 25
+	}
+	shot := first
+	if shot == nil || time.Since(shot.TakenAt) > 3*time.Second {
+		var err error
+		if shot, err = a.Shoot(ctx); err != nil {
+			return Result{}, fmt.Errorf("screenshot: %w", err)
+		}
+	}
+
+	msgs := []llm.Message{{Role: "system", Content: []llm.Part{{Type: "text", Text: system, CacheControl: llm.Ephemeral}}}}
+	intro := "Request: " + task
+	if prevTask != "" {
+		intro = fmt.Sprintf("Previous request: %q (you said: %q)\n%s", clip(prevTask, 200), clip(prevSay, 200), intro)
+	}
+	msgs = append(msgs, a.userTurn(ctx, intro, shot, 1))
+
+	model := a.Settings.Model
+	deep := false
+	sameScreens := 0
+	var res Result
+	defer func() {
+		a.mu.Lock()
+		a.lastTask, a.lastSay = task, res.Say
+		a.mu.Unlock()
+	}()
+
+	for step := 1; step <= maxSteps; step++ {
+		res.Steps = step
+		a.emit(Event{Kind: "step", Step: step, Model: model})
+		a.emit(Event{Kind: "state", State: "thinking", Step: step})
+
+		// Execute actions in order as they stream in.
+		queue := make(chan Action, 64)
+		var results []string
+		var execErr error
+		var execMu sync.Mutex
+		var lastOp string
+		execDone := make(chan struct{})
+		curShot := shot
+		go func() {
+			defer close(execDone)
+			n := 0
+			for act := range queue {
+				n++
+				if ctx.Err() != nil {
+					continue
+				}
+				if n == 1 {
+					a.emit(Event{Kind: "state", State: "acting", Step: step})
+				}
+				a.emit(Event{Kind: "action", Op: act.Op, Summary: act.Summary()})
+				out, err := a.Hands.Exec(ctx, act, curShot)
+				execMu.Lock()
+				lastOp = act.Op
+				if err != nil {
+					results = append(results, fmt.Sprintf("%d. %s: ERROR %v", n, act.Op, err))
+					if execErr == nil {
+						execErr = err
+					}
+				} else {
+					results = append(results, fmt.Sprintf("%d. %s: %s", n, act.Op, out))
+				}
+				execMu.Unlock()
+				// Moves made by keys (workspace switches) may warp the cursor.
+				if act.Op == "key" || act.Op == "launch" || act.Op == "omarchy" {
+					a.Hands.Rebaseline()
+				}
+			}
+		}()
+
+		streamer := newActionStreamer()
+		h := llm.Handler{OnToolArgs: func(i int, name, frag string) {
+			if name != "" && name != "act" {
+				return
+			}
+			for _, raw := range streamer.Feed(frag) {
+				if act, err := parseAction(raw); err == nil {
+					queue <- act
+				}
+			}
+		}}
+		out, err := a.complete(ctx, model, deep, msgs, h)
+		if err != nil {
+			close(queue)
+			<-execDone
+			return res, err
+		}
+		args, call := decodeAct(out)
+		// Run anything the streamer couldn't (e.g. non-streamed arguments).
+		for i := streamer.Emitted(); i < len(args.Actions); i++ {
+			if act, err := parseAction(args.Actions[i]); err == nil {
+				queue <- act
+			}
+		}
+		close(queue)
+		<-execDone
+		if err := ctx.Err(); err != nil {
+			if c := context.Cause(ctx); c != nil {
+				return res, c
+			}
+			return res, err
+		}
+
+		say := strings.TrimSpace(args.Say)
+		if call == nil && say == "" {
+			say = strings.TrimSpace(out.Content)
+		}
+		if say != "" {
+			res.Say = say
+			a.emit(Event{Kind: "reply", Text: say})
+		}
+		if call == nil { // plain text answer
+			res.Done = true
+			return res, nil
+		}
+
+		// Record the assistant turn and the tool result.
+		var content any
+		if out.Content != "" {
+			content = out.Content
+		}
+		msgs = append(msgs, llm.Message{Role: "assistant", Content: content, ToolCalls: []llm.ToolCall{*call}, ReasoningDetails: out.ReasoningDetails})
+		execMu.Lock()
+		resultText := strings.Join(results, "\n")
+		failed := execErr != nil
+		op := lastOp
+		execMu.Unlock()
+		if resultText == "" {
+			resultText = "no actions"
+		}
+
+		if args.Done && !failed {
+			res.Done = true
+			return res, nil
+		}
+		if len(args.Actions) == 0 && say != "" && !args.Escalate {
+			// The model asked something or reported a blocker: hand back to the user.
+			return res, nil
+		}
+		if args.Escalate && !deep && a.Settings.DeepModel != "" {
+			deep = true
+			model = a.Settings.DeepModel
+		}
+
+		// Let the screen settle, then look again.
+		sleepCtx(ctx, settle(op))
+		next, err := a.Shoot(ctx)
+		if err != nil {
+			return res, fmt.Errorf("screenshot: %w", err)
+		}
+		if screen.Distance(next.Hash, shot.Hash) <= 1 && (op == "launch" || op == "open_url" || op == "omarchy") {
+			sleepCtx(ctx, 400*time.Millisecond) // slow app start: give it one more beat
+			if n2, err := a.Shoot(ctx); err == nil {
+				next = n2
+			}
+		}
+		if screen.Distance(next.Hash, shot.Hash) <= 1 {
+			sameScreens++
+		} else {
+			sameScreens = 0
+		}
+		if sameScreens >= 2 && !deep && a.Settings.DeepModel != "" {
+			deep = true
+			model = a.Settings.DeepModel
+		}
+		shot = next
+		note := ""
+		if failed {
+			note = " Some actions failed; adjust."
+		}
+		msgs = append(msgs, llm.Message{Role: "tool", ToolCallID: call.ID, Content: resultText})
+		msgs = append(msgs, a.userTurn(ctx, "Screen after your actions."+note, shot, step+1))
+		trimImages(msgs, 6)
+	}
+	return res, fmt.Errorf("stopped after %d steps", maxSteps)
+}
+
+// userTurn builds a user message with context and the screenshot, and moves
+// the rolling cache breakpoint onto it.
+func (a *Agent) userTurn(ctx context.Context, text string, shot *screen.Shot, step int) llm.Message {
+	var env Env
+	if a.Describe != nil {
+		env = a.Describe(ctx)
+	}
+	var sb strings.Builder
+	sb.WriteString(text)
+	fmt.Fprintf(&sb, "\nStep %d. Screenshot %dx%d.", step, shot.Width, shot.Height)
+	if env.ActiveWindow != "" {
+		sb.WriteString(" Focused window: " + env.ActiveWindow + ".")
+	}
+	if env.Browser {
+		sb.WriteString(" Browser control: available.")
+	}
+	img := llm.JPEG(base64.StdEncoding.EncodeToString(shot.JPEG))
+	img.CacheControl = llm.Ephemeral
+	return llm.Message{Role: "user", Content: []llm.Part{llm.Text(sb.String()), img}}
+}
+
+// trimImages keeps the newest max screenshots and the cache breakpoint only
+// on the last user turn (Anthropic allows four breakpoints per request).
+func trimImages(msgs []llm.Message, max int) {
+	seen := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		parts, ok := msgs[i].Content.([]llm.Part)
+		if !ok || msgs[i].Role != "user" {
+			continue
+		}
+		for j := range parts {
+			if parts[j].Type != "image_url" {
+				continue
+			}
+			seen++
+			if seen > 1 {
+				parts[j].CacheControl = nil
+			}
+			if seen > max {
+				parts[j] = llm.Text("[older screenshot removed]")
+			}
+		}
+	}
+}
+
+func decodeAct(out *llm.Result) (actArgs, *llm.ToolCall) {
+	var args actArgs
+	for i := range out.ToolCalls {
+		tc := out.ToolCalls[i]
+		if tc.Function.Name != "act" {
+			continue
+		}
+		raw := tc.Function.Arguments
+		if strings.TrimSpace(raw) == "" {
+			raw = "{}"
+		}
+		_ = json.Unmarshal([]byte(raw), &args)
+		return args, &tc
+	}
+	return args, nil
+}
+
+// reasoning variants to try per setting, in order; the first one a model
+// accepts is remembered.
+func reasoningVariants(level string) []*llm.Reasoning {
+	f := false
+	switch level {
+	case "", "none", "off":
+		return []*llm.Reasoning{{Enabled: &f}, {Effort: "low", Exclude: true}, nil}
+	default:
+		return []*llm.Reasoning{{Effort: level, Exclude: true}, nil}
+	}
+}
+
+func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []llm.Message, h llm.Handler) (*llm.Result, error) {
+	level := a.Settings.Reasoning
+	if deep {
+		level = a.Settings.DeepReasoning
+	}
+	variants := reasoningVariants(level)
+	a.mu.Lock()
+	if a.variants == nil {
+		a.variants = map[string]int{}
+	}
+	start := a.variants[model+"|"+level]
+	a.mu.Unlock()
+
+	maxTok := a.Settings.MaxTokens
+	if maxTok <= 0 {
+		maxTok = 2048
+	}
+	req := llm.Request{
+		Model:     model,
+		Messages:  msgs,
+		Tools:     []llm.Tool{ActTool()},
+		MaxTokens: maxTok,
+	}
+	if a.Settings.ProviderSort != "" {
+		req.Provider = &llm.Provider{Sort: a.Settings.ProviderSort}
+	}
+	var lastErr error
+	for i := start; i < len(variants); i++ {
+		req.Reasoning = variants[i]
+		out, err := a.LLM.Stream(ctx, req, h)
+		if err == nil {
+			a.mu.Lock()
+			a.variants[model+"|"+level] = i
+			a.mu.Unlock()
+			a.emit(Event{Kind: "usage", Model: out.Model, Text: fmt.Sprintf("ttft=%s total=%s in=%d cached=%d out=%d $%.5f",
+				out.FirstToken.Round(time.Millisecond), out.Total.Round(time.Millisecond), out.Usage.PromptTokens,
+				out.Usage.PromptDetails.CachedTokens, out.Usage.CompletionTokens, out.Usage.Cost)})
+			return out, nil
+		}
+		lastErr = err
+		if !llm.IsReasoningRejection(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}

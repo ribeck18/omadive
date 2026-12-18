@@ -1,0 +1,501 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/url"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ribeck18/jac/internal/cdp"
+	"github.com/ribeck18/jac/internal/input"
+	"github.com/ribeck18/jac/internal/screen"
+)
+
+// Pointer positions the cursor (Hyprland).
+type Pointer interface {
+	MoveCursor(x, y float64) error
+	CursorPos() (x, y float64, err error)
+}
+
+// Keyboard is the virtual input device.
+type Keyboard interface {
+	Click(b input.Button, count int) error
+	Press(b input.Button) error
+	Release(b input.Button) error
+	Scroll(dx, dy int) error
+	Combo(combo string) error
+}
+
+// Runner starts external programs; swapped out in tests.
+type Runner func(ctx context.Context, name string, args ...string) (string, error)
+
+func execRunner(ctx context.Context, name string, args ...string) (string, error) {
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return string(out), err
+}
+
+// Hands executes actions on the desktop.
+type Hands struct {
+	Pointer  Pointer
+	Keys     Keyboard
+	TypeText func(ctx context.Context, text string) error
+	Browser  *cdp.Client
+	Catalog  *Catalog
+	Apps     []App
+	Run      Runner
+	// Start launches a detached program (apps keep running after JAC).
+	Start func(name string, args ...string) error
+
+	mu       sync.Mutex
+	expected [2]float64 // where JAC last put the cursor (global logical)
+	haveExp  bool
+	tabID    string
+}
+
+// Action is one element of act.actions.
+type Action struct {
+	Op        string   `json:"op"`
+	X         *float64 `json:"x,omitempty"`
+	Y         *float64 `json:"y,omitempty"`
+	EndX      *float64 `json:"end_x,omitempty"`
+	EndY      *float64 `json:"end_y,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Keys      string   `json:"keys,omitempty"`
+	Direction string   `json:"direction,omitempty"`
+	Amount    int      `json:"amount,omitempty"`
+	Ms        int      `json:"ms,omitempty"`
+	App       string   `json:"app,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	Command   string   `json:"command,omitempty"`
+	Element   *int     `json:"element,omitempty"`
+	Submit    bool     `json:"submit,omitempty"`
+	JS        string   `json:"js,omitempty"`
+}
+
+// Summary is a short human description for the UI.
+func (a Action) Summary() string {
+	switch a.Op {
+	case "type":
+		return "type " + clip(a.Text, 40)
+	case "key":
+		return a.Keys
+	case "launch":
+		return "open " + a.App
+	case "open_url", "browser_navigate":
+		return a.URL
+	case "omarchy", "shell":
+		return clip(a.Command, 50)
+	case "scroll":
+		return "scroll " + a.Direction
+	case "wait":
+		return fmt.Sprintf("wait %d ms", a.Ms)
+	case "browser_click", "browser_type":
+		if a.Element != nil {
+			return fmt.Sprintf("%s #%d", a.Op, *a.Element)
+		}
+	}
+	if a.X != nil && a.Y != nil {
+		return fmt.Sprintf("%s %.0f,%.0f", a.Op, *a.X, *a.Y)
+	}
+	return a.Op
+}
+
+// settle is how long the screen typically needs after an op before a
+// screenshot is worth taking.
+func settle(op string) time.Duration {
+	switch op {
+	case "launch":
+		return 900 * time.Millisecond
+	case "open_url", "browser_navigate":
+		return 1000 * time.Millisecond
+	case "omarchy":
+		return 500 * time.Millisecond
+	case "key":
+		return 300 * time.Millisecond
+	case "click", "double_click", "right_click", "middle_click", "browser_click", "browser_type", "drag":
+		return 250 * time.Millisecond
+	case "scroll":
+		return 200 * time.Millisecond
+	case "type":
+		return 120 * time.Millisecond
+	}
+	return 0
+}
+
+// Exec runs one action against the current screenshot's coordinate space.
+// It returns a short result for the model.
+func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	switch a.Op {
+	case "click", "double_click", "right_click", "middle_click", "move":
+		if err := h.moveTo(a.X, a.Y, shot); err != nil {
+			return "", err
+		}
+		if a.Op == "move" {
+			return "ok", nil
+		}
+		btn, n := input.Left, 1
+		switch a.Op {
+		case "double_click":
+			n = 2
+		case "right_click":
+			btn = input.Right
+		case "middle_click":
+			btn = input.Middle
+		}
+		sleepCtx(ctx, 12*time.Millisecond) // let the pointer-enter reach the app
+		return "ok", h.Keys.Click(btn, n)
+
+	case "drag":
+		if err := h.moveTo(a.X, a.Y, shot); err != nil {
+			return "", err
+		}
+		if a.EndX == nil || a.EndY == nil {
+			return "", fmt.Errorf("drag needs end_x and end_y")
+		}
+		if err := h.Keys.Press(input.Left); err != nil {
+			return "", err
+		}
+		defer h.Keys.Release(input.Left)
+		sx, sy := shot.ToGlobal(*a.X, *a.Y)
+		ex, ey := shot.ToGlobal(clampF(*a.EndX, shot.Width), clampF(*a.EndY, shot.Height))
+		const steps = 12
+		for i := 1; i <= steps; i++ {
+			t := float64(i) / steps
+			if err := h.setCursor(sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
+				return "", err
+			}
+			sleepCtx(ctx, 12*time.Millisecond)
+		}
+		return "ok", nil
+
+	case "scroll":
+		if a.X != nil && a.Y != nil {
+			if err := h.moveTo(a.X, a.Y, shot); err != nil {
+				return "", err
+			}
+		}
+		n := a.Amount
+		if n <= 0 {
+			n = 5
+		}
+		if n > 50 {
+			n = 50
+		}
+		dx, dy := 0, 0
+		switch a.Direction {
+		case "up":
+			dy = -n
+		case "left":
+			dx = -n
+		case "right":
+			dx = n
+		default:
+			dy = n
+		}
+		return "ok", h.Keys.Scroll(dx, dy)
+
+	case "type":
+		if a.Text == "" {
+			return "ok", nil
+		}
+		return "ok", h.TypeText(ctx, a.Text)
+
+	case "key":
+		keys := strings.TrimSpace(a.Keys)
+		if keys == "" {
+			keys = strings.TrimSpace(a.Text)
+		}
+		if keys == "" {
+			return "", fmt.Errorf("key needs keys")
+		}
+		return "ok", h.Keys.Combo(keys)
+
+	case "wait":
+		ms := a.Ms
+		if ms <= 0 {
+			ms = 300
+		}
+		if ms > 10000 {
+			ms = 10000
+		}
+		sleepCtx(ctx, time.Duration(ms)*time.Millisecond)
+		return "ok", ctx.Err()
+
+	case "launch":
+		return h.launch(ctx, a.App)
+
+	case "open_url", "browser_navigate":
+		return h.openURL(ctx, a.URL, a.Op == "browser_navigate")
+
+	case "omarchy":
+		if h.Catalog == nil {
+			return "", fmt.Errorf("omarchy commands unavailable")
+		}
+		argv, err := h.Catalog.Resolve(a.Command)
+		if err != nil {
+			return "", err
+		}
+		cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		out, err := h.Run(cctx, argv[0], argv[1:]...)
+		return "ok " + clip(strings.TrimSpace(out), 300), err
+
+	case "shell":
+		if err := shellAllowed(a.Command); err != nil {
+			return "", err
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		out, err := h.Run(cctx, "bash", "-lc", a.Command)
+		return clip(strings.TrimSpace(out), 2000), err
+
+	case "clipboard":
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(cctx, "wl-copy", "--")
+		cmd.Stdin = strings.NewReader(a.Text)
+		return "ok", cmd.Run()
+
+	case "browser_elements", "browser_click", "browser_type", "browser_eval":
+		return h.browser(ctx, a)
+	}
+	return "", fmt.Errorf("unknown op %q", a.Op)
+}
+
+func (h *Hands) moveTo(x, y *float64, shot *screen.Shot) error {
+	if x == nil || y == nil {
+		return fmt.Errorf("needs x and y")
+	}
+	if shot == nil {
+		return fmt.Errorf("no screenshot to map coordinates")
+	}
+	gx, gy := shot.ToGlobal(clampF(*x, shot.Width), clampF(*y, shot.Height))
+	return h.setCursor(gx, gy)
+}
+
+func (h *Hands) setCursor(x, y float64) error {
+	h.mu.Lock()
+	h.expected = [2]float64{x, y}
+	h.haveExp = true
+	h.mu.Unlock()
+	return h.Pointer.MoveCursor(x, y)
+}
+
+// Rebaseline records the cursor's current position as expected (after
+// actions that may legitimately warp it, e.g. switching workspaces).
+func (h *Hands) Rebaseline() {
+	x, y, err := h.Pointer.CursorPos()
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	h.expected = [2]float64{x, y}
+	h.haveExp = true
+	h.mu.Unlock()
+}
+
+// UserMoved reports whether the cursor is far from where JAC left it.
+func (h *Hands) UserMoved(threshold float64) bool {
+	x, y, err := h.Pointer.CursorPos()
+	if err != nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.haveExp {
+		return false
+	}
+	return math.Hypot(x-h.expected[0], y-h.expected[1]) > threshold
+}
+
+func clampF(v float64, max int) float64 {
+	if v < 0 {
+		return 0
+	}
+	if m := float64(max - 1); v > m {
+		return m
+	}
+	return v
+}
+
+func (h *Hands) launch(ctx context.Context, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("launch needs app")
+	}
+	app, score := FindApp(h.Apps, name)
+	if score < 0.6 {
+		return "", fmt.Errorf("no installed app matches %q", name)
+	}
+	if err := h.Start("omarchy-launch-or-focus", app.WindowPattern(), "uwsm-app -- "+app.ID); err != nil {
+		return "", err
+	}
+	return "opened " + app.Name, nil
+}
+
+func normalizeURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("open_url needs url")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("bad url %q", raw)
+	}
+	return u.String(), nil
+}
+
+func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, error) {
+	target, err := normalizeURL(raw)
+	if err != nil {
+		return "", err
+	}
+	u, _ := url.Parse(target)
+	if h.Browser != nil {
+		bctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if h.Browser.Available(bctx) {
+			if sameTab {
+				if t, err := h.Browser.ActiveTab(bctx); err == nil && t != nil {
+					h.tabID = t.ID
+					return "navigated", h.Browser.Navigate(bctx, t.ID, target)
+				}
+			}
+			if t, err := h.Browser.FindTab(bctx, u.Host); err == nil && t != nil {
+				h.tabID = t.ID
+				_ = h.Browser.Activate(bctx, t.ID)
+				h.focusBrowserWindow()
+				if u.Path != "" && u.Path != "/" {
+					_ = h.Browser.Navigate(bctx, t.ID, target)
+				}
+				return "switched to the open " + u.Host + " tab", nil
+			}
+			if t, err := h.Browser.NewTab(bctx, target); err == nil && t != nil {
+				h.tabID = t.ID
+				h.focusBrowserWindow()
+				return "opened in a new tab", nil
+			}
+		}
+	}
+	if err := h.Start("xdg-open", target); err != nil {
+		return "", err
+	}
+	return "opened", nil
+}
+
+func (h *Hands) focusBrowserWindow() {
+	if h.Start != nil {
+		_ = h.Start("omarchy-launch-or-focus", "chromium|chrome|brave")
+	}
+}
+
+func (h *Hands) activeTab(ctx context.Context) (string, error) {
+	if h.Browser == nil || !h.Browser.Available(ctx) {
+		return "", fmt.Errorf("browser control unavailable (start Chromium with --remote-debugging-port)")
+	}
+	if t, err := h.Browser.ActiveTab(ctx); err == nil && t != nil {
+		h.tabID = t.ID
+		return t.ID, nil
+	}
+	if h.tabID != "" {
+		return h.tabID, nil
+	}
+	return "", fmt.Errorf("no browser tab")
+}
+
+func (h *Hands) browser(ctx context.Context, a Action) (string, error) {
+	bctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	tab, err := h.activeTab(bctx)
+	if err != nil {
+		return "", err
+	}
+	switch a.Op {
+	case "browser_elements":
+		els, err := h.Browser.Elements(bctx, tab, 120)
+		if err != nil {
+			return "", err
+		}
+		var sb strings.Builder
+		for _, e := range els {
+			fmt.Fprintf(&sb, "[%d] %s %q", e.Index, firstNonEmpty(e.Role, e.Tag), clip(e.Name, 70))
+			if e.Href != "" {
+				sb.WriteString(" -> " + clip(e.Href, 60))
+			}
+			sb.WriteByte('\n')
+		}
+		return sb.String(), nil
+	case "browser_click":
+		if a.Element == nil {
+			return "", fmt.Errorf("browser_click needs element")
+		}
+		return "ok", h.Browser.ClickElement(bctx, tab, *a.Element)
+	case "browser_type":
+		if a.Element == nil {
+			return "", fmt.Errorf("browser_type needs element")
+		}
+		return "ok", h.Browser.TypeInto(bctx, tab, *a.Element, a.Text, a.Submit)
+	case "browser_eval":
+		out, err := h.Browser.Eval(bctx, tab, a.JS)
+		return clip(out, 2000), err
+	}
+	return "", fmt.Errorf("unknown browser op")
+}
+
+// shellAllowed blocks a few commands that should never run unattended.
+func shellAllowed(cmd string) error {
+	c := " " + strings.ToLower(cmd) + " "
+	for _, bad := range []string{" sudo ", " su ", "rm -rf /", "rm -rf ~", "mkfs", "dd if=", ":(){", "shutdown", "reboot", "poweroff", "> /dev/sd", "chmod -r 777 /"} {
+		if strings.Contains(c, bad) {
+			return fmt.Errorf("blocked shell command")
+		}
+	}
+	if strings.TrimSpace(cmd) == "" {
+		return fmt.Errorf("shell needs command")
+	}
+	return nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+func clip(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len([]rune(s)) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "…"
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, v := range s {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// parseAction decodes one streamed action.
+func parseAction(b []byte) (Action, error) {
+	var a Action
+	err := json.Unmarshal(b, &a)
+	return a, err
+}
