@@ -47,15 +47,18 @@ type Daemon struct {
 	pttActive  bool
 	lastUse    time.Time
 	shotOpts   screen.Options
+	quit       context.CancelFunc
 }
 
 // Run starts the daemon and blocks until ctx ends.
 func Run(ctx context.Context) error {
+	ctx, quit := context.WithCancel(ctx)
+	defer quit()
 	cfg, err := config.Load()
 	if err != nil {
 		log.Printf("config: %v (using defaults)", err)
 	}
-	d := &Daemon{cfg: cfg}
+	d := &Daemon{cfg: cfg, quit: quit}
 	d.exe, _ = os.Executable()
 	d.status = ipc.Status{State: "idle", Wake: cfg.WakeEnabled, Model: cfg.Model, Since: nowMS()}
 	d.shotOpts = screen.Options{MaxWidth: cfg.ShotWidth, MaxHeight: cfg.ShotHeight, Quality: cfg.ShotQuality}
@@ -245,6 +248,9 @@ func (d *Daemon) setupHint() string {
 
 func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 	switch req.Cmd {
+	case "quit":
+		go func() { time.Sleep(50 * time.Millisecond); d.quit() }()
+		return ipc.Reply{OK: true}
 	case "ping":
 		return ipc.Reply{OK: true, Version: Version}
 	case "status":

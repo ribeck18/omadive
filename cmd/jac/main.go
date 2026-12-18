@@ -230,9 +230,14 @@ func quit() error {
 			return fmt.Errorf("systemctl: %s", strings.TrimSpace(string(out)))
 		}
 	}
-	out, _ := exec.Command("pgrep", "-u", fmt.Sprint(os.Getuid()), "-f", "jac daemon").Output()
-	for _, pid := range strings.Fields(string(out)) {
-		_ = exec.Command("kill", pid).Run()
+	if !running() {
+		return nil
+	}
+	if err := call(ipc.Request{Cmd: "quit"}); err != nil {
+		return err
+	}
+	for i := 0; i < 30 && running(); i++ {
+		time.Sleep(100 * time.Millisecond)
 	}
 	return nil
 }

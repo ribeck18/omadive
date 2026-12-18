@@ -10,6 +10,7 @@ Send one line, read one line back, close. A reply with `"ok":false` carries `"er
 | cmd | fields | reply |
 |---|---|---|
 | `ping` | | `{"ok":true,"version":"0.1.0"}` |
+| `quit` | | `{"ok":true}`; the daemon exits shortly after replying |
 | `status` | | `{"ok":true,"status":{...Status}}` |
 | `ptt_start` | | `{"ok":true}` push-to-talk pressed |
 | `ptt_stop` | | `{"ok":true}` released; transcription and the task continue asynchronously |

@@ -388,6 +388,9 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 			a.mu.Lock()
 			a.variants[model+"|"+level] = i
 			a.mu.Unlock()
+			if out.Model == "" {
+				out.Model = model
+			}
 			a.emit(Event{Kind: "usage", Model: out.Model, Text: fmt.Sprintf("ttft=%s total=%s in=%d cached=%d out=%d $%.5f",
 				out.FirstToken.Round(time.Millisecond), out.Total.Round(time.Millisecond), out.Usage.PromptTokens,
 				out.Usage.PromptDetails.CachedTokens, out.Usage.CompletionTokens, out.Usage.Cost)})
