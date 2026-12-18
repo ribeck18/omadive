@@ -51,6 +51,7 @@ type Daemon struct {
 	quit       context.CancelFunc
 
 	amb          ambientState
+	live         *liveState // current live session (live_loop), under mu
 	glide        *glidePointer
 	cursorHidden atomic.Bool
 	mouseNote    string // last logged mouse-watch mode (under mu)
@@ -145,19 +146,26 @@ func Run(ctx context.Context) error {
 			return string(out), err
 		},
 		Start: startDetached,
+		NewWindowWorkspace: func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return strings.EqualFold(strings.TrimSpace(d.cfg.WindowWorkspace), "new")
+		},
 	}
 	d.agent = &agent.Agent{
 		LLM: d.llm,
 		Settings: agent.Settings{
 			Model: cfg.Model, DeepModel: cfg.DeepModel, Reasoning: cfg.Reasoning,
 			DeepReasoning: cfg.DeepEffort, MaxSteps: cfg.MaxSteps, ProviderSort: cfg.ProviderSort,
+			ProviderOrder: cfg.ProviderOrder, Live: cfg.LiveLoop,
 		},
 		Hands:    d.hands,
 		Shoot:    d.shoot,
 		Describe: d.describe,
 		OnEvent:  d.onAgentEvent,
+		Pins:     agent.LoadPins(config.StatePath("providers.json")),
 	}
-	d.agent.SetSystem(agent.BuildSystem(cheats, catalog.Prompt()))
+	d.agent.SetPrompts(cheats, catalog.Prompt())
 
 	d.registerBinds()
 	go d.watchHyprland(ctx)
@@ -310,11 +318,12 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.cfg.Character, d.cfg.Palette = cfg.Character, cfg.Palette
 			d.cfg.GateModel, d.cfg.GateThreshold = cfg.GateModel, cfg.GateThreshold
 			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
+			d.cfg.WindowWorkspace = cfg.WindowWorkspace
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
 		}
 		if b, err := d.hypr.Binds(); err == nil && d.agent != nil {
-			d.agent.SetSystem(agent.BuildSystem(agent.Cheatsheet(b), d.hands.Catalog.Prompt()))
+			d.agent.SetPrompts(agent.Cheatsheet(b), d.hands.Catalog.Prompt())
 		}
 		return ipc.Reply{OK: true}
 	}
@@ -324,14 +333,34 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 // ---- voice ----
 
 func (d *Daemon) startVoice(ctx context.Context) {
-	if !voice.ModelsPresent(d.cfg.ModelsDir) {
+	provider := d.cfg.STTProviderName()
+	dgKey := d.cfg.ResolveDeepgramAPIKey()
+	if provider == "deepgram" {
+		if dgKey == "" {
+			d.fail("no Deepgram API key: set DEEPGRAM_API_KEY, run `omadive setup`, or set deepgram_api_key in config.toml")
+			return
+		}
+		if !voice.CoreModelsPresent(d.cfg.ModelsDir) {
+			d.fail("core speech models missing: run `omadive setup` (typed commands still work)")
+			return
+		}
+	} else if !voice.ModelsPresent(d.cfg.ModelsDir) {
 		d.fail("speech models missing: run `omadive setup` (typed commands still work)")
 		return
 	}
 	t0 := time.Now()
 	eng, err := voice.New(voice.Config{
-		ModelsDir: d.cfg.ModelsDir, WakeWord: d.cfg.WakeWord, WakeEnabled: d.cfg.WakeEnabled, AlwaysOn: d.cfg.AlwaysOn,
-		Threads: d.cfg.ASRThreads, Device: d.cfg.MicDevice,
+		ModelsDir:        d.cfg.ModelsDir,
+		WakeWord:         d.cfg.WakeWord,
+		WakeEnabled:      d.cfg.WakeEnabled,
+		AlwaysOn:         d.cfg.AlwaysOn,
+		Threads:          d.cfg.ASRThreads,
+		Device:           d.cfg.MicDevice,
+		STTProvider:      provider,
+		DeepgramAPIKey:   dgKey,
+		DeepgramModel:    d.cfg.DeepgramModel,
+		DeepgramLanguage: d.cfg.DeepgramLanguage,
+		DeepgramKeyterms: d.cfg.DeepgramKeyterms,
 	})
 	if err != nil {
 		d.fail("speech engine: " + err.Error())
@@ -344,7 +373,8 @@ func (d *Daemon) startVoice(ctx context.Context) {
 	d.mu.Lock()
 	d.voice = eng
 	d.mu.Unlock()
-	log.Printf("voice ready in %s", time.Since(t0).Round(time.Millisecond))
+	log.Printf("voice ready in %s (%s)", time.Since(t0).Round(time.Millisecond), eng.Provider())
+	d.setState("", func(s *ipc.Status) { s.STT = eng.Provider() })
 	if d.snapshot().State == "error" {
 		d.setState("idle", nil)
 		d.refreshReady()
@@ -369,10 +399,35 @@ func (d *Daemon) onVoice(ev voice.Event) {
 	case voice.WakeDetected:
 		d.stopTask(errors.New("interrupted by wake word"))
 		d.setState("listening", func(s *ipc.Status) { s.Transcript = ""; s.Reply = "" })
+		if d.cfg.LiveLoop {
+			d.startLive("wake", nil)
+			d.setState("listening", nil)
+		}
 	case voice.UtteranceStart:
 		d.setState("listening", nil)
+	case voice.Partial:
+		if s := d.currentLive("ptt", "wake"); s != nil {
+			d.hear(s, ev.Text, false)
+			return
+		}
+		if !d.cfg.LiveLoop || !d.snapshot().AlwaysOn {
+			return
+		}
+		if s := d.currentLive("ambient"); s != nil && d.ambientOwned() {
+			d.hear(s, ev.Text, false)
+			return
+		}
+		d.ambientPartial(ev.Text, ev.Value > 0)
 	case voice.Utterance:
 		text := strings.TrimSpace(ev.Text)
+		if s := d.currentLive("wake"); s != nil {
+			if text == "" {
+				d.cancelLive("nothing heard", "wake")
+				return
+			}
+			d.hear(s, text, true)
+			return
+		}
 		if text == "" {
 			d.setState("idle", nil)
 			return
@@ -380,8 +435,17 @@ func (d *Daemon) onVoice(ev voice.Event) {
 		go d.runTask(text, nil, nil)
 	case voice.Hearing:
 		on := ev.Value > 0
+		if on {
+			d.ambientStarted()
+		} else if d.cfg.LiveLoop && d.ambientOwned() {
+			d.ambientEnded() // the phrase stopped without a final transcript
+		}
 		d.setState("", func(s *ipc.Status) { s.Hearing = on && s.AlwaysOn })
 	case voice.Heard:
+		if d.cfg.LiveLoop && d.ambientFinal(ev.Text) {
+			d.setState("", func(s *ipc.Status) { s.Hearing = false })
+			return
+		}
 		go d.onHeard(ev.Text, ev.Value > 0)
 	case voice.Error:
 		if ev.Err != nil {
@@ -402,6 +466,10 @@ func (d *Daemon) pttStart() {
 	}
 	eng.BeginPTT()
 	d.setState("listening", func(s *ipc.Status) { s.Transcript = ""; s.Reply = "" })
+	if d.cfg.LiveLoop {
+		d.startLive("ptt", nil)
+		d.setState("listening", nil)
+	}
 }
 
 func (d *Daemon) pttStop() {
@@ -411,6 +479,23 @@ func (d *Daemon) pttStop() {
 	d.pttActive = false
 	d.mu.Unlock()
 	if eng == nil || !was {
+		return
+	}
+	if s := d.currentLive("ptt"); s != nil {
+		go func() {
+			t0 := time.Now()
+			text, err := eng.EndPTT()
+			text = strings.TrimSpace(text)
+			log.Printf("stt %s: %q", time.Since(t0).Round(time.Millisecond), text)
+			if err != nil || text == "" {
+				if err != nil {
+					log.Printf("speech-to-text: %v", err)
+				}
+				d.cancelLive("nothing heard", "ptt")
+				return
+			}
+			d.hear(s, text, true)
+		}()
 		return
 	}
 	d.setState("transcribing", nil)
@@ -473,6 +558,21 @@ func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
 	if hint := d.setupHint(); hint != "" {
 		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
 		d.fail(hint)
+		return
+	}
+	if d.cfg.LiveLoop {
+		// A finished request (typed, or a phrase the gate let through):
+		// a live session that starts with the final transcript.
+		var first *screen.Shot
+		if shotCh != nil {
+			select {
+			case first = <-shotCh:
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		if s := d.startLive("typed", first); s != nil {
+			d.hear(s, text, true)
+		}
 		return
 	}
 	d.stopTask(errors.New("replaced by a new request"))
@@ -618,6 +718,9 @@ func (d *Daemon) watchCursor(ctx context.Context, cancel context.CancelCauseFunc
 func (d *Daemon) onAgentEvent(e agent.Event) {
 	switch e.Kind {
 	case "state":
+		if e.State == "acting" {
+			d.armMouse()
+		}
 		d.setState(e.State, func(s *ipc.Status) { s.Step = e.Step })
 	case "step":
 		d.setState("", func(s *ipc.Status) { s.Step = e.Step; s.Model = e.Model })
@@ -798,7 +901,7 @@ func (d *Daemon) watchHyprland(ctx context.Context) {
 				time.Sleep(150 * time.Millisecond)
 				d.registerBinds()
 				if b, err := d.hypr.Binds(); err == nil {
-					d.agent.SetSystem(agent.BuildSystem(agent.Cheatsheet(b), d.hands.Catalog.Prompt()))
+					d.agent.SetPrompts(agent.Cheatsheet(b), d.hands.Catalog.Prompt())
 					log.Printf("hyprland config reloaded: binds re-registered, cheat sheet refreshed")
 				}
 			}

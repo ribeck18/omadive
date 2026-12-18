@@ -27,11 +27,23 @@ type heardLine struct {
 type ambientState struct {
 	mu     sync.Mutex
 	recent []heardLine // last few phrases, for context
+
+	// live transcripts of the current phrase (live_loop)
+	utter     int    // counts always-on phrases
+	latest    string // newest live transcript of the phrase
+	gating    bool   // a gate call on a live transcript is in flight
+	gatedAt   int    // words in the live transcript the gate last said "not a command" to (0: none)
+	finalized bool   // the phrase has ended
+	liveUtter int    // the phrase a live session owns
 }
 
 func (a *ambientState) context(now time.Time) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.contextLocked(now)
+}
+
+func (a *ambientState) contextLocked(now time.Time) []string {
 	var out []string
 	for _, h := range a.recent {
 		if now.Sub(h.at) < 45*time.Second {

@@ -40,6 +40,7 @@ type Status struct {
 	Wake       bool   `json:"wake"`
 	Ready      bool   `json:"ready"`
 	Model      string `json:"model"`
+	STT        string `json:"stt,omitempty"`
 	Transcript string `json:"transcript"`
 	Reply      string `json:"reply"`
 	Error      string `json:"error"`

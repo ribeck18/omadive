@@ -18,7 +18,8 @@ Omadive lets you drive your Omarchy desktop with your voice or a quick typed com
 
 - **100% local voice input:** Push-to-talk, hands-free wake word (**"Omadive, ..."** *oma-dive*), or opt-in always-on listening gated by a fast OpenRouter decision model (`typesafe/jev-1.16`) that ignores chatter and media.
 - **Keyboard-first native control:** Reads your *live* Hyprland keybindings and `omarchy commands` catalog (excluding `sudo` and destructive groups), drives real input via `/dev/uinput` + `wtype`, and controls Chromium tabs directly over DevTools when available.
-- **Built for speed:** One resident daemon keeps the mic, speech models, uinput device, HTTP/2 connection, and prompt cache warm. Turn-1 screenshots overlap with STT, actions stream and execute as each JSON object closes, and simple requests (*"open Obsidian"*, *"go to github.com"*) run locally for $0.
+- **Acts while you talk:** Parakeet transcribes as you speak and a live loop feeds each new clause and screen change to the model, so *"open up Gmail in Chrome and draft an email to John…"* has Gmail open before you finish the sentence. Commands stream back one per line and run the moment each line ends; anything that would send, submit or delete waits until you've finished talking.
+- **Built for speed:** One resident daemon keeps the mic, speech models, uinput device, HTTP/2 connection, and prompt cache warm, requests stick to one provider so the cache stays hot, and simple requests (*"open Obsidian"*, *"go to github.com"*) run locally for $0.
 - **Native Omarchy shell UI:** Includes a bar widget, subtle drive-mode screen glow, reply card, typed command bar (`Super + Alt + J`), and a floating companion (pill, raindrop, octagon or floating dots, in one of seven palettes) that turns into a matching pointer while driving.
 - **Instant takeback:** Move your mouse, press `Super + Ctrl + Escape`, or say *"stop"* to cancel immediately.
 
@@ -58,7 +59,9 @@ Keybinds are registered dynamically via Hyprland IPC while Omadive runs.
 
 **Common CLI commands:** `omadive start`, `omadive quit`, `omadive ask "<text>"`, `omadive stop`, `omadive wake [on|off]`, `omadive always-on [on|off]`, `omadive status`, `omadive watch`, `omadive binds`.
 
-**Configuration:** Run `omadive config` to view/sync `~/.config/omadive/config.toml`. Every option (models, wake word, always-on gate, keybinds, pill appearance) is documented in the file with its default commented out — uncomment a line to override it, then run `omadive config-reload` (for pill, cursor, and gate changes) or `omadive quit && omadive start`.
+**Configuration:** Run `omadive config` to view/sync `~/.config/omadive/config.toml`. Every option is documented in the file with its default commented out. Uncomment a line to override it, then run `omadive config-reload` for window workspace, pill, cursor, and gate changes, or `omadive quit && omadive start` for other changes.
+
+**Window placement:** Set `window_workspace = "new"` to launch new windows on the next empty workspace on the focused monitor. Use `window_workspace = "current"` (the default) to open them on the active workspace. Omadive can still focus an app that's already open or reuse a browser tab.
 
 ## Docs & License
 

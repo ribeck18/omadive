@@ -9,13 +9,73 @@ Speed is the product. Every design choice below exists to cut latency:
 - The daemon stays resident with everything warm: the microphone stream, the
   speech models, the uinput device, the Hyprland socket, the HTTP/2 connection
   to OpenRouter and any Chrome DevTools sockets.
-- The screenshot for turn 1 is taken in parallel with speech-to-text.
-- The model answers with one batched `act` tool call per turn, and Omadive executes
-  each action the moment its JSON object finishes streaming.
-- Screenshots are small (1280 px wide JPEG) and the static prompt prefix
-  (rules, the user's own keybind cheat sheet, the Omarchy command list) is
-  marked for prompt caching.
-- Simple commands ("open spotify", "go to youtube.com") never reach the model.
+- **It acts while you are still talking** (the live loop, `live_loop = true`,
+  below). The classic loop (`live_loop = false`) waits for the whole request,
+  then takes screenshot-and-act turns.
+- Requests stick to one provider: each model is pinned to the first provider
+  that serves it (saved in `~/.local/state/omadive/providers.json`; moved if
+  another provider serves three calls in a row), or `provider_order` when set,
+  so the prompt cache stays in one place; the static prompt prefix (rules, the
+  user's own keybind cheat sheet, the Omarchy command list) is cached.
+- Simple commands ("open spotify", "go to youtube.com") never reach the model,
+  and neither does the first clause of a longer one when it is that simple
+  ("open up Gmail in Chrome and ..." opens Gmail as soon as "and" is heard).
+
+## The live loop
+
+```
+ mic ──► Parakeet every 250 ms on the audio so far ──► "heard so far" ─┐
+ screen ──► Watcher: capture when kicked (or every 500 ms) ─────────────┼──► tick: one model call
+ executor ──► results of the commands that ran ─────────────────────────┘        │
+                                                                                 ▼
+                                   command lines stream back; each runs when its line ends
+```
+
+- **Live transcripts** (`voice`): while push-to-talk is held, after the wake
+  word, or during an always-on phrase, the audio so far is re-transcribed every
+  250 ms (Parakeet runs at ~0.06x real time on CPU) and sent as `Partial`
+  events. The final transcript usually reuses the last partial, so it arrives
+  right when the end-of-speech silence (500 ms) is over.
+- **Sessions** (`agent.Session`) start the moment the user starts: push-to-talk
+  pressed, wake word heard, or an always-on phrase whose first words the gate
+  judges a command. A tick goes to the model when the words both of the last
+  two partials agree on grow, when the transcript becomes final, or when the
+  screen responds to the last commands.
+- **Overlapping ticks**: a tick doesn't wait for the one in flight. When the
+  stable words grow again (at least 300 ms after the last tick started), or
+  the transcript turns final, another call goes out at once, with at most two
+  in flight (the final transcript replaces the older one). The first tick to
+  write a command claims the session and the rest are cancelled, so nothing
+  runs twice. A local fast-path action cancels the ticks that don't know about
+  it.
+- **"wait" leaves no trace**: a tick that only says `wait` isn't added to the
+  conversation, so the history (and the prompt cache) stays as it was and the
+  next tick carries all the words heard since. `wait MS` only pauses between
+  two commands of one reply (at most 1 s); the loop already waits for the
+  screen to respond after each batch.
+- **No look after done**: a reply that ends with `done` on the final transcript
+  ends the session without another call to check the result.
+- **Cache warmup** only for push-to-talk and the wake word, where the session
+  starts before the words. Typed and always-on sessions start with words in
+  hand, so the first real call would race the warmup.
+- **Frames** (`screen.Watcher`): after commands run the watcher captures back
+  to back (~130 ms each at 5K) until the screen changes and settles (fine
+  128x80 thumbnail diff, skipping the glow at the edges and the animated
+  companion), instead of fixed sleeps.
+- **Commands, not JSON**: the model writes `click 640 312`, `type ...`,
+  `open mail.google.com`, ... one per line, with `wait` for "nothing to do yet"
+  and `done` at the end. Fewer tokens before the first action, and nothing to
+  hand back between ticks, so the conversation only grows (cache-friendly).
+- **Final-only actions**: while the user is still speaking, commands that could
+  commit something (Return/Enter, delete, close, ctrl+s, shell, omarchy, eval,
+  submit) are held and reported back; the model repeats them once the
+  transcript is final.
+- **One screenshot in context**: every image in a request adds ~350 ms before
+  the first token on Bedrock, cached or not, so older frames are replaced with
+  a placeholder. A request costs ~640 ms to the first token without an image
+  and ~1 s with one (measured with `TestLiveTTFT`).
+- The mouse watch (move the mouse to take over) starts at the first action, not
+  while the user is still talking.
 
 ## Processes
 

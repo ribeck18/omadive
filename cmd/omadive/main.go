@@ -38,7 +38,7 @@ Usage:
   omadive wake [on|off]       toggle the "Omadive" wake word
   omadive always-on [on|off]  listen without wake word or key (a decision model filters chatter)
   omadive config              bring the settings file up to date and print its path
-  omadive config-reload       apply pill, gate and cursor settings from config.toml
+  omadive config-reload       apply window workspace, pill, gate and cursor settings
   omadive status [--json]     show the daemon state
   omadive watch               print the live event stream
   omadive models [download]   check or download speech models
@@ -174,6 +174,9 @@ func status(asJSON bool) error {
 	}
 	s := rep.Status
 	fmt.Printf("state:      %s\nready:      %v\nwake word:  %v\nalways-on:  %v\nmodel:      %s\n", s.State, s.Ready, s.Wake, s.AlwaysOn, s.Model)
+	if s.STT != "" {
+		fmt.Printf("stt:        %s\n", s.STT)
+	}
 	if s.Transcript != "" {
 		fmt.Printf("last heard: %s\n", s.Transcript)
 	}
@@ -204,7 +207,13 @@ func hasUserUnit() bool {
 
 func needsSetup() bool {
 	cfg, _ := config.Load()
-	return cfg.ResolveAPIKey() == "" || !voice.ModelsPresent(cfg.ModelsDir)
+	if cfg.ResolveAPIKey() == "" {
+		return true
+	}
+	if cfg.STTProviderName() == "deepgram" {
+		return cfg.ResolveDeepgramAPIKey() == "" || !voice.CoreModelsPresent(cfg.ModelsDir)
+	}
+	return !voice.ModelsPresent(cfg.ModelsDir)
 }
 
 func start() error {
@@ -353,8 +362,36 @@ func setup() error {
 		fmt.Println("✓ settings in", config.Path())
 	}
 
+	// 1b. Deepgram key (only when stt_provider = "deepgram")
+	if cfg.STTProviderName() == "deepgram" {
+		if cfg.ResolveDeepgramAPIKey() != "" {
+			fmt.Println("✓ Deepgram key found")
+		} else {
+			fmt.Println("Get a Deepgram key at https://console.deepgram.com")
+			for {
+				k, err := readSecret("Deepgram API key: ")
+				if err != nil {
+					return err
+				}
+				if k == "" {
+					continue
+				}
+				if err := config.StoreDeepgramKey(k); err != nil {
+					fmt.Println("  keyring unavailable (" + err.Error() + "); saving to " + config.Path())
+					cfg.DeepgramAPIKey = k
+					if err := config.Save(cfg); err != nil {
+						return err
+					}
+				} else {
+					fmt.Println("✓ Deepgram key saved to your keyring")
+				}
+				break
+			}
+		}
+	}
+
 	// 2. Speech models
-	if err := models(true); err != nil {
+	if err := modelsForSetup(cfg); err != nil {
 		return err
 	}
 
@@ -393,6 +430,18 @@ func setup() error {
 	return nil
 }
 
+func modelsForSetup(cfg config.Config) error {
+	if cfg.STTProviderName() == "deepgram" {
+		if voice.CoreModelsPresent(cfg.ModelsDir) {
+			fmt.Println("✓ core speech models (VAD/wake) present in", cfg.ModelsDir)
+			return nil
+		}
+		fmt.Println("Downloading core speech models (VAD/wake, ≈5 MB) to", cfg.ModelsDir)
+		return downloadModels(cfg.ModelsDir, voice.EnsureCoreModels)
+	}
+	return models(true)
+}
+
 func models(download bool) error {
 	cfg, _ := config.Load()
 	if voice.ModelsPresent(cfg.ModelsDir) {
@@ -400,12 +449,21 @@ func models(download bool) error {
 		return nil
 	}
 	if !download {
+		if cfg.STTProviderName() == "deepgram" && voice.CoreModelsPresent(cfg.ModelsDir) {
+			fmt.Println("✓ core speech models (VAD/wake) present in", cfg.ModelsDir, "(stt_provider = deepgram)")
+			fmt.Println("  run `omadive models download` if you also want the local Parakeet model")
+			return nil
+		}
 		fmt.Println("✗ speech models missing; run `omadive models download`")
 		return nil
 	}
 	fmt.Println("Downloading speech models (≈700 MB, once) to", cfg.ModelsDir)
+	return downloadModels(cfg.ModelsDir, voice.EnsureModels)
+}
+
+func downloadModels(dir string, ensure func(context.Context, string, func(string, int64, int64)) error) error {
 	last := ""
-	err := voice.EnsureModels(context.Background(), cfg.ModelsDir, func(name string, done, total int64) {
+	err := ensure(context.Background(), dir, func(name string, done, total int64) {
 		line := fmt.Sprintf("  %s: %d MB", name, done>>20)
 		if total > 0 {
 			line = fmt.Sprintf("  %s: %d / %d MB", name, done>>20, total>>20)

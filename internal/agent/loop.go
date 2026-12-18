@@ -22,7 +22,9 @@ type Settings struct {
 	DeepReasoning string
 	MaxSteps      int
 	ProviderSort  string
+	ProviderOrder []string
 	MaxTokens     int
+	Live          bool // the live loop is in use (decides what Prime caches)
 }
 
 // Event reports progress to the daemon/UI.
@@ -51,18 +53,33 @@ type Agent struct {
 	Shoot    func(ctx context.Context) (*screen.Shot, error)
 	Describe func(ctx context.Context) Env
 	OnEvent  func(Event)
+	// Pins keeps each model on the first provider that served it, when
+	// Settings.ProviderOrder is empty. nil: pins live in memory only.
+	Pins *ProviderPins
 
-	mu       sync.Mutex
-	system   string
-	variants map[string]int // model -> working reasoning variant index
-	lastTask string
-	lastSay  string
+	mu         sync.Mutex
+	system     string
+	liveSystem string
+	variants   map[string]int // model -> working reasoning variant index
+	lastTask   string
+	lastSay    string
 }
 
-// SetSystem replaces the cached system prompt (e.g. after binds change).
+// SetSystem replaces the cached system prompts (e.g. after binds change).
+// The live loop's prompt has the same base as s when set this way.
 func (a *Agent) SetSystem(s string) {
 	a.mu.Lock()
 	a.system = s
+	a.liveSystem = s
+	a.mu.Unlock()
+}
+
+// SetPrompts builds both system prompts (classic turns and live loop) from
+// the user's keybind cheat sheet and the Omarchy command catalog.
+func (a *Agent) SetPrompts(cheatsheet, catalog string) {
+	a.mu.Lock()
+	a.system = BuildSystem(cheatsheet, catalog)
+	a.liveSystem = BuildLiveSystem(cheatsheet, catalog)
 	a.mu.Unlock()
 }
 
@@ -189,7 +206,7 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 				}
 			}
 		}}
-		out, err := a.complete(ctx, model, deep, msgs, h, a.Settings.MaxTokens)
+		out, err := a.complete(ctx, model, deep, msgs, []llm.Tool{ActTool()}, h, a.Settings.MaxTokens)
 		if err != nil {
 			close(queue)
 			<-execDone
@@ -361,7 +378,7 @@ func reasoningVariants(level string) []*llm.Reasoning {
 	}
 }
 
-func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []llm.Message, h llm.Handler, maxTok int) (*llm.Result, error) {
+func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []llm.Message, tools []llm.Tool, h llm.Handler, maxTok int) (*llm.Result, error) {
 	level := a.Settings.Reasoning
 	if deep {
 		level = a.Settings.DeepReasoning
@@ -383,11 +400,18 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 	req := llm.Request{
 		Model:     model,
 		Messages:  msgs,
-		Tools:     []llm.Tool{ActTool()},
+		Tools:     tools,
 		MaxTokens: maxTok,
 	}
-	if a.Settings.ProviderSort != "" {
-		req.Provider = &llm.Provider{Sort: a.Settings.ProviderSort}
+	order, pins := a.Settings.ProviderOrder, (*ProviderPins)(nil)
+	if len(order) == 0 {
+		pins = a.pins()
+		if p := pins.Get(model); p != "" {
+			order = []string{p}
+		}
+	}
+	if a.Settings.ProviderSort != "" || len(order) > 0 {
+		req.Provider = &llm.Provider{Sort: a.Settings.ProviderSort, Order: order}
 	}
 	var lastErr error
 	for i := start; i < len(variants); i++ {
@@ -400,9 +424,12 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 			if out.Model == "" {
 				out.Model = model
 			}
-			a.emit(Event{Kind: "usage", Model: out.Model, Text: fmt.Sprintf("ttft=%s total=%s in=%d cached=%d out=%d $%.5f",
+			if pins != nil && out.Provider != "" {
+				go a.pin(pins, model, out.Provider)
+			}
+			a.emit(Event{Kind: "usage", Model: out.Model, Text: fmt.Sprintf("ttft=%s total=%s in=%d cached=%d out=%d $%.5f via %s",
 				out.FirstToken.Round(time.Millisecond), out.Total.Round(time.Millisecond), out.Usage.PromptTokens,
-				out.Usage.PromptDetails.CachedTokens, out.Usage.CompletionTokens, out.Usage.Cost)})
+				out.Usage.PromptDetails.CachedTokens, out.Usage.CompletionTokens, out.Usage.Cost, out.Provider)})
 			return out, nil
 		}
 		lastErr = err
@@ -413,16 +440,40 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 	return nil, lastErr
 }
 
-// Prime writes the system prompt and tool definitions into the provider's
-// prompt cache with a one-token request, so a real task starts on a warm cache.
+func (a *Agent) pins() *ProviderPins {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.Pins == nil {
+		a.Pins = LoadPins("")
+	}
+	return a.Pins
+}
+
+// pin records the provider that served model (off the hot path: the first
+// call resolves provider names to slugs over the network).
+func (a *Agent) pin(pins *ProviderPins, model, provider string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	slug := a.LLM.ProviderSlug(ctx, provider)
+	if pins.Observe(model, slug) {
+		a.emit(Event{Kind: "usage", Model: model, Text: fmt.Sprintf("pinned to provider %s (%s)", slug, provider)})
+	}
+}
+
+// Prime writes the system prompt (and, for classic turns, the tool
+// definitions) into the provider's prompt cache with a one-token request, so
+// a real task starts on a warm cache.
 func (a *Agent) Prime(ctx context.Context) error {
 	a.mu.Lock()
-	system := a.system
+	system, tools := a.system, []llm.Tool{ActTool()}
+	if a.Settings.Live {
+		system, tools = a.liveSystem, nil
+	}
 	a.mu.Unlock()
 	msgs := []llm.Message{
 		{Role: "system", Content: []llm.Part{{Type: "text", Text: system, CacheControl: llm.Ephemeral}}},
 		{Role: "user", Content: "Cache warmup. Reply with one word."},
 	}
-	_, err := a.complete(ctx, a.Settings.Model, false, msgs, llm.Handler{}, 1)
+	_, err := a.complete(ctx, a.Settings.Model, false, msgs, tools, llm.Handler{}, 1)
 	return err
 }

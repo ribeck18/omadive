@@ -231,8 +231,9 @@ func TestRunLoop(t *testing.T) {
 		},
 	}
 	ag.SetSystem("sys")
+	var evMu sync.Mutex
 	var events []Event
-	ag.OnEvent = func(e Event) { events = append(events, e) }
+	ag.OnEvent = func(e Event) { evMu.Lock(); events = append(events, e); evMu.Unlock() }
 
 	res, err := ag.Run(context.Background(), "open spotify", nil)
 	if err != nil {
