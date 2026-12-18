@@ -56,7 +56,7 @@ The first event is always a full `status`.
 |---|---|
 | `status` | `status` (Status) — sent on every state change |
 | `level` | `value` 0..1 microphone level while listening (≈ 20 Hz) |
-| `transcript` | `text`, `final` (bool) |
+| `transcript` | `text`, `final` (bool). With the live loop, live transcripts (`final: false`) arrive several times a second while the user is talking; each replaces the last. |
 | `action` | `op`, `summary` (short human text, e.g. "click Send"); `x`, `y` for pointer ops (click, double_click, right_click, middle_click, move, drag end) |
 | `cursor` | `x`, `y`, `ms` — the agent's pointer glides from where it is to (`x`,`y`) over `ms` milliseconds (ease-out). The real cursor is hidden while the agent drives, so the overlay draws it. |
 | `reply` | `text` — the agent's message for the reply card |

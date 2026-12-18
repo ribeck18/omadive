@@ -23,6 +23,12 @@ type Config struct {
 	DeepEffort   string `toml:"deep_reasoning"`
 	MaxSteps     int    `toml:"max_steps"`     // turns per task
 	ProviderSort string `toml:"provider_sort"` // OpenRouter provider sort: "latency" (default), "throughput", "price", "" to disable
+	// Providers to try first. One provider keeps the prompt cache in one
+	// place; switching providers means a cold, slow first call.
+	ProviderOrder []string `toml:"provider_order"`
+	// LiveLoop acts while the user is still talking: live transcripts and
+	// screen frames feed a continuous model loop. false = classic turns.
+	LiveLoop bool `toml:"live_loop"`
 
 	// Voice
 	WakeWord    string `toml:"wake_word"`
@@ -99,6 +105,8 @@ func Default() Config {
 		DeepEffort:      "low",
 		MaxSteps:        25,
 		ProviderSort:    "latency",
+		ProviderOrder:   []string{"amazon-bedrock"},
+		LiveLoop:        true,
 		WakeWord:        "omadive",
 		WakeEnabled:     true,
 		GateModel:       "typesafe/jev-1.16",

@@ -10,10 +10,10 @@ import (
 
 var (
 	reOpen   = regexp.MustCompile(`(?i)^(?:please\s+)?(?:open|launch|start|run|bring up|switch to|show me)\s+(?:up\s+)?(?:the\s+|my\s+)?(.+?)(?:\s+app(?:lication)?)?[.!?]*$`)
-	reGoTo   = regexp.MustCompile(`(?i)^(?:please\s+)?(?:go to|open|visit|navigate to|pull up)\s+(?:the\s+)?([a-z0-9][a-z0-9.-]*\.(?:com|org|net|io|dev|app|ai|co|tv|gg|me|edu|gov|us|uk|ca|de|so|sh|xyz|news)(?:/\S*)?)[.!?]*$`)
+	reGoTo   = regexp.MustCompile(`(?i)^(?:please\s+)?(?:go to|open(?:\s+up)?|visit|navigate to|pull up)\s+(?:the\s+)?([a-z0-9][a-z0-9.-]*\.(?:com|org|net|io|dev|app|ai|co|tv|gg|me|edu|gov|us|uk|ca|de|so|sh|xyz|news)(?:/\S*)?)[.!?]*$`)
 	reStop   = regexp.MustCompile(`(?i)^(?:stop|cancel|never ?mind|nevermind|abort|forget it)[.!?]*$`)
 	reSpoken = regexp.MustCompile(`(?i)\s+dot\s+`)
-	reSite   = regexp.MustCompile(`(?i)^(?:please\s+)?(?:go to|open|pull up)\s+(youtube|gmail|github|google|reddit|netflix|twitter|x|amazon|wikipedia|chatgpt|claude|spotify web|hacker news)[.!?]*$`)
+	reSite   = regexp.MustCompile(`(?i)^(?:please\s+)?(?:go to|open(?:\s+up)?|pull up|bring up)\s+(?:my\s+)?(youtube|gmail|github|google|reddit|netflix|twitter|x|amazon|wikipedia|chatgpt|claude|spotify web|hacker news)[.!?]*$`)
 )
 
 var knownSites = map[string]string{

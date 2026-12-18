@@ -77,8 +77,9 @@ type Reasoning struct {
 }
 
 type Provider struct {
-	Sort           string `json:"sort,omitempty"`
-	AllowFallbacks *bool  `json:"allow_fallbacks,omitempty"`
+	Sort           string   `json:"sort,omitempty"`
+	Order          []string `json:"order,omitempty"` // provider slugs to try first, e.g. ["anthropic"]
+	AllowFallbacks *bool    `json:"allow_fallbacks,omitempty"`
 }
 
 type usageOpt struct {
@@ -114,6 +115,7 @@ type Result struct {
 	FinishReason     string
 	Usage            Usage
 	Model            string
+	Provider         string        // upstream provider OpenRouter routed to
 	FirstToken       time.Duration // time to first streamed delta
 	Total            time.Duration
 }
@@ -281,8 +283,9 @@ func (c *Client) Stream(ctx context.Context, r Request, h Handler) (*Result, err
 }
 
 type sseChunk struct {
-	Model   string `json:"model"`
-	Choices []struct {
+	Model    string `json:"model"`
+	Provider string `json:"provider"`
+	Choices  []struct {
 		Delta struct {
 			Content          string            `json:"content"`
 			ToolCalls        []toolCallDelta   `json:"tool_calls"`
@@ -340,6 +343,9 @@ func parseSSE(body io.Reader, h Handler, start time.Time) (*Result, error) {
 		}
 		if ch.Model != "" {
 			res.Model = ch.Model
+		}
+		if ch.Provider != "" {
+			res.Provider = ch.Provider
 		}
 		if ch.Usage != nil {
 			res.Usage = *ch.Usage

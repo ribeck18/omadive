@@ -18,7 +18,8 @@ Omadive lets you drive your Omarchy desktop with your voice or a quick typed com
 
 - **100% local voice input:** Push-to-talk, hands-free wake word (**"Omadive, ..."** *oma-dive*), or opt-in always-on listening gated by a fast OpenRouter decision model (`typesafe/jev-1.16`) that ignores chatter and media.
 - **Keyboard-first native control:** Reads your *live* Hyprland keybindings and `omarchy commands` catalog (excluding `sudo` and destructive groups), drives real input via `/dev/uinput` + `wtype`, and controls Chromium tabs directly over DevTools when available.
-- **Built for speed:** One resident daemon keeps the mic, speech models, uinput device, HTTP/2 connection, and prompt cache warm. Turn-1 screenshots overlap with STT, actions stream and execute as each JSON object closes, and simple requests (*"open Obsidian"*, *"go to github.com"*) run locally for $0.
+- **Acts while you talk:** Parakeet transcribes as you speak and a live loop feeds each new clause and screen change to the model, so *"open up Gmail in Chrome and draft an email to John…"* has Gmail open before you finish the sentence. Commands stream back one per line and run the moment each line ends; anything that would send, submit or delete waits until you've finished talking.
+- **Built for speed:** One resident daemon keeps the mic, speech models, uinput device, HTTP/2 connection, and prompt cache warm, requests stick to one provider so the cache stays hot, and simple requests (*"open Obsidian"*, *"go to github.com"*) run locally for $0.
 - **Native Omarchy shell UI:** Includes a bar widget, subtle drive-mode screen glow, reply card, typed command bar (`Super + Alt + J`), and a floating companion (pill, raindrop, octagon or floating dots, in one of seven palettes) that turns into a matching pointer while driving.
 - **Instant takeback:** Move your mouse, press `Super + Ctrl + Escape`, or say *"stop"* to cancel immediately.
 

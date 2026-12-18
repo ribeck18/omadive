@@ -29,16 +29,21 @@ const (
 
 	pttPreRoll      = 250 * time.Millisecond
 	wakePreRoll     = 1000 * time.Millisecond
-	wakeSilence     = 700 * time.Millisecond
+	wakeSilence     = 500 * time.Millisecond
 	wakeMaxCapture  = 12 * time.Second
 	wakeNoSpeech    = 3 * time.Second
 	wakeDebounce    = 1500 * time.Millisecond
 	minTranscribeMs = 120
 
-	ambientSilence   = 600 * time.Millisecond // end of an always-on phrase
+	ambientSilence   = 500 * time.Millisecond // end of an always-on phrase
 	ambientMaxSpeech = 15 * time.Second
 	ambientMinSpeech = 350 * time.Millisecond
 	ambientQuiet     = 1200 * time.Millisecond // speech flag clears after this without a phrase
+	ambientLead      = 600 * time.Millisecond  // Silero flags speech this long after it starts
+
+	// Live transcripts: while someone is talking, the audio so far is
+	// re-transcribed this often (Parakeet runs at ~0.06x real time on CPU).
+	partialEvery = 250 * time.Millisecond
 )
 
 type EventType int
@@ -54,6 +59,11 @@ const (
 	// Heard: an always-on phrase, transcribed. Value is 1 when it began with
 	// the wake word (already stripped from Text): the user addressed Omadive.
 	Heard
+	// Partial: a live transcript of what is being said right now (push-to-talk,
+	// a wake-word command, or an always-on phrase). Each one replaces the
+	// last; the final text follows as Utterance, Heard or EndPTT's result.
+	// For always-on phrases Value is 1 when they began with the wake word.
+	Partial
 )
 
 func (t EventType) String() string {
@@ -72,6 +82,8 @@ func (t EventType) String() string {
 		return "Hearing"
 	case Heard:
 		return "Heard"
+	case Partial:
+		return "Partial"
 	}
 	return fmt.Sprintf("EventType(%d)", int(t))
 }
@@ -125,6 +137,36 @@ type Engine struct {
 
 	// feed is the audio path shared by the mic and by tests.
 	proc *processor
+
+	// Live transcripts. partGen identifies the current utterance; partials
+	// from an older one are dropped. emitMu orders partials before the final.
+	partGen  atomic.Uint64
+	partMu   sync.Mutex
+	partJob  *partialJob
+	partLast partialResult
+	partSig  chan struct{}
+	partStop chan struct{}
+	emitMu   sync.Mutex
+}
+
+type partialMode int
+
+const (
+	partialPTT partialMode = iota
+	partialWake
+	partialAmbient
+)
+
+type partialJob struct {
+	from, to int64
+	gen      uint64
+	mode     partialMode
+}
+
+type partialResult struct {
+	raw string
+	to  int64
+	gen uint64
 }
 
 // New loads all models (slow; do it once).
@@ -144,10 +186,12 @@ func New(cfg Config) (*Engine, error) {
 	}
 	t0 := time.Now()
 	e := &Engine{
-		cfg:    cfg,
-		paths:  pathsFor(cfg.ModelsDir),
-		ring:   newRing(ringSeconds * sampleRate),
-		events: make(chan Event, 256),
+		cfg:      cfg,
+		paths:    pathsFor(cfg.ModelsDir),
+		ring:     newRing(ringSeconds * sampleRate),
+		events:   make(chan Event, 256),
+		partSig:  make(chan struct{}, 1),
+		partStop: make(chan struct{}),
 	}
 	e.wakeEnabled.Store(cfg.WakeEnabled)
 	e.alwaysOn.Store(cfg.AlwaysOn)
@@ -174,8 +218,94 @@ func New(cfg Config) (*Engine, error) {
 		return nil, errors.New("failed to load Silero VAD (gate)")
 	}
 	e.proc = newProcessor(e)
+	go e.partialLoop()
 	e.LoadTime = time.Since(t0)
 	return e, nil
+}
+
+// newUtterance starts a new live-transcript generation: partials still being
+// computed for the previous one are dropped.
+func (e *Engine) newUtterance() {
+	e.emitMu.Lock()
+	e.partGen.Add(1)
+	e.emitMu.Unlock()
+}
+
+// requestPartial asks the partial worker to transcribe [from, to). Only the
+// newest request is kept; the worker never queues up behind the speaker.
+func (e *Engine) requestPartial(from, to int64, mode partialMode) {
+	e.partMu.Lock()
+	e.partJob = &partialJob{from: from, to: to, gen: e.partGen.Load(), mode: mode}
+	e.partMu.Unlock()
+	select {
+	case e.partSig <- struct{}{}:
+	default:
+	}
+}
+
+// lastPartial returns the raw text of the newest partial of the current
+// utterance when it covers audio up to at least pos.
+func (e *Engine) lastPartial(pos int64) (string, bool) {
+	e.partMu.Lock()
+	defer e.partMu.Unlock()
+	p := e.partLast
+	if p.gen != e.partGen.Load() || p.to < pos || p.raw == "" {
+		return "", false
+	}
+	return p.raw, true
+}
+
+func (e *Engine) partialLoop() {
+	var lastText string
+	var lastGen uint64
+	for {
+		select {
+		case <-e.partStop:
+			return
+		case <-e.partSig:
+		}
+		e.partMu.Lock()
+		job := e.partJob
+		e.partJob = nil
+		e.partMu.Unlock()
+		if job == nil || job.gen != e.partGen.Load() {
+			continue
+		}
+		raw, err := e.Transcribe(e.ring.Slice(job.from, job.to))
+		if err != nil {
+			continue
+		}
+		e.partMu.Lock()
+		e.partLast = partialResult{raw: raw, to: job.to, gen: job.gen}
+		e.partMu.Unlock()
+		text, addressed := raw, 0.0
+		switch job.mode {
+		case partialWake:
+			// Same check as the final transcript: if ASR doesn't hear the
+			// wake word, the keyword spotter misfired and nothing is acted on.
+			if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
+				text = out
+			} else {
+				text = ""
+			}
+		case partialAmbient:
+			if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
+				text, addressed = out, 1
+			}
+		}
+		text = strings.TrimSpace(text)
+		// Parakeet makes up a word ("Yeah.") on near-silence, and a
+		// one-word partial is never actionable yet: wait for more.
+		if len(strings.Fields(text)) < 2 || (text == lastText && job.gen == lastGen) {
+			continue
+		}
+		lastText, lastGen = text, job.gen
+		e.emitMu.Lock()
+		if job.gen == e.partGen.Load() {
+			e.emit(Event{Type: Partial, Text: text, Value: addressed})
+		}
+		e.emitMu.Unlock()
+	}
 }
 
 func newASR(dir string, threads int) *sherpa.OfflineRecognizer {
@@ -263,6 +393,11 @@ func (e *Engine) hasSpeech(samples []float32) bool {
 
 // Close releases native resources. The engine must not be used afterwards.
 func (e *Engine) Close() {
+	select {
+	case <-e.partStop:
+	default:
+		close(e.partStop)
+	}
 	e.asrMu.Lock()
 	defer e.asrMu.Unlock()
 	if e.proc != nil {
@@ -321,12 +456,14 @@ func (e *Engine) BeginPTT() {
 	if mark < 0 {
 		mark = 0
 	}
+	e.newUtterance()
 	e.pttMark.Store(mark)
 	e.pttActive.Store(true)
 }
 
 // CancelPTT drops a push-to-talk recording.
 func (e *Engine) CancelPTT() {
+	e.newUtterance()
 	e.pttActive.Store(false)
 	e.proc.requestReset()
 }
@@ -337,6 +474,7 @@ func (e *Engine) EndPTT() (string, error) {
 		return "", nil
 	}
 	samples := e.ring.Slice(e.pttMark.Load(), e.ring.Pos())
+	e.newUtterance()
 	e.proc.requestReset()
 	if !e.hasSpeech(samples) {
 		return "", nil

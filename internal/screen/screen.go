@@ -45,7 +45,9 @@ type Shot struct {
 	JPEG          []byte
 	Width, Height int // image pixels sent to the model
 	Monitor       hypr.Monitor
-	Hash          uint64 // perceptual dHash for change detection
+	Hash          uint64    // perceptual dHash for change detection
+	Thumb         []byte    // ThumbW x ThumbH grayscale, for fine change detection (see Changed)
+	StartedAt     time.Time // when the capture began: the screen is at least this new
 	TakenAt       time.Time
 	Timing        Timing
 }
@@ -221,11 +223,12 @@ func Capture(ctx context.Context, mon hypr.Monitor, opt Options) (*Shot, error) 
 		return nil, err
 	}
 	hash := DHash(dst)
+	thumb := Thumbnail(dst)
 	tm.Encode = time.Since(tEnc)
 	tm.Total = time.Since(t0)
 	return &Shot{
 		JPEG: out.Bytes(), Width: ow, Height: oh, Monitor: mon,
-		Hash: hash, TakenAt: time.Now(), Timing: tm,
+		Hash: hash, Thumb: thumb, StartedAt: t0, TakenAt: time.Now(), Timing: tm,
 	}, nil
 }
 

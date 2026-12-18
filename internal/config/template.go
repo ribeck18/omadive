@@ -48,6 +48,9 @@ var settings = []setting{
 	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: low | medium | high."},
 	{"max_steps", "OpenRouter", "Most screenshot-and-act turns per request."},
 	{"provider_sort", "OpenRouter", `OpenRouter provider routing: "latency", "throughput", "price", or "" for OpenRouter's choice.`},
+	{"provider_order", "OpenRouter", `Providers tried first (OpenRouter slugs, e.g. "amazon-bedrock", "google-vertex", "anthropic"). Sticking to one keeps
+the prompt cache warm; others are still used as fallbacks. [] = let provider_sort decide.`},
+	{"live_loop", "OpenRouter", "Act while you are still talking: live transcripts and screen frames feed a continuous model loop.\nfalse = the classic listen, then screenshot-and-act turns."},
 
 	{"wake_word", "Voice", "Wake word."},
 	{"wake_enabled", "Voice", `Listen for the wake word ("Omadive, ...", said oma-dive).`},

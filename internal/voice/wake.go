@@ -23,6 +23,18 @@ type processor struct {
 
 	ambSpeaking bool  // always-on: Hearing(1) sent, phrase not finished
 	ambLastVoc  int64 // ring position of the last chunk Silero called speech
+	ambStart    int64 // ring position where the current always-on phrase began
+
+	lastPartial int64 // ring position of the last live-transcript request
+}
+
+// partialDue reports whether another live transcript should be requested.
+func (p *processor) partialDue(pos int64) bool {
+	if pos-p.lastPartial < samplesOf(partialEvery) {
+		return false
+	}
+	p.lastPartial = pos
+	return true
 }
 
 func newProcessor(e *Engine) *processor {
@@ -78,6 +90,9 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		e.emit(Event{Type: Level, Value: levelFromRMS(rmsOf(chunk))})
 	}
 	if ptt {
+		if p.partialDue(pos) {
+			e.requestPartial(e.pttMark.Load(), pos, partialPTT)
+		}
 		return
 	}
 	if p.capturing {
@@ -104,6 +119,8 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		p.lastWake = pos
 		p.detPos = pos
 		p.ambientReset() // the wake capture owns this phrase now
+		e.newUtterance()
+		p.lastPartial = pos
 		p.speechSeen = false
 		p.capturing = true
 		e.capturing.Store(true)
@@ -114,6 +131,7 @@ func (p *processor) handle(chunk []float32, pos int64) {
 }
 
 func (p *processor) finish(pos int64) {
+	p.e.newUtterance()
 	p.capturing = false
 	p.e.capturing.Store(false)
 	p.lastWake = pos
@@ -137,12 +155,23 @@ func (p *processor) captureStep(chunk []float32, pos int64) {
 	}
 	switch {
 	case segDone || elapsed >= samplesOf(wakeMaxCapture):
+		// The newest live transcript is the final one when it already
+		// covers all the speech (it usually does: they keep coming during
+		// the trailing silence), which saves a whole transcription.
+		// Silero ends a segment after wakeSilence of quiet: speech ended
+		// about then.
+		text, ok := "", false
+		if segDone {
+			text, ok = e.lastPartial(pos - samplesOf(wakeSilence-150*time.Millisecond))
+		}
 		p.finish(pos)
-		samples := e.ring.Slice(p.detPos-samplesOf(wakePreRoll), pos)
-		text, err := e.Transcribe(samples)
-		if err != nil {
-			e.emit(Event{Type: Error, Err: err})
-			return
+		if !ok {
+			var err error
+			text, err = e.Transcribe(e.ring.Slice(p.detPos-samplesOf(wakePreRoll), pos))
+			if err != nil {
+				e.emit(Event{Type: Error, Err: err})
+				return
+			}
 		}
 		out, ok := StripWakeStrict(text, e.cfg.WakeWord)
 		if !ok {
@@ -152,6 +181,10 @@ func (p *processor) captureStep(chunk []float32, pos int64) {
 	case !p.speechSeen && elapsed >= samplesOf(wakeNoSpeech):
 		p.finish(pos)
 		e.emit(Event{Type: Utterance, Text: ""})
+	default:
+		if p.speechSeen && p.partialDue(pos) {
+			e.requestPartial(p.detPos-samplesOf(wakePreRoll), pos, partialWake)
+		}
 	}
 }
 
@@ -161,6 +194,7 @@ func (p *processor) ambientReset() {
 	}
 	if p.ambSpeaking {
 		p.ambSpeaking = false
+		p.e.newUtterance()
 		p.e.emit(Event{Type: Hearing, Value: 0})
 	}
 }
@@ -176,6 +210,9 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 		p.ambLastVoc = pos
 		if !p.ambSpeaking {
 			p.ambSpeaking = true
+			p.ambStart = max(0, pos-samplesOf(ambientLead))
+			p.lastPartial = pos
+			e.newUtterance()
 			e.emit(Event{Type: Hearing, Value: 1})
 		}
 	}
@@ -187,10 +224,14 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 		samples := append([]float32(nil), seg.Samples...)
 		v.Pop()
 		p.ambSpeaking = false
-		text, err := e.Transcribe(samples)
-		if err != nil {
-			e.emit(Event{Type: Error, Err: err})
-			continue
+		text, ok := e.lastPartial(pos - samplesOf(ambientSilence-150*time.Millisecond))
+		e.newUtterance()
+		if !ok {
+			var err error
+			if text, err = e.Transcribe(samples); err != nil {
+				e.emit(Event{Type: Error, Err: err})
+				continue
+			}
 		}
 		addressed := 0.0
 		if out, ok := StripWakeStrict(text, e.cfg.WakeWord); ok {
@@ -200,6 +241,11 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 	}
 	if p.ambSpeaking && pos-p.ambLastVoc > samplesOf(ambientQuiet) {
 		p.ambSpeaking = false // too short to be a phrase
+		e.newUtterance()
 		e.emit(Event{Type: Hearing, Value: 0})
+		return
+	}
+	if p.ambSpeaking && p.partialDue(pos) {
+		e.requestPartial(p.ambStart, pos, partialAmbient)
 	}
 }
