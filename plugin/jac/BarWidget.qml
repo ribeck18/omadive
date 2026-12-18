@@ -246,6 +246,15 @@ BarWidget {
             onClicked: root.jac.setWake(!root.jac.wake)
           }
 
+          Toggle {
+            width: parent.width
+            label: strings.t("popup.alwaysOn")
+            description: strings.t("popup.alwaysOn.description")
+            checked: root.jac.alwaysOn
+            foreground: Commons.Color.popups.text
+            onClicked: root.jac.setAlwaysOn(!root.jac.alwaysOn)
+          }
+
           Row {
             spacing: Style.space(8)
             Button {

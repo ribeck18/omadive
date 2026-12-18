@@ -14,6 +14,8 @@
   "popup.commandBar": "Type a command",
   "popup.wake": "Wake word",
   "popup.wake.description": "Say \"Benson\" to start",
+  "popup.alwaysOn": "Always listening",
+  "popup.alwaysOn.description": "Hear commands without the wake word",
   "popup.transcript": "You said",
   "popup.reply": "JAC said",
   "popup.nothingYet": "Nothing yet",

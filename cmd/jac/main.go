@@ -35,6 +35,7 @@ Usage:
   jac ptt start|stop      push-to-talk (bound to a Hyprland key by the daemon)
   jac stop                stop the current task immediately
   jac wake [on|off]       toggle the "Benson" wake word
+  jac always-on [on|off]  listen without wake word or key (a decision model filters chatter)
   jac status [--json]     show the daemon state
   jac watch               print the live event stream
   jac models [download]   check or download speech models
@@ -80,6 +81,16 @@ func main() {
 		var rep ipc.Reply
 		if rep, err = callReply(req); err == nil && rep.Wake != nil {
 			fmt.Printf("wake word %s\n", map[bool]string{true: "on", false: "off"}[*rep.Wake])
+		}
+	case "always-on", "always_on":
+		req := ipc.Request{Cmd: "always_on"}
+		if len(args) > 1 {
+			on := args[1] == "on" || args[1] == "true"
+			req.Enabled = &on
+		}
+		var rep ipc.Reply
+		if rep, err = callReply(req); err == nil && rep.Wake != nil {
+			fmt.Printf("always-on listening %s\n", map[bool]string{true: "on", false: "off"}[*rep.Wake])
 		}
 	case "status":
 		err = status(len(args) > 1 && args[1] == "--json")
@@ -144,7 +155,7 @@ func status(asJSON bool) error {
 		return nil
 	}
 	s := rep.Status
-	fmt.Printf("state:      %s\nready:      %v\nwake word:  %v\nmodel:      %s\n", s.State, s.Ready, s.Wake, s.Model)
+	fmt.Printf("state:      %s\nready:      %v\nwake word:  %v\nalways-on:  %v\nmodel:      %s\n", s.State, s.Ready, s.Wake, s.AlwaysOn, s.Model)
 	if s.Transcript != "" {
 		fmt.Printf("last heard: %s\n", s.Transcript)
 	}

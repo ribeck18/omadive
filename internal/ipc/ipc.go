@@ -98,6 +98,13 @@ type Server struct {
 	subs map[chan []byte]struct{}
 }
 
+// Subscribers is the number of connected event subscribers (bar plugin, jac watch).
+func (s *Server) Subscribers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.subs)
+}
+
 // Listen creates the socket (removing a stale one) and starts serving.
 func Listen(path string, h Handler, snapshot func() Status) (*Server, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

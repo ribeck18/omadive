@@ -28,9 +28,14 @@ type Config struct {
 	// Voice
 	WakeWord    string `toml:"wake_word"`
 	WakeEnabled bool   `toml:"wake_enabled"`
-	MicDevice   string `toml:"mic_device"`
-	ASRThreads  int    `toml:"asr_threads"`
-	ModelsDir   string `toml:"models_dir"`
+	// Always-on: listen to every phrase, no wake word or key. A decision
+	// model on OpenRouter judges whether each phrase is a command.
+	AlwaysOn      bool    `toml:"always_on"`
+	GateModel     string  `toml:"gate_model"`
+	GateThreshold float64 `toml:"gate_threshold"` // command probability needed (0..1)
+	MicDevice     string  `toml:"mic_device"`
+	ASRThreads    int     `toml:"asr_threads"`
+	ModelsDir     string  `toml:"models_dir"`
 
 	// Screen
 	ShotWidth   int `toml:"screenshot_width"`
@@ -48,6 +53,13 @@ type Config struct {
 
 	// Drive mode
 	StopOnMouseMove bool `toml:"stop_on_mouse_move"`
+	CursorGlideMs   int  `toml:"cursor_glide_ms"` // pointer glide time for long moves; 0 = jump
+	HideCursor      bool `toml:"hide_cursor"`     // hide the real cursor while the fairy drives
+
+	// Floating pill
+	PillEnabled  bool   `toml:"pill_enabled"`
+	PillColor    string `toml:"pill_color"`    // "#rrggbb"; "" = Omarchy theme accent
+	PillPosition string `toml:"pill_position"` // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
 }
 
 func Default() Config {
@@ -62,6 +74,8 @@ func Default() Config {
 		ProviderSort:    "latency",
 		WakeWord:        "benson",
 		WakeEnabled:     true,
+		GateModel:       "typesafe/jev-1.16",
+		GateThreshold:   0.6,
 		ASRThreads:      4,
 		ModelsDir:       filepath.Join(dataHome(home), "jac", "models"),
 		ShotWidth:       1280,
@@ -73,6 +87,10 @@ func Default() Config {
 		BindCommandBar:  "SUPER + ALT + J",
 		CommandBarCmd:   "omarchy-shell shell toggle jac.panel",
 		StopOnMouseMove: true,
+		CursorGlideMs:   110,
+		HideCursor:      true,
+		PillEnabled:     true,
+		PillPosition:    "bottom-center",
 	}
 }
 

@@ -32,12 +32,25 @@ Item {
   property real since: 0
   // Microphone level 0..1, smoothed; falls back to 0 when not listening.
   property real level: 0
+  // Always-on listening (no wake word or key) and, within it, "someone is
+  // speaking, not yet judged a command".
+  property bool alwaysOn: false
+  property bool hearing: false
+  // The floating pill (Pill.qml), from the daemon's config.toml.
+  property bool pillEnabled: false
+  property string pillColor: ""          // "#rrggbb", empty = theme accent
+  property string pillPosition: "bottom-center"
 
   readonly property bool driving: connected
     && (state === "listening" || state === "transcribing" || state === "thinking" || state === "acting")
 
   signal replyReceived(string text)
   signal errorReceived(string message)
+  // The agent's pointer glides to (x, y) over ms milliseconds (global logical
+  // layout coordinates).
+  signal cursorReceived(real x, real y, int ms)
+  // An action the agent took; hasPoint says whether x, y are meaningful.
+  signal actionReceived(string op, string summary, bool hasPoint, real x, real y)
 
   // Off while another client (the plugin's service) owns the connection.
   property bool autoConnect: true
@@ -61,6 +74,7 @@ Item {
   function stop() { send({ cmd: "stop" }) }
   function ask(text) { send({ cmd: "ask", text: String(text) }) }
   function setWake(enabled) { send({ cmd: "wake", enabled: enabled === true }) }
+  function setAlwaysOn(enabled) { send({ cmd: "always_on", enabled: enabled === true }) }
   function startDaemon() { Quickshell.execDetached(["jac", "start"]) }
 
   function applyStatus(s) {
@@ -74,6 +88,14 @@ Item {
     if (typeof s.error === "string") errorText = s.error
     if (typeof s.step === "number") step = s.step
     if (typeof s.since === "number") since = s.since
+    if (typeof s.always_on === "boolean") alwaysOn = s.always_on
+    if (typeof s.hearing === "boolean") hearing = s.hearing
+    var p = s.pill
+    if (p && typeof p === "object") {
+      if (typeof p.enabled === "boolean") pillEnabled = p.enabled
+      if (typeof p.color === "string") pillColor = p.color
+      if (typeof p.position === "string" && p.position !== "") pillPosition = p.position
+    }
     if (state !== "listening") level = 0
   }
 
@@ -91,6 +113,13 @@ Item {
       break
     case "action":
       actionSummary = typeof msg.summary === "string" ? msg.summary : ""
+      actionReceived(typeof msg.op === "string" ? msg.op : "", actionSummary,
+        typeof msg.x === "number" && typeof msg.y === "number",
+        typeof msg.x === "number" ? msg.x : 0, typeof msg.y === "number" ? msg.y : 0)
+      break
+    case "cursor":
+      if (typeof msg.x === "number" && typeof msg.y === "number")
+        cursorReceived(msg.x, msg.y, typeof msg.ms === "number" ? Math.max(0, Math.round(msg.ms)) : 0)
       break
     case "reply":
       if (typeof msg.text === "string") {
@@ -128,6 +157,7 @@ Item {
         root.connected = false
         root.state = "idle"
         root.level = 0
+        root.hearing = false
         if (root.autoConnect) {
           retry.interval = root._backoff
           root._backoff = Math.min(root._backoff * 2, 8000)

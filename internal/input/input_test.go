@@ -124,6 +124,8 @@ func TestLiveDevice(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
+	pre, _ := c.Request("j/devices")
+	daemonDevice := devicesListed(pre) // a running JAC daemon owns one already
 	st := time.Now()
 	d, err := Open()
 	if err != nil {
@@ -160,7 +162,7 @@ func TestLiveDevice(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 	b, _ = c.Request("j/devices")
-	if devicesListed(b) {
+	if devicesListed(b) && !daemonDevice {
 		t.Error("device still listed after Close")
 	}
 }

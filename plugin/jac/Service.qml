@@ -1,8 +1,8 @@
 import QtQuick
 
 // The plugin's single instance: owns the connection to the JAC daemon and the
-// windows that belong to the desktop rather than to a bar (the drive-mode glow
-// and the reply card). The bar widget and the command bar read `client`.
+// windows that belong to the desktop rather than to a bar (the drive-mode glow,
+// the reply card and the floating pill). The bar widget and the command bar read `client`.
 Item {
   id: root
 
@@ -24,4 +24,6 @@ Item {
   }
 
   ReplyCard { id: card }
+
+  Pill { client: jac }
 }

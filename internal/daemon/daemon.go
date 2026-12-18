@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,6 +49,10 @@ type Daemon struct {
 	lastUse    time.Time
 	shotOpts   screen.Options
 	quit       context.CancelFunc
+
+	amb          ambientState
+	glide        *glidePointer
+	cursorHidden atomic.Bool
 }
 
 // Run starts the daemon and blocks until ctx ends.
@@ -60,18 +65,20 @@ func Run(ctx context.Context) error {
 	}
 	d := &Daemon{cfg: cfg, quit: quit}
 	d.exe, _ = os.Executable()
-	d.status = ipc.Status{State: "idle", Wake: cfg.WakeEnabled, Model: cfg.Model, Since: nowMS()}
+	d.status = ipc.Status{State: "idle", Wake: cfg.WakeEnabled, AlwaysOn: cfg.AlwaysOn, Model: cfg.Model, Since: nowMS(), Pill: pillOf(cfg)}
 	d.shotOpts = screen.Options{MaxWidth: cfg.ShotWidth, MaxHeight: cfg.ShotHeight, Quality: cfg.ShotQuality}
 
 	if d.hypr, err = hypr.New(); err != nil {
 		return fmt.Errorf("JAC needs a running Hyprland session: %w", err)
 	}
+	d.glide = &glidePointer{d: d, h: d.hypr}
 
 	d.server, err = ipc.Listen(ipc.SocketPath(), d.handle, d.snapshot)
 	if err != nil {
 		return err
 	}
 	defer d.server.Close()
+	d.repairCursor()
 	log.Printf("jac %s listening on %s", Version, ipc.SocketPath())
 
 	t0 := time.Now()
@@ -121,7 +128,7 @@ func Run(ctx context.Context) error {
 	log.Printf("hands ready in %s (%d omarchy commands, %d apps)", time.Since(t0).Round(time.Millisecond), catalog.Len(), len(apps))
 
 	d.hands = &agent.Hands{
-		Pointer:  d.hypr,
+		Pointer:  d.glide,
 		Keys:     deviceOrNil(d.dev),
 		TypeText: input.TypeText,
 		Browser:  d.cdp,
@@ -155,6 +162,7 @@ func Run(ctx context.Context) error {
 
 	<-ctx.Done()
 	d.stopTask(errors.New("shutting down"))
+	d.endDrive()
 	d.unregisterBinds()
 	if d.dev != nil {
 		d.dev.Close()
@@ -282,7 +290,22 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 		}
 		d.setState("", func(s *ipc.Status) { s.Wake = on })
 		return ipc.Reply{OK: true, Wake: &on}
+	case "always_on":
+		on := !d.snapshot().AlwaysOn
+		if req.Enabled != nil {
+			on = *req.Enabled
+		}
+		d.setAlwaysOn(on)
+		return ipc.Reply{OK: true, Wake: &on}
 	case "config_reload":
+		if cfg, err := config.Load(); err == nil {
+			d.mu.Lock()
+			d.cfg.PillEnabled, d.cfg.PillColor, d.cfg.PillPosition = cfg.PillEnabled, cfg.PillColor, cfg.PillPosition
+			d.cfg.GateModel, d.cfg.GateThreshold = cfg.GateModel, cfg.GateThreshold
+			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
+			d.mu.Unlock()
+			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
+		}
 		if b, err := d.hypr.Binds(); err == nil && d.agent != nil {
 			d.agent.SetSystem(agent.BuildSystem(agent.Cheatsheet(b), d.hands.Catalog.Prompt()))
 		}
@@ -300,7 +323,7 @@ func (d *Daemon) startVoice(ctx context.Context) {
 	}
 	t0 := time.Now()
 	eng, err := voice.New(voice.Config{
-		ModelsDir: d.cfg.ModelsDir, WakeWord: d.cfg.WakeWord, WakeEnabled: d.cfg.WakeEnabled,
+		ModelsDir: d.cfg.ModelsDir, WakeWord: d.cfg.WakeWord, WakeEnabled: d.cfg.WakeEnabled, AlwaysOn: d.cfg.AlwaysOn,
 		Threads: d.cfg.ASRThreads, Device: d.cfg.MicDevice,
 	})
 	if err != nil {
@@ -348,6 +371,11 @@ func (d *Daemon) onVoice(ev voice.Event) {
 			return
 		}
 		go d.runTask(text, nil, nil)
+	case voice.Hearing:
+		on := ev.Value > 0
+		d.setState("", func(s *ipc.Status) { s.Hearing = on && s.AlwaysOn })
+	case voice.Heard:
+		go d.onHeard(ev.Text, ev.Value > 0)
 	case voice.Error:
 		if ev.Err != nil {
 			d.server.Publish(ipc.Event{Type: "error", Message: ev.Err.Error()})
@@ -491,6 +519,7 @@ func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
 	if !current {
 		return // a newer task took over; it owns the state
 	}
+	d.endDrive()
 	if err != nil {
 		cause := context.Cause(ctx)
 		if cause != nil && !errors.Is(cause, context.Canceled) {
@@ -516,10 +545,13 @@ func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc)
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if d.glide.gliding.Load() {
+				continue // our own glide is mid-flight
+			}
 			if d.hands.UserMoved(40) {
 				// Double-check to ride out a warp we triggered ourselves.
 				time.Sleep(80 * time.Millisecond)
-				if d.hands.UserMoved(40) {
+				if !d.glide.gliding.Load() && d.hands.UserMoved(40) {
 					cancel(agent.ErrUserMoved)
 					return
 				}
@@ -535,7 +567,7 @@ func (d *Daemon) onAgentEvent(e agent.Event) {
 	case "step":
 		d.setState("", func(s *ipc.Status) { s.Step = e.Step; s.Model = e.Model })
 	case "action":
-		d.server.Publish(ipc.Event{Type: "action", Op: e.Op, Summary: e.Summary})
+		d.server.Publish(ipc.Event{Type: "action", Op: e.Op, Summary: e.Summary, X: e.X, Y: e.Y})
 	case "reply":
 		d.setState("", func(s *ipc.Status) { s.Reply = e.Text })
 		d.server.Publish(ipc.Event{Type: "reply", Text: e.Text})
@@ -711,4 +743,8 @@ func (d *Daemon) watchHyprland(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func pillOf(c config.Config) ipc.Pill {
+	return ipc.Pill{Enabled: c.PillEnabled, Color: c.PillColor, Position: c.PillPosition}
 }
