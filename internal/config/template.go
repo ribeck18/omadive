@@ -72,10 +72,14 @@ var settings = []setting{
 
 	{"stop_on_mouse_move", "Drive mode", "Moving, clicking or scrolling your mouse or touchpad stops Omadive immediately."},
 	{"cursor_glide_ms", "Drive mode", "How long the pointer glides on long moves, in ms. 0 = jump instantly (fastest)."},
-	{"hide_cursor", "Drive mode", "Hide the real cursor while Omadive drives; the glowing orb stands in for it."},
+	{"hide_cursor", "Drive mode", "Hide the real cursor while Omadive drives; the companion's pointer stands in for it."},
 
-	{"pill_enabled", "Pill", "Show the floating pill (and the orb cursor while Omadive drives)."},
-	{"pill_color", "Pill", `Pill color as "#rrggbb". "" = your Omarchy theme's accent.`},
+	{"pill_enabled", "Pill", "Show the floating companion (and its cursor while Omadive drives)."},
+	{"character", "Pill", `How the companion looks. Each one turns into a matching pointer while Omadive drives.
+Options: "pill" | "raindrop" | "octagon" | "dots"`},
+	{"palette", "Pill", `The companion's colors.
+Options: "aurora" (teal) | "iris" (violet) | "signal" (blue) | "ember" (orange)
+         "bloom" (pink) | "moss" (green) | "mono" (silver)`},
 	{"pill_position", "Pill", "bottom-center | bottom-left | bottom-right | top-center | top-left | top-right"},
 }
 

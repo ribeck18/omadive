@@ -20,30 +20,48 @@ The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`
 or `acting`. The agent's own screenshots include it, which is why it is thin.
 
-## The pill and the fairy cursor
+## The companion and its cursor
 
-`Pill.qml` (with `PillBody.qml` and `Orb.qml`) draws a floating companion on a
-click-through layer window per monitor (empty input region, no keyboard focus).
-It is hidden while the daemon is offline or `status.pill.enabled` is false, and
-is drawn in `pill.color` (or the theme accent), at `pill.position` on the
-focused monitor (bottom margin 28 px, top margin 52 px to clear the bar).
+`Pill.qml` (with `PillBody.qml`, `Cursor.qml` and `Looks.js`) draws a floating
+companion on a click-through layer window per monitor (empty input region, no
+keyboard focus). It is hidden while the daemon is offline or
+`status.pill.enabled` is false, and sits at `pill.position` on the focused
+monitor (bottom margin 28 px, top margin 52 px to clear the bar).
 
-At rest it is a 54x24 smiley pill that bobs gently and blinks. Expressions:
-`hearing` (always-on and `status.hearing`): eyes look up, slight lean;
-`listening`: widens, open mouth, sound-wave arcs and a bounce that follow the
-`level` event; `transcribing`/`thinking`: eyes glance side to side and three
-dots bounce above; every `action` event makes it hop; `error`: frown and a
-short shake for about 4 s; a reply followed by idle: a ^ ^ squint for 1.5 s.
+Its look comes from `status.pill.character` and `status.pill.palette` (set by
+`character` and `palette` in config.toml). `Looks.js` holds every character's
+outline, face layout and pointer, and every palette's colors; unknown names
+fall back to `pill` and `aurora`.
+
+| character | at rest | cursor |
+|---|---|---|
+| `pill` | rounded capsule, 30x46 | pointer arrow with soft rounded corners |
+| `raindrop` | drop, 36x46 | the drop tilted 45° so its point is the tip |
+| `octagon` | rounded octagon, 40x40 | pointer with 45° cut corners |
+| `dots` | core with eleven floating dots | pointer outline made of dots |
+
+Palettes: `aurora` (teal), `iris` (violet), `signal` (blue), `ember` (orange),
+`bloom` (pink), `moss` (green), `mono` (silver). Each has a light, base and deep
+shade for the body gradient and an ink color for the face.
+
+At rest it bobs gently, blinks and has a tight glow (about 12 px past the
+body). Expressions: `hearing` (always-on and `status.hearing`): eyes look up,
+slight lean; `listening`: round eyes, open mouth and two rings that pulse
+outward, with a bounce that follows the `level` event; `transcribing`/
+`thinking`: focused brows, eyes glance side to side and a spark orbits the
+body (the dots character spins its dots instead); every `action` event makes
+it hop; `error`: frown and a short shake for about 4 s; a reply followed by
+idle: a ^ ^ squint for 1.5 s.
 
 Drive mode starts with the first `cursor` event while the state is `thinking`
-or `acting`. The pill turns into a glowing orb whose centre is exactly the
-event's `x`,`y` (global logical layout coordinates; each monitor subtracts its
-own origin, and only the monitor holding the point draws it). It glides there
-over `ms` with ease-out, shedding a comet trail and a few sparkles. An `action`
-with `x`,`y` adds a ripple and squashes the orb; other actions pulse it. When
-the state returns to `idle` or `error` the orb flies home in 400 ms and becomes
-the pill again. Per-frame work only runs while the orb moves or its trail
-fades; each window is a small box at rest and full screen only during a flight.
+or `acting`. The companion turns into its pointer, whose click point is exactly
+the event's `x`,`y` (global logical layout coordinates; each monitor subtracts
+its own origin, and only the monitor holding the point draws it). It glides
+there over `ms` with ease-out. An `action` with `x`,`y` adds a ripple and
+squashes the pointer; other actions pulse it. When the state returns to `idle`
+or `error` the pointer flies home in 400 ms and becomes the companion again.
+Per-frame work only runs while the pointer moves or a ripple fades; each window
+is a small box at rest and full screen only during a flight.
 
 ## Command bar: Hyprland bind
 
@@ -98,7 +116,7 @@ behind until the next `omadive plugin install`.
 ```bash
 python3 tools/fake-daemon.py                 # prints OMADIVE_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
-python3 tools/fake-daemon.py --hearing --pill-color "#f5c542" --pill-position top-left
+python3 tools/fake-daemon.py --hearing --character raindrop --palette ember --pill-position top-left
 python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout
 omarchy plugin validate .
 omarchy agent look plugin . --set forceState=listening forceLevel=0.7
