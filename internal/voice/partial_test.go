@@ -117,3 +117,32 @@ func TestLivePartialsPTT(t *testing.T) {
 		t.Fatalf("partials did not grow: %q", texts)
 	}
 }
+
+func TestAmbientFallbackKeepsFirstWord(t *testing.T) {
+	e := testEngine(t)
+	speech, _ := sampleSpeech(t, e)
+	e.SetWake(false)
+	e.SetAlwaysOn(true)
+	defer func() { e.SetAlwaysOn(false); e.SetWake(true) }()
+	feedAll(e, silence(1))
+	// The mic buffered the beginning of "Well" before the detector saw it.
+	delay := samplesOf(700 * time.Millisecond)
+	e.ring.Write(speech[:delay])
+	split := delay + samplesOf(500*time.Millisecond)
+	feedAll(e, speech[delay:split])
+	if !e.proc.ambSpeaking {
+		t.Fatal("speech detector did not start")
+	}
+	// Suppress live requests so the final must transcribe the audio again.
+	e.proc.lastPartial = e.ring.Pos() + int64(len(speech))
+	events, _, _ := feedAll(e, cat(speech[split:], silence(1)))
+	for _, ev := range events {
+		if ev.Type == Heard {
+			if !strings.HasPrefix(strings.ToLower(ev.Text), "well") {
+				t.Fatalf("lost first word in %q", ev.Text)
+			}
+			return
+		}
+	}
+	t.Fatal("no final transcript")
+}

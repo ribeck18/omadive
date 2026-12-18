@@ -220,15 +220,14 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 		e.emit(Event{Type: Level, Value: levelFromRMS(rmsOf(chunk))})
 	}
 	for !v.IsEmpty() {
-		seg := v.Front()
-		samples := append([]float32(nil), seg.Samples...)
 		v.Pop()
 		p.ambSpeaking = false
 		text, ok := e.lastPartial(pos - samplesOf(ambientSilence-150*time.Millisecond))
 		e.newUtterance()
 		if !ok {
 			var err error
-			if text, err = e.Transcribe(samples); err != nil {
+			// Use the same lead-in as live transcripts. Silero can miss the first word.
+			if text, err = e.Transcribe(e.ring.Slice(p.ambStart, pos)); err != nil {
 				e.emit(Event{Type: Error, Err: err})
 				continue
 			}
