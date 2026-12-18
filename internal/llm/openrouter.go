@@ -147,6 +147,7 @@ type Client struct {
 
 	mu       sync.Mutex
 	lastWarm time.Time
+	slugs    map[string]string // provider display name (lower case) -> slug
 }
 
 func New(baseURL, key string) *Client {

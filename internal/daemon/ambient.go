@@ -32,7 +32,7 @@ type ambientState struct {
 	utter     int    // counts always-on phrases
 	latest    string // newest live transcript of the phrase
 	gating    bool   // a gate call on a live transcript is in flight
-	gated     bool   // the gate said "not a command" to a live transcript
+	gatedAt   int    // words in the live transcript the gate last said "not a command" to (0: none)
 	finalized bool   // the phrase has ended
 	liveUtter int    // the phrase a live session owns
 }

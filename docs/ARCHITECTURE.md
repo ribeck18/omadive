@@ -12,8 +12,10 @@ Speed is the product. Every design choice below exists to cut latency:
 - **It acts while you are still talking** (the live loop, `live_loop = true`,
   below). The classic loop (`live_loop = false`) waits for the whole request,
   then takes screenshot-and-act turns.
-- Requests stick to one provider (`provider_order`, default Amazon Bedrock), so
-  the prompt cache stays in one place; the static prompt prefix (rules, the
+- Requests stick to one provider: each model is pinned to the first provider
+  that serves it (saved in `~/.local/state/omadive/providers.json`; moved if
+  another provider serves three calls in a row), or `provider_order` when set,
+  so the prompt cache stays in one place; the static prompt prefix (rules, the
   user's own keybind cheat sheet, the Omarchy command list) is cached.
 - Simple commands ("open spotify", "go to youtube.com") never reach the model,
   and neither does the first clause of a longer one when it is that simple
@@ -39,6 +41,23 @@ Speed is the product. Every design choice below exists to cut latency:
   judges a command. A tick goes to the model when the words both of the last
   two partials agree on grow, when the transcript becomes final, or when the
   screen responds to the last commands.
+- **Overlapping ticks**: a tick doesn't wait for the one in flight. When the
+  stable words grow again (at least 300 ms after the last tick started), or
+  the transcript turns final, another call goes out at once, with at most two
+  in flight (the final transcript replaces the older one). The first tick to
+  write a command claims the session and the rest are cancelled, so nothing
+  runs twice. A local fast-path action cancels the ticks that don't know about
+  it.
+- **"wait" leaves no trace**: a tick that only says `wait` isn't added to the
+  conversation, so the history (and the prompt cache) stays as it was and the
+  next tick carries all the words heard since. `wait MS` only pauses between
+  two commands of one reply (at most 1 s); the loop already waits for the
+  screen to respond after each batch.
+- **No look after done**: a reply that ends with `done` on the final transcript
+  ends the session without another call to check the result.
+- **Cache warmup** only for push-to-talk and the wake word, where the session
+  starts before the words. Typed and always-on sessions start with words in
+  hand, so the first real call would race the warmup.
 - **Frames** (`screen.Watcher`): after commands run the watcher captures back
   to back (~130 ms each at 5K) until the screen changes and settles (fine
   128x80 thumbnail diff, skipping the glow at the edges and the animated

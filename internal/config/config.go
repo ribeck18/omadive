@@ -24,7 +24,8 @@ type Config struct {
 	MaxSteps     int    `toml:"max_steps"`     // turns per task
 	ProviderSort string `toml:"provider_sort"` // OpenRouter provider sort: "latency" (default), "throughput", "price", "" to disable
 	// Providers to try first. One provider keeps the prompt cache in one
-	// place; switching providers means a cold, slow first call.
+	// place; switching providers means a cold, slow first call. Empty: each
+	// model sticks to the first provider that serves it.
 	ProviderOrder []string `toml:"provider_order"`
 	// LiveLoop acts while the user is still talking: live transcripts and
 	// screen frames feed a continuous model loop. false = classic turns.
@@ -105,7 +106,7 @@ func Default() Config {
 		DeepEffort:      "low",
 		MaxSteps:        25,
 		ProviderSort:    "latency",
-		ProviderOrder:   []string{"amazon-bedrock"},
+		ProviderOrder:   []string{},
 		LiveLoop:        true,
 		WakeWord:        "omadive",
 		WakeEnabled:     true,
@@ -136,6 +137,17 @@ func dataHome(home string) string {
 		return d
 	}
 	return filepath.Join(home, ".local", "share")
+}
+
+// StatePath returns the location of an Omadive state file (things Omadive
+// learns as it runs, not settings), under XDG_STATE_HOME.
+func StatePath(name string) string {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(dir, "omadive", name)
 }
 
 // Path returns the config file location.

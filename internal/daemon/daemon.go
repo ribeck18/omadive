@@ -158,6 +158,7 @@ func Run(ctx context.Context) error {
 		Shoot:    d.shoot,
 		Describe: d.describe,
 		OnEvent:  d.onAgentEvent,
+		Pins:     agent.LoadPins(config.StatePath("providers.json")),
 	}
 	d.agent.SetPrompts(cheats, catalog.Prompt())
 

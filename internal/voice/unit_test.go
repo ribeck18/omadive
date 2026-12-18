@@ -174,3 +174,20 @@ func TestLevel(t *testing.T) {
 		t.Error("rms nil")
 	}
 }
+
+func TestStripWakeStrictSplitWord(t *testing.T) {
+	for _, c := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"Hey Oma dive, open Gmail", "open Gmail", true},
+		{"Omma Dive open the browser", "open the browser", true},
+		{"Oh my, dive into this", "Oh my, dive into this", false},
+		{"open my email", "open my email", false},
+	} {
+		got, ok := StripWakeStrict(c.in, "omadive")
+		if ok != c.ok || got != c.want {
+			t.Errorf("%q: got %q %v, want %q %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}

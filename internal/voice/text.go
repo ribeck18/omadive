@@ -193,15 +193,26 @@ func StripWakeStrict(text, wakeWord string) (string, bool) {
 		return text, false
 	}
 	idx := wordSpans(text)
+	rest := func(end int) string {
+		return strings.TrimLeftFunc(text[end:], func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune(",.;:!?-", r)
+		})
+	}
 	for i, sp := range idx {
 		if i >= 3 {
 			break
 		}
 		word := strings.ToLower(text[sp[0]:sp[1]])
 		if levenshtein(word, w) <= 2 {
-			return strings.TrimLeftFunc(text[sp[1]:], func(r rune) bool {
-				return unicode.IsSpace(r) || strings.ContainsRune(",.;:!?-", r)
-			}), true
+			return rest(sp[1]), true
+		}
+		// The wake word heard as two words: "Oma dive", "Omma Dive".
+		if i+1 < len(idx) {
+			next := strings.ToLower(text[idx[i+1][0]:idx[i+1][1]])
+			gap := strings.TrimSpace(text[sp[1]:idx[i+1][0]])
+			if gap == "" && len(word) >= 2 && len(next) >= 2 && levenshtein(word+next, w) <= 1 {
+				return rest(idx[i+1][1]), true
+			}
 		}
 	}
 	return text, false

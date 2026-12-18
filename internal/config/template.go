@@ -42,14 +42,19 @@ type setting struct {
 var settings = []setting{
 	{"api_key", "OpenRouter", "OpenRouter API key. Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
 	{"base_url", "OpenRouter", "API endpoint."},
-	{"model", "OpenRouter", "Fast model: does most of the work."},
+	{"model", "OpenRouter", `Fast model: does most of the work. It must take images, and speed matters more than
+smarts here: every step waits on it. Good picks (OpenRouter ids):
+  "meta/muse-ember"                Meta Muse Ember
+  "deepseek/deepseek-v4.1-flash"   DeepSeek V4.1 Flash
+  "anthropic/claude-haiku-5.5"     Claude Haiku 5.5 (default)`},
 	{"deep_model", "OpenRouter", "Stronger model the agent escalates to when stuck."},
 	{"reasoning", "OpenRouter", "Thinking for the fast model: none | low | medium | high. none is fastest."},
 	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: low | medium | high."},
 	{"max_steps", "OpenRouter", "Most screenshot-and-act turns per request."},
 	{"provider_sort", "OpenRouter", `OpenRouter provider routing: "latency", "throughput", "price", or "" for OpenRouter's choice.`},
-	{"provider_order", "OpenRouter", `Providers tried first (OpenRouter slugs, e.g. "amazon-bedrock", "google-vertex", "anthropic"). Sticking to one keeps
-the prompt cache warm; others are still used as fallbacks. [] = let provider_sort decide.`},
+	{"provider_order", "OpenRouter", `Providers tried first (OpenRouter slugs, e.g. "amazon-bedrock", "google-vertex", "anthropic"); others are
+still used as fallbacks. [] = each model sticks to the first provider that serves it (saved in
+~/.local/state/omadive/providers.json; delete that file to choose again), so the prompt cache stays warm.`},
 	{"live_loop", "OpenRouter", "Act while you are still talking: live transcripts and screen frames feed a continuous model loop.\nfalse = the classic listen, then screenshot-and-act turns."},
 
 	{"wake_word", "Voice", "Wake word."},

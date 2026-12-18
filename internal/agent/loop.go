@@ -53,6 +53,9 @@ type Agent struct {
 	Shoot    func(ctx context.Context) (*screen.Shot, error)
 	Describe func(ctx context.Context) Env
 	OnEvent  func(Event)
+	// Pins keeps each model on the first provider that served it, when
+	// Settings.ProviderOrder is empty. nil: pins live in memory only.
+	Pins *ProviderPins
 
 	mu         sync.Mutex
 	system     string
@@ -400,8 +403,15 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 		Tools:     tools,
 		MaxTokens: maxTok,
 	}
-	if a.Settings.ProviderSort != "" || len(a.Settings.ProviderOrder) > 0 {
-		req.Provider = &llm.Provider{Sort: a.Settings.ProviderSort, Order: a.Settings.ProviderOrder}
+	order, pins := a.Settings.ProviderOrder, (*ProviderPins)(nil)
+	if len(order) == 0 {
+		pins = a.pins()
+		if p := pins.Get(model); p != "" {
+			order = []string{p}
+		}
+	}
+	if a.Settings.ProviderSort != "" || len(order) > 0 {
+		req.Provider = &llm.Provider{Sort: a.Settings.ProviderSort, Order: order}
 	}
 	var lastErr error
 	for i := start; i < len(variants); i++ {
@@ -414,6 +424,9 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 			if out.Model == "" {
 				out.Model = model
 			}
+			if pins != nil && out.Provider != "" {
+				go a.pin(pins, model, out.Provider)
+			}
 			a.emit(Event{Kind: "usage", Model: out.Model, Text: fmt.Sprintf("ttft=%s total=%s in=%d cached=%d out=%d $%.5f via %s",
 				out.FirstToken.Round(time.Millisecond), out.Total.Round(time.Millisecond), out.Usage.PromptTokens,
 				out.Usage.PromptDetails.CachedTokens, out.Usage.CompletionTokens, out.Usage.Cost, out.Provider)})
@@ -425,6 +438,26 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 		}
 	}
 	return nil, lastErr
+}
+
+func (a *Agent) pins() *ProviderPins {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.Pins == nil {
+		a.Pins = LoadPins("")
+	}
+	return a.Pins
+}
+
+// pin records the provider that served model (off the hot path: the first
+// call resolves provider names to slugs over the network).
+func (a *Agent) pin(pins *ProviderPins, model, provider string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	slug := a.LLM.ProviderSlug(ctx, provider)
+	if pins.Observe(model, slug) {
+		a.emit(Event{Kind: "usage", Model: model, Text: fmt.Sprintf("pinned to provider %s (%s)", slug, provider)})
+	}
 }
 
 // Prime writes the system prompt (and, for classic turns, the tool

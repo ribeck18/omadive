@@ -45,8 +45,12 @@ func (d *Daemon) startLive(source string, first *screen.Shot) *agent.Session {
 	d.mu.Unlock()
 
 	s := d.agent.StartLive(ctx, agent.LiveOptions{
-		First:   first,
-		Prewarm: source != "typed",
+		First: first,
+		// Caching the first frame ahead only pays off when the session
+		// starts before the words do (key pressed, wake word heard). Typed
+		// and always-on sessions start with words already in hand, so the
+		// first real call would race the warmup and gain nothing.
+		Prewarm: source == "ptt" || source == "wake",
 		Ignore:  d.companionArea(),
 	})
 	armed := false
@@ -192,6 +196,10 @@ func (d *Daemon) companionArea() []image.Rectangle {
 
 // ---- always-on with live transcripts ----
 
+// gateEvery is how many more words a live transcript needs before the gate
+// judges it again after a "not a command".
+const gateEvery = 3
+
 // ambientPartial handles a live transcript of an always-on phrase that no
 // session owns yet: addressed ("Omadive, ...") starts one at once; otherwise
 // the gate judges the first few words, and a command starts a session while
@@ -206,7 +214,11 @@ func (d *Daemon) ambientPartial(text string, addressed bool) {
 	}
 	a.latest = text
 	start := addressed
-	judge := !addressed && !a.gating && !a.gated && len(strings.Fields(text)) >= 3 && worthJudging(text)
+	// The gate judges the first few words, and again every few more words
+	// while it says "not a command": "Hey, uh, can you" isn't one yet, but
+	// the rest of the sentence may make it one.
+	words := len(strings.Fields(text))
+	judge := !addressed && !a.gating && words >= 3 && (a.gatedAt == 0 || words >= a.gatedAt+gateEvery) && worthJudging(text)
 	if start {
 		a.liveUtter = utter
 	}
@@ -243,7 +255,7 @@ func (d *Daemon) ambientPartial(text string, addressed bool) {
 			return // the phrase ended meanwhile; the final gate decides
 		}
 		if !ok || p < d.cfg.GateThreshold {
-			a.gated = true // judged not a command so far; the final phrase is judged again
+			a.gatedAt = len(strings.Fields(text)) // not a command so far: judged again with more words
 			a.mu.Unlock()
 			return
 		}
@@ -261,7 +273,7 @@ func (d *Daemon) ambientStarted() {
 	a := &d.amb
 	a.mu.Lock()
 	a.utter++
-	a.gating, a.gated, a.finalized, a.latest = false, false, false, ""
+	a.gating, a.gatedAt, a.finalized, a.latest = false, 0, false, ""
 	a.mu.Unlock()
 }
 

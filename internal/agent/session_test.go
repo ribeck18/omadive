@@ -322,3 +322,172 @@ func TestLiveSessionTyped(t *testing.T) {
 	}
 	t.Logf("timing: %s", s.Timing())
 }
+
+// slowServer answers like a model with a fixed time to first token and
+// tracks how many calls overlap.
+type slowServer struct {
+	mu       sync.Mutex
+	reqs     []llm.Request
+	inFlight int
+	maxIn    int
+}
+
+func (s *slowServer) handler(delay time.Duration, answer func(user string) string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.Request
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.mu.Lock()
+		s.reqs = append(s.reqs, req)
+		s.inFlight++
+		s.maxIn = max(s.maxIn, s.inFlight)
+		s.mu.Unlock()
+		defer func() { s.mu.Lock(); s.inFlight--; s.mu.Unlock() }()
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+		sseText(w, answer(lastUserText(req)))
+	})
+}
+
+func liveTestAgent(url string, keys *fakeKeys) *Agent {
+	n := 0
+	var mu sync.Mutex
+	ag := &Agent{
+		LLM:      llm.New(url, "k"),
+		Settings: Settings{Model: "fast", Live: true, MaxSteps: 10},
+		Hands: &Hands{Pointer: &fakePointer{}, Keys: keys, Run: execRunner,
+			TypeText: func(context.Context, string) error { return nil },
+			Start:    func(string, ...string) error { return nil }},
+		Shoot: func(ctx context.Context) (*screen.Shot, error) {
+			keys.mu.Lock()
+			acted := len(keys.log)
+			keys.mu.Unlock()
+			mu.Lock()
+			n++
+			mu.Unlock()
+			thumb := make([]byte, screen.ThumbW*screen.ThumbH)
+			for i := 0; i < acted*20; i++ {
+				thumb[screen.ThumbW*3+3+i] = 255
+			}
+			return &screen.Shot{Width: 1280, Height: 720, Thumb: thumb,
+				Monitor: hypr.Monitor{Width: 2560, Height: 1440, Scale: 1}, StartedAt: time.Now()}, nil
+		},
+	}
+	ag.SetPrompts("", "")
+	return ag
+}
+
+// TestLiveTicksOverlap: new words don't wait for a call in flight, and
+// "wait" answers never enter the conversation.
+func TestLiveTicksOverlap(t *testing.T) {
+	ss := &slowServer{}
+	srv := httptest.NewServer(ss.handler(600*time.Millisecond, func(u string) string {
+		switch {
+		case strings.Contains(u, "Results"):
+			return "done\n"
+		case strings.Contains(u, "first email"):
+			return "click 100 200\ndone\n"
+		}
+		return "wait\n"
+	}))
+	defer srv.Close()
+	keys := &fakeKeys{}
+	ag := liveTestAgent(srv.URL, keys)
+	s := ag.StartLive(context.Background(), LiveOptions{})
+	t0 := time.Now()
+	for _, p := range []string{"open the", "open the first", "open the first email", "open the first email please"} {
+		s.Hear(p, false)
+		time.Sleep(250 * time.Millisecond)
+	}
+	clickedBeforeFinal := len(keys.log) > 0
+	s.Hear("open the first email please", true)
+	res, err := s.Wait()
+	if err != nil || !res.Done {
+		t.Fatalf("res %+v err %v", res, err)
+	}
+	tm := s.Timing()
+	t.Logf("%s; max overlapping calls %d; clicked before final: %v; total %v", tm, ss.maxIn, clickedBeforeFinal, time.Since(t0).Round(time.Millisecond))
+	if ss.maxIn < 2 {
+		t.Errorf("calls never overlapped")
+	}
+	if ss.maxIn > 2 {
+		t.Errorf("%d calls in flight at once", ss.maxIn)
+	}
+	if strings.Join(keys.log, ",") != "click1" {
+		t.Fatalf("keys %v", keys.log)
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	for _, r := range ss.reqs {
+		for _, m := range r.Messages {
+			if m.Role == "assistant" && m.Content == "wait" {
+				t.Fatalf("a wait answer entered the history")
+			}
+		}
+	}
+}
+
+// TestLiveClaimIsExclusive: two calls in flight that both want to act; only
+// the first one's commands run.
+func TestLiveClaimIsExclusive(t *testing.T) {
+	ss := &slowServer{}
+	srv := httptest.NewServer(ss.handler(500*time.Millisecond, func(u string) string {
+		if strings.Contains(u, "Results") || strings.Contains(u, "Final request") {
+			return "done\n"
+		}
+		return "click 10 10\n"
+	}))
+	defer srv.Close()
+	keys := &fakeKeys{}
+	ag := liveTestAgent(srv.URL, keys)
+	s := ag.StartLive(context.Background(), LiveOptions{})
+	for _, p := range []string{"click on", "click on the", "click on the button", "click on the button now"} {
+		s.Hear(p, false)
+		time.Sleep(150 * time.Millisecond)
+	}
+	time.Sleep(900 * time.Millisecond)
+	s.Hear("click on the button now", true)
+	res, err := s.Wait()
+	if err != nil || !res.Done {
+		t.Fatalf("res %+v err %v", res, err)
+	}
+	t.Logf("%s; max overlapping %d", s.Timing(), ss.maxIn)
+	if ss.maxIn < 2 {
+		t.Errorf("calls never overlapped")
+	}
+	if len(keys.log) != 1 {
+		t.Fatalf("expected one click, got %v", keys.log)
+	}
+}
+
+// TestLiveWaitOnlyBetweenCommands: a reply's leading or trailing "wait MS"
+// doesn't sleep; one between commands is capped.
+func TestLiveWaitOnlyBetweenCommands(t *testing.T) {
+	ss := &slowServer{}
+	srv := httptest.NewServer(ss.handler(50*time.Millisecond, func(u string) string {
+		if strings.Contains(u, "Results") {
+			return "done\n"
+		}
+		return "wait 3000\nclick 10 10\nwait 5000\nclick 20 20\nwait 4000\n"
+	}))
+	defer srv.Close()
+	keys := &fakeKeys{}
+	ag := liveTestAgent(srv.URL, keys)
+	s := ag.StartLive(context.Background(), LiveOptions{})
+	t0 := time.Now()
+	s.Hear("click the two buttons", true)
+	res, err := s.Wait()
+	if err != nil || !res.Done {
+		t.Fatalf("res %+v err %v", res, err)
+	}
+	el := time.Since(t0)
+	t.Logf("%s in %v", s.Timing(), el.Round(time.Millisecond))
+	if len(keys.log) != 2 {
+		t.Fatalf("keys %v", keys.log)
+	}
+	if el > 3*time.Second {
+		t.Fatalf("took %v: waits not capped", el)
+	}
+}

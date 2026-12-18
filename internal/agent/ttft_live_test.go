@@ -226,7 +226,7 @@ func TestLiveSessionRealModel(t *testing.T) {
 	defer mu.Unlock()
 	t.Logf("timeline:\n%s", strings.Join(log, "\n"))
 	t.Logf("result %+v err %v; %s", res, err, s.Timing())
-	for i, m := range s.msgs {
+	for i, m := range s.history {
 		if m.Role == "assistant" {
 			t.Logf("model reply %d: %q", i, m.Content)
 		}
