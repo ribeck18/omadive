@@ -1,0 +1,34 @@
+pkgbase = jac
+	pkgdesc = Voice computer-use agent for Omarchy (Hyprland): hold a key or say "Benson" and it drives the desktop
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/ribeck18/jac
+	install = jac.install
+	arch = x86_64
+	license = MIT
+	makedepends = go
+	makedepends = git
+	depends = glibc
+	depends = gcc-libs
+	depends = pipewire-audio
+	depends = wtype
+	depends = grim
+	depends = hyprland
+	optdepends = libsecret: keep the OpenRouter API key in the Secret Service
+	optdepends = chromium: faster browser control through DevTools (--remote-debugging-port=9222)
+	options = !lto
+	options = !debug
+	source = jac-0.1.0.tar.gz
+	source = jac.service
+	source = jac.desktop
+	source = jac.svg
+	source = 70-jac-uinput.rules
+	source = LICENSE
+	sha256sums = SKIP
+	sha256sums = SKIP
+	sha256sums = SKIP
+	sha256sums = SKIP
+	sha256sums = SKIP
+	sha256sums = SKIP
+
+pkgname = jac

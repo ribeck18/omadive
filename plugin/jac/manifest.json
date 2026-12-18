@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "jac.panel",
+  "name": "JAC",
+  "version": "0.1.0",
+  "author": "Riley Beck",
+  "license": "MIT",
+  "description": "Voice computer-use agent: bar status, drive-mode screen glow, reply card and a typed command bar.",
+  "kinds": ["service", "bar-widget", "overlay"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml",
+    "overlay": "CommandBar.qml"
+  },
+  "barWidget": {
+    "displayName": "JAC",
+    "description": "JAC state, last transcript and reply, wake word switch and Stop.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

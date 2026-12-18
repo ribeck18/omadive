@@ -1,0 +1,273 @@
+import QtQuick
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// JAC in the bar: one glyph for what JAC is doing, and a card with the last
+// transcript and reply, the wake word switch, Stop, and Start when JAC is off.
+BarWidget {
+  id: root
+  moduleName: "jac.panel"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  ClientLink {
+    id: link
+    shell: root.bar ? root.bar.shell : null
+  }
+  readonly property var jac: link.client
+
+  // Preview hooks for `omarchy agent look plugin --set forceState=listening`.
+  property string forceState: ""
+  property real forceLevel: -1
+
+  readonly property bool online: forceState !== "" ? forceState !== "offline" : jac.connected
+  readonly property string liveState: forceState !== "" ? forceState : (jac.connected ? jac.state : "offline")
+  readonly property real micLevel: forceLevel >= 0 ? forceLevel : jac.level
+
+  readonly property color baseColor: root.bar ? root.bar.barForeground : Commons.Color.foreground
+  readonly property color dimColor: Qt.darker(baseColor, 1.7)
+  readonly property color accentColor: Commons.Color.accent
+
+  readonly property string glyph: {
+    switch (liveState) {
+    case "listening": return "\u{F036C}"      // md-microphone
+    case "transcribing": return "\u{F006A}"   // md-autorenew
+    case "thinking": return "\u{F09D1}"       // md-brain
+    case "acting": return "\u{F0CFD}"         // md-cursor_default_click
+    case "error": return "\u{F05D6}"          // md-alert_circle_outline
+    default: return "\u{F167A}"               // md-robot_outline
+    }
+  }
+
+  property real pulse: 0
+  readonly property real breath: 0.5 + 0.5 * Math.sin(pulse * 2 * Math.PI)
+  readonly property bool animating: !Style.reduceMotion && visible
+    && (liveState === "thinking" || liveState === "transcribing")
+
+  NumberAnimation on pulse {
+    from: 0
+    to: 1
+    loops: Animation.Infinite
+    duration: 1800
+    running: root.animating && root.liveState === "thinking"
+  }
+
+  readonly property color glyphColor: {
+    switch (liveState) {
+    case "listening": return Qt.alpha(accentColor, 0.65 + 0.35 * Math.min(1, micLevel * 1.6))
+    case "transcribing": return accentColor
+    case "thinking": return Qt.alpha(accentColor, 0.55 + 0.45 * breath)
+    case "acting": return accentColor
+    case "error": return Commons.Color.urgent
+    default: return dimColor
+    }
+  }
+
+  readonly property string stateLabel: strings.t("state." + liveState)
+
+  property bool popupOpen: false
+  function close() { popupOpen = false }
+
+  // The ring behind the glyph breathes with the microphone. It sits outside the
+  // layout, so the widget's width never changes with the level.
+  Rectangle {
+    anchors.centerIn: parent
+    width: button.height * (0.55 + 0.25 * root.micLevel)
+    height: width
+    radius: width / 2
+    color: "transparent"
+    border.width: 1
+    border.color: Qt.alpha(root.accentColor, 0.5 * root.micLevel)
+    visible: root.liveState === "listening" && root.micLevel > 0.02
+    z: -1
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.glyph
+    foreground: root.glyphColor
+    active: root.liveState === "error"
+    tooltipText: root.online ? strings.t("tooltip.base").arg(root.stateLabel) : strings.t("tooltip.offline")
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) {
+        if (root.online) root.jac.stop()
+        else root.jac.startDaemon()
+      } else {
+        root.popupOpen = !root.popupOpen
+      }
+    }
+    textRotation: spin.rotation
+
+    // Constant motion, so linear.
+    NumberAnimation {
+      id: spin
+      property real rotation: 0
+      target: spin
+      property: "rotation"
+      from: 0
+      to: 360
+      loops: Animation.Infinite
+      duration: 1100
+      running: root.animating && root.liveState === "transcribing"
+      onRunningChanged: if (!running) spin.rotation = 0
+    }
+  }
+
+  Loader {
+    active: root.bar !== null && root.bar !== undefined
+    sourceComponent: PopupCard {
+      anchorItem: root
+      bar: root.bar
+      owner: root
+      open: root.popupOpen
+      contentWidth: fittedContentWidth(Style.space(300))
+      contentHeight: fittedContentHeight(column.implicitHeight)
+
+      Column {
+        id: column
+        width: parent.width
+        spacing: Style.space(8)
+
+        Row {
+          spacing: Style.space(8)
+          Text {
+            textFormat: Text.PlainText
+            text: root.glyph
+            color: root.liveState === "offline" ? root.dimColor : root.glyphColor
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.iconLarge
+          }
+          Text {
+            textFormat: Text.PlainText
+            text: "JAC"
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+          }
+          Text {
+            textFormat: Text.PlainText
+            text: root.online && !root.jac.ready && root.forceState === "" ? strings.t("popup.notReady") : root.stateLabel
+            color: Commons.Color.popups.text
+            opacity: 0.7
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
+        }
+
+        // Disconnected: say so and offer to start the daemon.
+        Column {
+          width: parent.width
+          spacing: Style.space(8)
+          visible: !root.online
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: strings.t("popup.offline.description")
+            color: Commons.Color.popups.text
+            opacity: 0.8
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
+          Button {
+            text: strings.t("popup.start")
+            bordered: true
+            foreground: Commons.Color.popups.text
+            onClicked: { root.jac.startDaemon(); root.close() }
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(8)
+          visible: root.online
+
+          Column {
+            width: parent.width
+            spacing: Style.space(2)
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.transcript")
+              color: Commons.Color.popups.text
+              opacity: 0.6
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.Wrap
+              maximumLineCount: 3
+              elide: Text.ElideRight
+              text: root.jac.transcript !== "" ? root.jac.transcript : strings.t("popup.nothingYet")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(2)
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.reply")
+              color: Commons.Color.popups.text
+              opacity: 0.6
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.Wrap
+              maximumLineCount: 5
+              elide: Text.ElideRight
+              text: root.jac.reply !== "" ? root.jac.reply : strings.t("popup.nothingYet")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+          }
+
+          Toggle {
+            width: parent.width
+            label: strings.t("popup.wake")
+            description: strings.t("popup.wake.description")
+            checked: root.jac.wake
+            foreground: Commons.Color.popups.text
+            onClicked: root.jac.setWake(!root.jac.wake)
+          }
+
+          Row {
+            spacing: Style.space(8)
+            Button {
+              text: strings.t("popup.stop")
+              iconText: "\u{F04DB}"
+              bordered: true
+              foreground: Commons.Color.popups.text
+              onClicked: root.jac.stop()
+            }
+            Button {
+              text: strings.t("popup.commandBar")
+              iconText: "\u{F030C}"
+              bordered: true
+              foreground: Commons.Color.popups.text
+              onClicked: {
+                root.close()
+                if (root.bar && root.bar.shell) root.bar.shell.summon("jac.panel", "{}")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

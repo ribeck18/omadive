@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=JAC
+GenericName=Voice computer-use agent
+Comment=Control your computer by voice
+Exec=jac start
+Icon=jac
+Terminal=false
+Categories=Utility;
+Keywords=voice;agent;assistant;speech;computer-use;
+StartupNotify=false

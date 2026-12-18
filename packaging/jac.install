@@ -1,0 +1,40 @@
+post_install() {
+  udevadm control --reload 2>/dev/null || true
+  udevadm trigger --subsystem-match=misc --sysname-match=uinput 2>/dev/null || true
+  cat <<'EOF'
+
+==> JAC is installed. Next, as your normal user:
+
+    jac plugin install   # link the Omarchy bar plugin and enable it
+    jac start            # start the daemon; the first run downloads the
+                         # speech models to ~/.local/share/jac/models
+
+    JAC is not started at login. To launch it with your session:
+      systemctl --user enable jac.service
+
+    OpenRouter key: set OPENROUTER_API_KEY, or store it with
+      secret-tool store --label=JAC service jac key openrouter
+    (libsecret), or put api_key in ~/.config/jac/config.toml.
+
+    Typing commands: bind  omarchy-shell shell toggle jac.panel
+    (the daemon registers SUPER+ALT+J for it at runtime).
+
+    JAC needs /dev/uinput. The package installs a udev rule that grants it to
+    the logged-in user; if "jac" reports it can't open uinput, log out and
+    back in, or run: sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
+EOF
+}
+
+post_upgrade() {
+  udevadm control --reload 2>/dev/null || true
+  echo "==> Restart JAC to use the new version: systemctl --user restart jac.service"
+}
+
+post_remove() {
+  udevadm control --reload 2>/dev/null || true
+  cat <<'EOF'
+==> Run "jac plugin uninstall" before removing the package (or delete
+    ~/.config/omarchy/plugins/jac.panel) to clean up the bar plugin link.
+    Models in ~/.local/share/jac and settings in ~/.config/jac are kept.
+EOF
+}

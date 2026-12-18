@@ -6,3 +6,5 @@
 /packaging/src/
 /packaging/*.pkg.tar.*
 /packaging/*.tar.gz
+/jac
+/packaging/gopath/

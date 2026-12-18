@@ -1,0 +1,97 @@
+# Maintainer: Riley Beck
+pkgname=jac
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Voice computer-use agent for Omarchy (Hyprland): hold a key or say "Benson" and it drives the desktop'
+arch=(x86_64)
+url='https://github.com/ribeck18/jac'
+license=(MIT)
+# pipewire-audio: pw-record. gcc-libs: libstdc++ / libgcc_s for the bundled sherpa-onnx and onnxruntime.
+depends=(glibc gcc-libs pipewire-audio wtype grim hyprland)
+makedepends=(go git)
+optdepends=(
+  'libsecret: keep the OpenRouter API key in the Secret Service'
+  'chromium: faster browser control through DevTools (--remote-debugging-port=9222)'
+)
+install=jac.install
+# Built from this checkout: `make dist` (repo root) writes this tarball.
+source=("$pkgname-$pkgver.tar.gz"
+        jac.service
+        jac.desktop
+        jac.svg
+        70-jac-uinput.rules
+        LICENSE)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+# cgo binary: LTO is meaningless and Go debug info trips debugedit.
+options=(!lto !debug)
+
+_sherpa=github.com/k2-fsa/sherpa-onnx-go-linux
+
+_goenv() {
+  export GOPATH="$srcdir/gopath"
+  export GOFLAGS="-mod=readonly -modcacherw"
+  export CGO_ENABLED=1
+  export CGO_CPPFLAGS="${CPPFLAGS}"
+  export CGO_CFLAGS="${CFLAGS}"
+  export CGO_CXXFLAGS="${CXXFLAGS}"
+  export CGO_LDFLAGS="${LDFLAGS}"
+}
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  _goenv
+  go mod download
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  _goenv
+
+  # The sherpa-onnx Go module links with -rpath ${SRCDIR}/lib/..., i.e. a path
+  # inside the module cache. Drop that one at link time and use /usr/lib/jac,
+  # where package() puts the shared libraries (which themselves carry $ORIGIN).
+  cat > "$srcdir/extld" <<'EOF'
+#!/bin/bash
+args=()
+for a in "$@"; do
+  [[ $a == -Wl,-rpath,*sherpa-onnx-go-linux* ]] || args+=("$a")
+done
+exec gcc "${args[@]}"
+EOF
+  chmod +x "$srcdir/extld"
+
+  go build \
+    -trimpath \
+    -buildmode=pie \
+    -ldflags "-linkmode=external -extld=$srcdir/extld -extldflags '-Wl,-rpath,/usr/lib/jac'" \
+    -o jac \
+    ./cmd/jac
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  _goenv
+
+  install -Dm755 jac "$pkgdir/usr/bin/jac"
+
+  local lib
+  lib="$(go list -m -f '{{.Dir}}' "$_sherpa")/lib/x86_64-unknown-linux-gnu"
+  install -Dm755 -t "$pkgdir/usr/lib/jac" \
+    "$lib/libsherpa-onnx-c-api.so" \
+    "$lib/libonnxruntime.so"
+
+  install -Dm644 "$srcdir/jac.service" "$pkgdir/usr/lib/systemd/user/jac.service"
+  install -Dm644 "$srcdir/jac.desktop" "$pkgdir/usr/share/applications/jac.desktop"
+  install -Dm644 "$srcdir/jac.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/jac.svg"
+  install -Dm644 "$srcdir/70-jac-uinput.rules" "$pkgdir/usr/lib/udev/rules.d/70-jac-uinput.rules"
+
+  # The Omarchy plugin, named after its id; `jac plugin install` links it.
+  local plugin="$pkgdir/usr/share/jac/omarchy-plugin/jac.panel"
+  install -dm755 "$plugin"
+  cp -r plugin/jac/. "$plugin/"
+  rm -rf "$plugin/tools"
+  find "$plugin" -type d -exec chmod 755 {} +
+  find "$plugin" -type f -exec chmod 644 {} +
+
+  install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
