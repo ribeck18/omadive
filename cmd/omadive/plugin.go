@@ -31,17 +31,54 @@ func pluginSource() (string, error) {
 	return "", errors.New("plugin files not found (expected /usr/share/omadive/omarchy-plugin/omadive.panel)")
 }
 
+// pluginLink is where the Omarchy shell looks for the plugin.
+func pluginLink() string {
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		home, _ := os.UserHomeDir()
+		base = filepath.Join(home, ".config")
+	}
+	return filepath.Join(base, "omarchy", "plugins", pluginID)
+}
+
+// pluginOptOut marks that the user removed the plugin on purpose, so start
+// doesn't put it back.
+func pluginOptOut() string { return filepath.Join(stateDir(), "plugin-removed") }
+
+// ensurePlugin installs the bar plugin on start when it isn't linked yet.
+// Setup normally does this, but start skips setup once the API key and models
+// exist (an older install, a copied config), which left Omadive running with
+// nothing on screen. A correct link is left alone even if the plugin is
+// disabled, and so is a plugin removed with `omadive plugin uninstall`.
+func ensurePlugin() {
+	if _, err := exec.LookPath("omarchy"); err != nil {
+		return
+	}
+	if _, err := os.Stat(pluginOptOut()); err == nil {
+		return
+	}
+	src, err := pluginSource()
+	if err != nil {
+		return
+	}
+	if fi, err := os.Lstat(pluginLink()); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+		return // a copy the user put there themselves
+	}
+	if cur, err := os.Readlink(pluginLink()); err == nil && cur == src {
+		return
+	}
+	if err := pluginInstall(); err != nil {
+		notify("Omadive could not add its bar plugin: " + err.Error())
+	}
+}
+
 func pluginInstall() error {
 	src, err := pluginSource()
 	if err != nil {
 		return err
 	}
-	home, _ := os.UserHomeDir()
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		base = filepath.Join(home, ".config")
-	}
-	dst := filepath.Join(base, "omarchy", "plugins", pluginID)
+	_ = os.Remove(pluginOptOut())
+	dst := pluginLink()
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -82,12 +119,7 @@ func pluginInstall() error {
 }
 
 func pluginUninstall() error {
-	home, _ := os.UserHomeDir()
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		base = filepath.Join(home, ".config")
-	}
-	dst := filepath.Join(base, "omarchy", "plugins", pluginID)
+	dst := pluginLink()
 	if _, err := exec.LookPath("omarchy"); err == nil {
 		_ = exec.Command("omarchy", "plugin", "disable", pluginID).Run()
 	}
@@ -99,6 +131,8 @@ func pluginUninstall() error {
 			return err
 		}
 	}
+	_ = os.MkdirAll(filepath.Dir(pluginOptOut()), 0o700)
+	_ = os.WriteFile(pluginOptOut(), nil, 0o600)
 	fmt.Println("✓ bar plugin removed")
 	return nil
 }

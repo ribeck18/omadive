@@ -86,6 +86,13 @@ Modeled on the Superwhisper installer and `omarchy plugin enable`:
 `omadive plugin uninstall` is the reverse: `omarchy plugin disable omadive.panel`,
 then remove the link.
 
+`omadive start` runs the install itself when the link is missing (setup is
+skipped once a key and models exist, so an older install can lack it). It
+leaves the plugin alone if it's linked but disabled, if
+`~/.config/omarchy/plugins/omadive.panel` is a real directory, or after
+`omadive plugin uninstall`, which leaves `~/.local/state/omadive/plugin-removed`
+behind until the next `omadive plugin install`.
+
 ## Developing without the daemon
 
 ```bash

@@ -208,6 +208,7 @@ func needsSetup() bool {
 
 func start() error {
 	if running() {
+		ensurePlugin()
 		notify("Omadive is already running")
 		return nil
 	}
@@ -243,6 +244,7 @@ func start() error {
 		}
 		fmt.Println("logging to", logPath)
 	}
+	ensurePlugin()
 	refreshShellPlugin()
 	for i := 0; i < 50; i++ {
 		if running() {
