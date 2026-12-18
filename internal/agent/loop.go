@@ -344,7 +344,9 @@ func reasoningVariants(level string) []*llm.Reasoning {
 	f := false
 	switch level {
 	case "", "none", "off":
-		return []*llm.Reasoning{{Enabled: &f}, {Effort: "low", Exclude: true}, nil}
+		// Haiku 5.5 on OpenRouter takes effort "none" (and defaults to medium
+		// thinking when the field is omitted, which is slow).
+		return []*llm.Reasoning{{Effort: "none"}, {Enabled: &f}, {Effort: "low", Exclude: true}, nil}
 	default:
 		return []*llm.Reasoning{{Effort: level, Exclude: true}, nil}
 	}
@@ -365,6 +367,9 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 
 	if maxTok <= 0 {
 		maxTok = 2048
+	}
+	if deep && maxTok < 6000 {
+		maxTok = 6000 // reasoning models need room for thinking plus the act call
 	}
 	req := llm.Request{
 		Model:     model,

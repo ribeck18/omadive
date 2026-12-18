@@ -200,13 +200,13 @@ func TestRunLoop(t *testing.T) {
 		reqs = append(reqs, req)
 		n := len(reqs)
 		mu.Unlock()
-		if req.Reasoning != nil && req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled {
+		if req.Reasoning != nil && (req.Reasoning.Effort == "none" || (req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled)) {
 			w.WriteHeader(400)
 			fmt.Fprint(w, `{"error":{"message":"reasoning cannot be disabled for this model"}}`)
 			return
 		}
 		switch n {
-		case 2: // first accepted call
+		case 3: // first accepted call (after "none" and enabled:false are rejected)
 			sse(w, `{"actions":[{"op":"key","keys":"super+space"},{"op":"type","text":"spot"},{"op":"click","x":640,"y":360}],"done":false}`)
 		default:
 			sse(w, `{"actions":[],"say":"Done.","done":true}`)
@@ -248,15 +248,15 @@ func TestRunLoop(t *testing.T) {
 		t.Fatalf("cursor %v,%v", x, y)
 	}
 	// reasoning fallback: first variant rejected, second remembered
-	if len(reqs) != 3 || reqs[1].Reasoning == nil || reqs[1].Reasoning.Effort != "low" || reqs[2].Reasoning.Effort != "low" {
+	if len(reqs) != 4 || reqs[2].Reasoning == nil || reqs[2].Reasoning.Effort != "low" || reqs[3].Reasoning.Effort != "low" {
 		t.Fatalf("requests: %d", len(reqs))
 	}
 	// second turn carries the tool result and a fresh screenshot; one image breakpoint
-	last := reqs[2].Messages
+	last := reqs[3].Messages
 	if last[len(last)-2].Role != "tool" || !strings.Contains(last[len(last)-2].Content.(string), "1. key: ok") {
 		t.Fatalf("tool msg %+v", last[len(last)-2])
 	}
-	if reqs[2].Messages[0].Role != "system" {
+	if reqs[3].Messages[0].Role != "system" {
 		t.Fatal("system first")
 	}
 }

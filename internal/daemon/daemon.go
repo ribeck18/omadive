@@ -222,7 +222,23 @@ func (d *Daemon) fail(msg string) {
 
 func (d *Daemon) refreshReady() {
 	ready := d.llm != nil && d.llm.Key != "" && d.dev != nil
-	d.setState("", func(s *ipc.Status) { s.Ready = ready })
+	d.setState("", func(s *ipc.Status) {
+		s.Ready = ready
+		if !ready && s.Error == "" {
+			s.Error = d.setupHint()
+		}
+	})
+}
+
+// setupHint explains what is missing, or "" when JAC is ready.
+func (d *Daemon) setupHint() string {
+	switch {
+	case d.llm == nil || d.llm.Key == "":
+		return "no OpenRouter API key: run `jac setup`"
+	case d.dev == nil:
+		return "no keyboard/mouse access: /dev/uinput is not writable"
+	}
+	return ""
 }
 
 // ---- control socket ----
@@ -295,6 +311,7 @@ func (d *Daemon) startVoice(ctx context.Context) {
 	log.Printf("voice ready in %s", time.Since(t0).Round(time.Millisecond))
 	if d.snapshot().State == "error" {
 		d.setState("idle", nil)
+		d.refreshReady()
 	}
 	for {
 		select {
@@ -412,6 +429,11 @@ func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
 		d.fail("still starting up")
 		return
 	}
+	if hint := d.setupHint(); hint != "" {
+		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
+		d.fail(hint)
+		return
+	}
 	d.stopTask(errors.New("replaced by a new request"))
 	ctx, cancel := context.WithCancelCause(context.Background())
 	d.mu.Lock()
@@ -473,7 +495,7 @@ func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
 			d.server.Publish(ipc.Event{Type: "reply", Text: err.Error()})
 			return
 		}
-		d.fail(err.Error())
+		d.fail(friendly(err))
 		return
 	}
 	d.setState("idle", func(s *ipc.Status) { s.Reply = res.Say })
@@ -535,6 +557,25 @@ func (d *Daemon) describe(ctx context.Context) agent.Env {
 	env.Browser = d.cdp.Available(bctx)
 	cancel()
 	return env
+}
+
+// friendly turns provider errors into something a user can act on.
+func friendly(err error) string {
+	var ae *llm.APIError
+	if errors.As(err, &ae) {
+		switch ae.Status {
+		case 401, 403:
+			return "OpenRouter rejected the API key: run `jac setup`"
+		case 402:
+			return "OpenRouter says the account is out of credits"
+		case 429:
+			return "OpenRouter rate limit hit; try again in a moment"
+		}
+		if ae.Status >= 500 {
+			return fmt.Sprintf("OpenRouter is having trouble (HTTP %d); try again", ae.Status)
+		}
+	}
+	return err.Error()
 }
 
 func clip(s string, n int) string {
