@@ -306,7 +306,8 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 	case "config_reload":
 		if cfg, err := config.Load(); err == nil {
 			d.mu.Lock()
-			d.cfg.PillEnabled, d.cfg.PillColor, d.cfg.PillPosition = cfg.PillEnabled, cfg.PillColor, cfg.PillPosition
+			d.cfg.PillEnabled, d.cfg.PillPosition = cfg.PillEnabled, cfg.PillPosition
+			d.cfg.Character, d.cfg.Palette = cfg.Character, cfg.Palette
 			d.cfg.GateModel, d.cfg.GateThreshold = cfg.GateModel, cfg.GateThreshold
 			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
 			d.mu.Unlock()
@@ -806,5 +807,5 @@ func (d *Daemon) watchHyprland(ctx context.Context) {
 }
 
 func pillOf(c config.Config) ipc.Pill {
-	return ipc.Pill{Enabled: c.PillEnabled, Color: c.PillColor, Position: c.PillPosition}
+	return ipc.Pill{Enabled: c.PillEnabled, Character: c.CharacterName(), Palette: c.PaletteName(), Position: c.PillPosition}
 }

@@ -52,7 +52,7 @@ func TestTemplateDefaults(t *testing.T) {
 	if m := missing(text); len(m) != 0 {
 		t.Fatalf("template omits %v", m)
 	}
-	for _, want := range []string{"# always_on = false", `# pill_color = ""`, `# gate_model = "typesafe/jev-1.16"`, "# cursor_glide_ms = 110"} {
+	for _, want := range []string{"# always_on = false", `# character = "pill"`, `# palette = "aurora"`, `# gate_model = "typesafe/jev-1.16"`, "# cursor_glide_ms = 110"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("template lacks %q", want)
 		}
@@ -63,7 +63,7 @@ func TestSaveKeepsChangedValues(t *testing.T) {
 	useDir(t)
 	c := Default()
 	c.AlwaysOn = true
-	c.PillColor = "#ff79c6"
+	c.Palette = "ember"
 	c.APIKey = "sk-or-test"
 	if err := Save(c); err != nil {
 		t.Fatal(err)
@@ -76,7 +76,7 @@ func TestSaveKeepsChangedValues(t *testing.T) {
 		t.Fatalf("round trip:\n got %+v\nwant %+v", got, c)
 	}
 	b, _ := os.ReadFile(Path())
-	for _, want := range []string{"\nalways_on = true\n", "\npill_color = \"#ff79c6\"\n", "\napi_key = \"sk-or-test\"\n", "# wake_enabled = true"} {
+	for _, want := range []string{"\nalways_on = true\n", "\npalette = \"ember\"\n", "\napi_key = \"sk-or-test\"\n", "# wake_enabled = true"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("file lacks %q", want)
 		}
@@ -115,7 +115,7 @@ stop_on_mouse_move = true
 
 func TestSyncAppendsMissingSettings(t *testing.T) {
 	p := useDir(t)
-	mine := "# my settings\nalways_on = true\n# pill_color = \"#000000\"\n"
+	mine := "# my settings\nalways_on = true\n# palette = \"iris\"\n"
 	os.MkdirAll(filepath.Dir(p), 0o700)
 	os.WriteFile(p, []byte(mine), 0o600)
 	msg, err := Sync()
@@ -127,14 +127,14 @@ func TestSyncAppendsMissingSettings(t *testing.T) {
 	if !strings.HasPrefix(text, mine) {
 		t.Fatal("user's lines were changed")
 	}
-	if strings.Count(text, "always_on") != 1 || strings.Count(text, "pill_color =") != 1 {
+	if strings.Count(text, "always_on") != 1 || strings.Count(text, "palette =") != 1 {
 		t.Error("re-added a setting the file already mentions")
 	}
 	if !strings.Contains(text, "# pill_position = \"bottom-center\"") {
 		t.Error("missing setting not appended")
 	}
 	c, err := Load()
-	if err != nil || !c.AlwaysOn || c.PillColor != "" {
+	if err != nil || !c.AlwaysOn || c.Palette != "aurora" {
 		t.Fatalf("Load after sync: %+v %v", c, err)
 	}
 	if msg, _ := Sync(); msg != "" {
@@ -154,5 +154,35 @@ func TestSyncCreatesFile(t *testing.T) {
 	fi, _ := os.Stat(p)
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", fi.Mode().Perm())
+	}
+}
+
+func TestLookNamesFallBack(t *testing.T) {
+	c := Default()
+	if c.CharacterName() != "pill" || c.PaletteName() != "aurora" {
+		t.Fatalf("defaults: %q %q", c.CharacterName(), c.PaletteName())
+	}
+	c.Character, c.Palette = " Octagon ", "BLOOM"
+	if c.CharacterName() != "octagon" || c.PaletteName() != "bloom" {
+		t.Fatalf("normalised: %q %q", c.CharacterName(), c.PaletteName())
+	}
+	c.Character, c.Palette = "cube", "#ff79c6"
+	if c.CharacterName() != "pill" || c.PaletteName() != "aurora" {
+		t.Fatalf("unknown values: %q %q", c.CharacterName(), c.PaletteName())
+	}
+}
+
+// A file from before the looks change may still set pill_color. It must load
+// without error and be ignored.
+func TestOldPillColorIgnored(t *testing.T) {
+	p := useDir(t)
+	os.MkdirAll(filepath.Dir(p), 0o700)
+	os.WriteFile(p, []byte("pill_color = \"#ff79c6\"\n"), 0o600)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PaletteName() != "aurora" || c.CharacterName() != "pill" {
+		t.Fatalf("got %q %q", c.CharacterName(), c.PaletteName())
 	}
 }

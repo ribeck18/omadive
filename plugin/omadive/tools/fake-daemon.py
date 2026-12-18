@@ -15,7 +15,7 @@ Flags: --state idle|listening|transcribing|thinking|acting|error   hold one stat
        --no-loop                                                   stay idle until `ask`
        --hearing                                                   hold always-on hearing
        --screen WxH[+X+Y]                                          layout the cursor events roam over (default 2560x1440+0+0)
-       --pill-color "#rrggbb"  --pill-position bottom-center|...  --no-pill
+       --character pill|raindrop|octagon|dots  --palette aurora|iris|...  --pill-position bottom-center|...  --no-pill
 """
 import argparse, json, math, os, re, socket, socketserver, sys, tempfile, threading, time
 
@@ -24,7 +24,8 @@ parser.add_argument("--socket", default=os.environ.get("OMADIVE_SOCKET", ""))
 parser.add_argument("--state", default="", help="hold this state instead of looping")
 parser.add_argument("--no-loop", action="store_true")
 parser.add_argument("--screen", default="2560x1440+0+0")
-parser.add_argument("--pill-color", default="")
+parser.add_argument("--character", default="pill")
+parser.add_argument("--palette", default="aurora")
 parser.add_argument("--pill-position", default="bottom-center")
 parser.add_argument("--hearing", action="store_true", help="hold always-on hearing while idle")
 parser.add_argument("--no-pill", action="store_true")
@@ -42,7 +43,7 @@ subscribers = []
 status = {"state": "idle", "wake": True, "ready": True, "model": "anthropic/claude-haiku-5.5",
           "transcript": "", "reply": "", "error": "", "step": 0, "since": int(time.time() * 1000),
           "always_on": True, "hearing": False,
-          "pill": {"enabled": not args.no_pill, "color": args.pill_color, "position": args.pill_position}}
+          "pill": {"enabled": not args.no_pill, "character": args.character, "palette": args.palette, "position": args.pill_position}}
 
 m = re.match(r"(\d+)x(\d+)(?:\+(-?\d+)\+(-?\d+))?$", args.screen)
 if not m:

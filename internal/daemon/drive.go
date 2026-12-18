@@ -12,10 +12,10 @@ import (
 )
 
 // Drive mode visuals: the agent's pointer glides instead of teleporting, the
-// overlay draws it as the fairy, and the real cursor is hidden meanwhile.
+// overlay draws it as the companion's pointer, and the real cursor is hidden meanwhile.
 
 // glidePointer is the agent's Pointer. Long moves ease out over a short
-// glide so the fairy cursor and the real one travel together.
+// glide so the drawn cursor and the real one travel together.
 type glidePointer struct {
 	d *Daemon
 	h *hypr.Client
@@ -66,7 +66,7 @@ func cursorMarker() string {
 }
 
 // beginDrive hides the real cursor once per task, when the overlay is
-// there to draw the fairy in its place.
+// there to draw the companion's pointer in its place.
 func (d *Daemon) beginDrive() {
 	if !d.cfg.HideCursor || !d.cfg.PillEnabled || d.server.Subscribers() == 0 {
 		return

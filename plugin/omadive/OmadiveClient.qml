@@ -36,9 +36,10 @@ Item {
   // speaking, not yet judged a command".
   property bool alwaysOn: false
   property bool hearing: false
-  // The floating pill (Pill.qml), from the daemon's config.toml.
+  // The floating companion (Pill.qml), from the daemon's config.toml.
   property bool pillEnabled: false
-  property string pillColor: ""          // "#rrggbb", empty = theme accent
+  property string pillCharacter: "pill"  // see Looks.js characterNames
+  property string pillPalette: "aurora"  // see Looks.js paletteNames
   property string pillPosition: "bottom-center"
 
   readonly property bool driving: connected
@@ -93,7 +94,8 @@ Item {
     var p = s.pill
     if (p && typeof p === "object") {
       if (typeof p.enabled === "boolean") pillEnabled = p.enabled
-      if (typeof p.color === "string") pillColor = p.color
+      if (typeof p.character === "string" && p.character !== "") pillCharacter = p.character
+      if (typeof p.palette === "string" && p.palette !== "") pillPalette = p.palette
       if (typeof p.position === "string" && p.position !== "") pillPosition = p.position
     }
     if (state !== "listening") level = 0

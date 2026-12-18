@@ -4,17 +4,19 @@ import Quickshell.Hyprland
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
+import "Looks.js" as Looks
 
-// Omadive's floating companion. At rest it is a small smiley pill on the focused
-// monitor; while the agent drives it turns into a glowing orb (the "fairy")
-// that flies to each point the agent moves to and trails sparkles behind it.
-// The daemon hides the real cursor in drive mode, so the orb is the cursor.
+// Omadive's floating companion. At rest it is a small character with a face on
+// the focused monitor; while the agent drives it turns into a pointer in the
+// same style that glides to each point the agent moves to. The daemon hides
+// the real cursor in drive mode, so this pointer is the cursor. The character
+// and its palette come from config.toml (see Looks.js).
 //
-// This item holds the shared state (one pill, one orb, in global layout
+// This item holds the shared state (one companion, one cursor, in global layout
 // coordinates). Every screen gets a click-through layer window that draws its
 // part. A window is only as big as it needs to be: a small box around the
-// pill at rest, the whole screen while the orb flies. Frames are only ticked
-// while the orb moves or its trail fades.
+// companion at rest, the whole screen while the cursor flies. Frames are only
+// ticked while the cursor moves or a click ripple fades.
 Item {
   id: root
 
@@ -28,19 +30,12 @@ Item {
   readonly property bool working: omadiveState === "thinking" || omadiveState === "acting"
   readonly property string position: client ? client.pillPosition : "bottom-center"
 
-  readonly property color accent: Commons.Color.accent
-  readonly property color fill: {
-    var c = client ? client.pillColor : ""
-    return /^#[0-9a-fA-F]{6}$/.test(c) ? Qt.color(c) : accent
-  }
-  // Face ink: whichever of the theme's background and foreground contrasts more.
-  readonly property color ink: luminance(fill) > 0.45 ? darkInk : lightInk
-  readonly property color darkInk: luminance(Commons.Color.background) < luminance(Commons.Color.foreground)
-    ? Commons.Color.background : Commons.Color.foreground
-  readonly property color lightInk: luminance(Commons.Color.background) < luminance(Commons.Color.foreground)
-    ? Commons.Color.foreground : Commons.Color.background
-
-  function luminance(c) { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+  // The look from config.toml: character (outline, face layout, cursor) and
+  // palette (c1 light, c2 base, c3 deep, ink for the face).
+  readonly property var shape: Looks.character(client ? client.pillCharacter : "")
+  readonly property var pal: Looks.palette(client ? client.pillPalette : "")
+  readonly property color fill: pal.c2
+  readonly property color ink: pal.ink
 
   // ---- look of the pill ----------------------------------------------------
   // error > happy > listening > thinking > hearing > idle
@@ -58,8 +53,8 @@ Item {
   readonly property real level: client ? client.level : 0
 
   // ---- home position (global layout coordinates) ----------------------------
-  readonly property int pillW: 54
-  readonly property int pillH: 24
+  readonly property real pillW: shape.w
+  readonly property real pillH: shape.h
   readonly property int edgeMargin: 28
   readonly property int bottomMargin: 28
   readonly property int topMargin: 52
@@ -93,23 +88,19 @@ Item {
   }
 
   // ---- drive mode ------------------------------------------------------------
-  property bool drive: false       // the agent is steering the orb
-  property real morph: 0           // 0 pill .. 1 orb
+  property bool drive: false       // the agent is steering the cursor
+  property real morph: 0           // 0 companion .. 1 cursor
   property real orbX: homeX        // the entity's centre
   property real orbY: homeY
   property bool flying: false
   property bool ticking: false
   property real tick: 0            // bumped every frame so windows re-check what they show
 
-  property var trail: []           // [{x, y, s, a}]
-  property var sparks: []          // [{x, y, s, a, r}]
-  property var rings: []           // [{x, y, r, a}]
+  property var rings: []           // click ripples [{x, y, r, a}]
 
-  readonly property int trailCount: 18
-  readonly property int sparkMax: 12
   readonly property int ringMax: 4
 
-  // The windows run at full screen size while anything of the orb is live.
+  // The windows run at full screen size while anything of the cursor is live.
   readonly property bool fullScreen: drive || ticking || morph > 0.001
 
   // Where the entity is drawn, with the look's own offsets added in the view.
@@ -120,9 +111,9 @@ Item {
   }
 
   // Short one-shot animations; each is restarted by an event.
-  property real hopT: 1            // 0..1 pill hop / orb pulse
+  property real hopT: 1            // 0..1 companion hop / cursor pulse
   property bool hopIsPoint: false
-  property real clickT: 1          // 0..1 orb squash on a click
+  property real clickT: 1          // 0..1 cursor squash on a click
   NumberAnimation { id: hopAnim; target: root; property: "hopT"; from: 0; to: 1
     duration: Style.duration(220) }
   NumberAnimation { id: clickAnim; target: root; property: "clickT"; from: 0; to: 1
@@ -146,9 +137,6 @@ Item {
   property double _flightT0: 0
   property double _lastMove: 0
   property double _lastFrame: 0
-  property real _spawnAcc: 0
-  property var _hist: []
-  property var _sparkList: []
   property var _ringList: []
 
   function flyTo(x, y, ms) {
@@ -177,17 +165,8 @@ Item {
     }
   }
 
-  function pushSpark(x, y, speed) {
-    if (_sparkList.length >= sparkMax) _sparkList.shift()
-    var a = Math.random() * 2 * Math.PI
-    _sparkList.push({ x: x + (Math.random() - 0.5) * 8, y: y + (Math.random() - 0.5) * 8,
-      vx: Math.cos(a) * speed * (0.4 + Math.random()), vy: Math.sin(a) * speed * (0.4 + Math.random()) - 8,
-      born: Date.now(), life: 450 + Math.random() * 350, size: 1.6 + Math.random() * 1.8 })
-  }
-
   function step() {
     var now = Date.now()
-    var dt = Math.min(0.05, (now - _lastFrame) / 1000)
     _lastFrame = now
 
     if (flying) {
@@ -198,46 +177,6 @@ Item {
       _lastMove = now
       if (t >= 1) flying = false
     }
-
-    var mo = Math.max(0, Math.min(1, morph))
-    var visible = mo > 0.05
-    if (visible) {
-      _hist.push({ x: orbX, y: orbY, t: now })
-      while (_hist.length > 2 && now - _hist[0].t > 420) _hist.shift()
-    }
-
-    // Trail: samples of recent positions, newest first, shrinking and fading.
-    var tr = []
-    if (visible && _hist.length > 0) {
-      var idx = _hist.length - 1
-      for (var i = 1; i <= trailCount; i++) {
-        var when = now - i * 19
-        while (idx > 0 && _hist[idx].t > when) idx--
-        var f = 1 - i / (trailCount + 1)
-        tr.push({ x: _hist[idx].x, y: _hist[idx].y, s: 2 + 8 * f * f, a: 0.7 * f * f * mo })
-      }
-    }
-    trail = tr
-
-    // Sparkles: a few tiny motes shed while flying, drifting and fading.
-    if (flying && visible) {
-      _spawnAcc += dt * 42
-      while (_spawnAcc >= 1) { _spawnAcc -= 1; pushSpark(orbX, orbY, 26) }
-    }
-    var sp = []
-    var keep = []
-    for (var j = 0; j < _sparkList.length; j++) {
-      var k = _sparkList[j]
-      var age = Math.max(0, (now - k.born) / k.life)
-      if (age >= 1) continue
-      k.x += k.vx * dt
-      k.y += k.vy * dt
-      k.vy += 14 * dt
-      keep.push(k)
-      sp.push({ x: k.x, y: k.y, s: k.size * (1 - 0.6 * age), a: (1 - age) * mo, r: 45 + age * 90 })
-    }
-    _sparkList = keep
-    sparks = sp
 
     // Ripples.
     var rg = []
@@ -255,11 +194,8 @@ Item {
 
     tick = now
 
-    if (!flying && now - _lastMove > 450 && keep.length === 0 && rkeep.length === 0) {
+    if (!flying && now - _lastMove > 450 && rkeep.length === 0) {
       ticking = false
-      _hist = []
-      trail = []
-      sparks = []
       rings = []
       if (!drive) syncHome()
     }
@@ -306,7 +242,6 @@ Item {
       if (hasPoint && op !== "move") {
         _ringList.push({ x: x, y: y, t0: Date.now() })
         if (_ringList.length > ringMax) _ringList.shift()
-        for (var i = 0; i < 5; i++) pushSpark(x, y, 55)
         clickAnim.restart()
         wake()
       } else if (!hasPoint) {
@@ -332,7 +267,7 @@ Item {
       var wasDriving = drive
       endDrive()
       if (omadiveState === "error") {
-        // Wait for the orb to be a pill again before it frowns.
+        // Wait for the cursor to be the companion again before it frowns.
         if (wasDriving) errorDelay.restart()
         else { shake(); errorLook = true; errorTimer.restart() }
       } else if (replyPending && prev !== "idle") {
@@ -397,8 +332,6 @@ Item {
         root.tick
         if (!root.fullScreen) return false
         if (holds(root.orbX, root.orbY)) return true
-        var t = root.trail
-        for (var i = 0; i < t.length; i += 4) if (holds(t[i].x, t[i].y)) return true
         var r = root.rings
         for (var j = 0; j < r.length; j++) if (holds(r[j].x, r[j].y)) return true
         return false
@@ -433,38 +366,6 @@ Item {
         function lx(gx) { return gx - win.screen.x - win.originX }
         function ly(gy) { return gy - win.screen.y - win.originY }
 
-        // Comet trail.
-        Repeater {
-          model: root.trailCount
-          Rectangle {
-            required property int index
-            readonly property var p: index < root.trail.length ? root.trail[index] : null
-            visible: p !== null && p.a > 0.01
-            width: p ? p.s : 0
-            height: width
-            radius: width / 2
-            x: p ? fade.lx(p.x) - width / 2 : 0
-            y: p ? fade.ly(p.y) - height / 2 : 0
-            color: Qt.alpha(Qt.lighter(root.fill, 1.25), p ? p.a : 0)
-          }
-        }
-
-        // Sparkles.
-        Repeater {
-          model: root.sparkMax
-          Rectangle {
-            required property int index
-            readonly property var p: index < root.sparks.length ? root.sparks[index] : null
-            visible: p !== null && p.a > 0.02
-            width: p ? p.s : 0
-            height: width
-            rotation: p ? p.r : 45
-            x: p ? fade.lx(p.x) - width / 2 : 0
-            y: p ? fade.ly(p.y) - height / 2 : 0
-            color: Qt.alpha(Qt.lighter(root.fill, 1.7), p ? p.a : 0)
-          }
-        }
-
         // Click ripples.
         Repeater {
           model: root.ringMax
@@ -477,13 +378,13 @@ Item {
             radius: width / 2
             color: "transparent"
             border.width: 2
-            border.color: Qt.alpha(Qt.lighter(root.fill, 1.3), p ? p.a : 0)
+            border.color: Qt.alpha(root.pal.c1, p ? p.a : 0)
             x: p ? fade.lx(p.x) - width / 2 : 0
             y: p ? fade.ly(p.y) - height / 2 : 0
           }
         }
 
-        // The pill, at rest and while it turns into the orb.
+        // The companion, at rest and while it turns into the cursor.
         PillBody {
           visible: win.isHome ? root.morph < 0.995 : root.drive && root.morph < 0.995 && win.orbHere
           ctrl: root
@@ -493,8 +394,8 @@ Item {
           scale: 1 - 0.55 * root.morph
         }
 
-        // The orb.
-        Orb {
+        // The cursor. Its click point is the entity's centre.
+        Cursor {
           visible: root.morph > 0.005 && win.orbHere
           ctrl: root
           cx: fade.lx(root.orbX)

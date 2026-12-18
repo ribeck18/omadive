@@ -53,13 +53,41 @@ type Config struct {
 	// Drive mode
 	StopOnMouseMove bool `toml:"stop_on_mouse_move"`
 	CursorGlideMs   int  `toml:"cursor_glide_ms"` // pointer glide time for long moves; 0 = jump
-	HideCursor      bool `toml:"hide_cursor"`     // hide the real cursor while the fairy drives
+	HideCursor      bool `toml:"hide_cursor"`     // hide the real cursor while the companion's pointer drives
 
 	// Floating pill
 	PillEnabled  bool   `toml:"pill_enabled"`
-	PillColor    string `toml:"pill_color"`    // "#rrggbb"; "" = Omarchy theme accent
+	Character    string `toml:"character"`     // one of Characters
+	Palette      string `toml:"palette"`       // one of Palettes
 	PillPosition string `toml:"pill_position"` // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
 }
+
+// Characters are the looks the companion can take. Each one has its own
+// cursor form for drive mode. The first is the default.
+var Characters = []string{"pill", "raindrop", "octagon", "dots"}
+
+// Palettes are the companion's color sets. The first is the default. The
+// colors themselves live in the shell plugin (plugin/omadive/Looks.js).
+var Palettes = []string{"aurora", "iris", "signal", "ember", "bloom", "moss", "mono"}
+
+// oneOf returns v (trimmed, lower-cased) if it is in list, else list[0].
+func oneOf(v string, list []string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	for _, s := range list {
+		if v == s {
+			return v
+		}
+	}
+	return list[0]
+}
+
+// CharacterName is the configured character, or the default if the value
+// isn't one of Characters.
+func (c Config) CharacterName() string { return oneOf(c.Character, Characters) }
+
+// PaletteName is the configured palette, or the default if the value isn't
+// one of Palettes.
+func (c Config) PaletteName() string { return oneOf(c.Palette, Palettes) }
 
 func Default() Config {
 	home, _ := os.UserHomeDir()
@@ -89,6 +117,8 @@ func Default() Config {
 		CursorGlideMs:   110,
 		HideCursor:      true,
 		PillEnabled:     true,
+		Character:       "pill",
+		Palette:         "aurora",
 		PillPosition:    "bottom-center",
 	}
 }

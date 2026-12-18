@@ -43,7 +43,8 @@ The first event is always a full `status`.
   "hearing": false,           // always-on: someone is speaking; not yet judged a command
   "pill": {                   // floating companion, from config.toml
     "enabled": true,
-    "color": "",              // "#rrggbb"; empty = Omarchy theme accent
+    "character": "pill",      // pill|raindrop|octagon|dots
+    "palette": "aurora",      // aurora|iris|signal|ember|bloom|moss|mono
     "position": "bottom-center" // bottom-center|bottom-left|bottom-right|top-center|top-left|top-right
   }
 }

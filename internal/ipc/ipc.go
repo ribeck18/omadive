@@ -52,9 +52,10 @@ type Status struct {
 
 // Pill is the floating on-screen companion's appearance (from config.toml).
 type Pill struct {
-	Enabled  bool   `json:"enabled"`
-	Color    string `json:"color"`    // "#rrggbb"; "" = Omarchy theme accent
-	Position string `json:"position"` // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
+	Enabled   bool   `json:"enabled"`
+	Character string `json:"character"` // pill | raindrop | octagon | dots
+	Palette   string `json:"palette"`   // aurora | iris | signal | ember | bloom | moss | mono
+	Position  string `json:"position"`  // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
 }
 
 // Event is pushed to subscribers.
