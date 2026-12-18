@@ -1,0 +1,8 @@
+/bin/
+/dist/
+*.test
+*.out
+/packaging/pkg/
+/packaging/src/
+/packaging/*.pkg.tar.*
+/packaging/*.tar.gz
