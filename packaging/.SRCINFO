@@ -5,6 +5,7 @@ pkgbase = omadive
 	url = https://github.com/ribeck18/omadive
 	install = omadive.install
 	arch = x86_64
+	arch = aarch64
 	license = Apache-2.0
 	makedepends = go
 	makedepends = git
