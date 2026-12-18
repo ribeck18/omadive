@@ -16,13 +16,13 @@ import (
 
 type Config struct {
 	// OpenRouter
-	APIKey      string `toml:"api_key"`      // prefer OPENROUTER_API_KEY or the keyring
-	BaseURL     string `toml:"base_url"`     // default https://openrouter.ai/api/v1
-	Model       string `toml:"model"`        // fast model
-	DeepModel   string `toml:"deep_model"`   // escalation model
-	Reasoning   string `toml:"reasoning"`    // fast model reasoning: none|low|medium|high
-	DeepEffort  string `toml:"deep_reasoning"`
-	MaxSteps    int    `toml:"max_steps"`    // turns per task
+	APIKey       string `toml:"api_key"`    // prefer OPENROUTER_API_KEY or the keyring
+	BaseURL      string `toml:"base_url"`   // default https://openrouter.ai/api/v1
+	Model        string `toml:"model"`      // fast model
+	DeepModel    string `toml:"deep_model"` // escalation model
+	Reasoning    string `toml:"reasoning"`  // fast model reasoning: none|low|medium|high
+	DeepEffort   string `toml:"deep_reasoning"`
+	MaxSteps     int    `toml:"max_steps"`     // turns per task
 	ProviderSort string `toml:"provider_sort"` // OpenRouter provider sort: "latency" (default), "throughput", "price", "" to disable
 
 	// Voice
@@ -71,7 +71,7 @@ func Default() Config {
 		BindPushToTalk:  "SUPER + ALT + SPACE",
 		BindStop:        "SUPER + CTRL + ESCAPE",
 		BindCommandBar:  "SUPER + ALT + J",
-		CommandBarCmd:   "omarchy-shell shell toggle jac.panel.commandbar",
+		CommandBarCmd:   "omarchy-shell shell toggle jac.panel",
 		StopOnMouseMove: true,
 	}
 }

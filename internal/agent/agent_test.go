@@ -154,7 +154,12 @@ type fakeKeys struct {
 	log []string
 }
 
-func (f *fakeKeys) rec(s string) error { f.mu.Lock(); f.log = append(f.log, s); f.mu.Unlock(); return nil }
+func (f *fakeKeys) rec(s string) error {
+	f.mu.Lock()
+	f.log = append(f.log, s)
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeKeys) Click(b input.Button, n int) error { return f.rec(fmt.Sprintf("click%d", n)) }
 func (f *fakeKeys) Press(b input.Button) error        { return f.rec("press") }
 func (f *fakeKeys) Release(b input.Button) error      { return f.rec("release") }

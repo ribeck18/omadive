@@ -143,8 +143,8 @@ type Client struct {
 	Title   string
 	http    *http.Client
 
-	mu        sync.Mutex
-	lastWarm  time.Time
+	mu       sync.Mutex
+	lastWarm time.Time
 }
 
 func New(baseURL, key string) *Client {

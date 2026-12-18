@@ -180,7 +180,7 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 				}
 			}
 		}}
-		out, err := a.complete(ctx, model, deep, msgs, h)
+		out, err := a.complete(ctx, model, deep, msgs, h, a.Settings.MaxTokens)
 		if err != nil {
 			close(queue)
 			<-execDone
@@ -350,7 +350,7 @@ func reasoningVariants(level string) []*llm.Reasoning {
 	}
 }
 
-func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []llm.Message, h llm.Handler) (*llm.Result, error) {
+func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []llm.Message, h llm.Handler, maxTok int) (*llm.Result, error) {
 	level := a.Settings.Reasoning
 	if deep {
 		level = a.Settings.DeepReasoning
@@ -363,7 +363,6 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 	start := a.variants[model+"|"+level]
 	a.mu.Unlock()
 
-	maxTok := a.Settings.MaxTokens
 	if maxTok <= 0 {
 		maxTok = 2048
 	}
@@ -395,4 +394,18 @@ func (a *Agent) complete(ctx context.Context, model string, deep bool, msgs []ll
 		}
 	}
 	return nil, lastErr
+}
+
+// Prime writes the system prompt and tool definitions into the provider's
+// prompt cache with a one-token request, so a real task starts on a warm cache.
+func (a *Agent) Prime(ctx context.Context) error {
+	a.mu.Lock()
+	system := a.system
+	a.mu.Unlock()
+	msgs := []llm.Message{
+		{Role: "system", Content: []llm.Part{{Type: "text", Text: system, CacheControl: llm.Ephemeral}}},
+		{Role: "user", Content: "Cache warmup. Reply with one word."},
+	}
+	_, err := a.complete(ctx, a.Settings.Model, false, msgs, llm.Handler{}, 1)
+	return err
 }

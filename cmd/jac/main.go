@@ -1,0 +1,387 @@
+// Command jac is JAC's daemon and CLI.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ribeck18/jac/internal/agent"
+	"github.com/ribeck18/jac/internal/config"
+	"github.com/ribeck18/jac/internal/daemon"
+	"github.com/ribeck18/jac/internal/hypr"
+	"github.com/ribeck18/jac/internal/ipc"
+	"github.com/ribeck18/jac/internal/llm"
+	"github.com/ribeck18/jac/internal/voice"
+)
+
+const usage = `jac — Just Another Computer-use, a voice agent for Omarchy
+
+Usage:
+  jac start               start JAC (runs setup first if needed)
+  jac quit                stop the JAC daemon
+  jac setup               add your OpenRouter key, download speech models, install the bar plugin
+  jac ask <text>          run a typed request
+  jac ptt start|stop      push-to-talk (bound to a Hyprland key by the daemon)
+  jac stop                stop the current task immediately
+  jac wake [on|off]       toggle the "Benson" wake word
+  jac status [--json]     show the daemon state
+  jac watch               print the live event stream
+  jac models [download]   check or download speech models
+  jac plugin install      install the Omarchy bar plugin
+  jac binds               print the keybind cheat sheet the agent sees
+  jac daemon              run the daemon in the foreground
+  jac version
+`
+
+func main() {
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	args := os.Args[1:]
+	if len(args) == 0 {
+		fmt.Print(usage)
+		return
+	}
+	var err error
+	switch args[0] {
+	case "daemon":
+		err = runDaemon()
+	case "start":
+		err = start()
+	case "quit":
+		err = quit()
+	case "setup":
+		err = setup()
+	case "ask":
+		err = call(ipc.Request{Cmd: "ask", Text: strings.Join(args[1:], " ")})
+	case "ptt":
+		if len(args) < 2 || (args[1] != "start" && args[1] != "stop") {
+			err = errors.New("usage: jac ptt start|stop")
+			break
+		}
+		err = call(ipc.Request{Cmd: "ptt_" + args[1]})
+	case "stop":
+		err = call(ipc.Request{Cmd: "stop"})
+	case "wake":
+		req := ipc.Request{Cmd: "wake"}
+		if len(args) > 1 {
+			on := args[1] == "on" || args[1] == "true"
+			req.Enabled = &on
+		}
+		var rep ipc.Reply
+		if rep, err = callReply(req); err == nil && rep.Wake != nil {
+			fmt.Printf("wake word %s\n", map[bool]string{true: "on", false: "off"}[*rep.Wake])
+		}
+	case "status":
+		err = status(len(args) > 1 && args[1] == "--json")
+	case "watch":
+		err = watch()
+	case "models":
+		err = models(len(args) > 1 && args[1] == "download")
+	case "plugin":
+		if len(args) < 2 || args[1] != "install" {
+			err = errors.New("usage: jac plugin install")
+			break
+		}
+		err = pluginInstall()
+	case "binds":
+		err = printBinds()
+	case "version", "--version", "-v":
+		fmt.Println("jac", daemon.Version)
+	case "help", "--help", "-h":
+		fmt.Print(usage)
+	default:
+		err = fmt.Errorf("unknown command %q\n\n%s", args[0], usage)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "jac:", err)
+		os.Exit(1)
+	}
+}
+
+func runDaemon() error {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	return daemon.Run(ctx)
+}
+
+func callReply(req ipc.Request) (ipc.Reply, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return ipc.Call(ctx, req)
+}
+
+func call(req ipc.Request) error {
+	_, err := callReply(req)
+	return err
+}
+
+func running() bool {
+	_, err := callReply(ipc.Request{Cmd: "ping"})
+	return err == nil
+}
+
+func status(asJSON bool) error {
+	rep, err := callReply(ipc.Request{Cmd: "status"})
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		b, _ := json.MarshalIndent(rep.Status, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	s := rep.Status
+	fmt.Printf("state:      %s\nready:      %v\nwake word:  %v\nmodel:      %s\n", s.State, s.Ready, s.Wake, s.Model)
+	if s.Transcript != "" {
+		fmt.Printf("last heard: %s\n", s.Transcript)
+	}
+	if s.Reply != "" {
+		fmt.Printf("last reply: %s\n", s.Reply)
+	}
+	if s.Error != "" {
+		fmt.Printf("error:      %s\n", s.Error)
+	}
+	return nil
+}
+
+func watch() error {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	return ipc.Subscribe(ctx, func(e ipc.Event) {
+		b, _ := json.Marshal(e)
+		fmt.Println(string(b))
+	})
+}
+
+// ---- start / quit ----
+
+func hasUserUnit() bool {
+	out, err := exec.Command("systemctl", "--user", "cat", "jac.service").CombinedOutput()
+	return err == nil && len(out) > 0
+}
+
+func needsSetup() bool {
+	cfg, _ := config.Load()
+	return cfg.ResolveAPIKey() == "" || !voice.ModelsPresent(cfg.ModelsDir)
+}
+
+func start() error {
+	if running() {
+		notify("JAC is already running")
+		return nil
+	}
+	if needsSetup() {
+		if isTerminal() {
+			if err := setup(); err != nil {
+				return err
+			}
+		} else {
+			// Launched from the app launcher: open setup in a terminal.
+			exe, _ := os.Executable()
+			return exec.Command("xdg-terminal-exec", "--title=JAC setup", "-e", exe, "setup", "--then-start").Start()
+		}
+	}
+	if hasUserUnit() {
+		_ = exec.Command("systemctl", "--user", "reset-failed", "jac.service").Run()
+		if out, err := exec.Command("systemctl", "--user", "start", "jac.service").CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl: %s", strings.TrimSpace(string(out)))
+		}
+	} else {
+		exe, _ := os.Executable()
+		logPath := filepath.Join(stateDir(), "jac.log")
+		_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		cmd := exec.Command(exe, "daemon")
+		cmd.Stdout, cmd.Stderr = f, f
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		fmt.Println("logging to", logPath)
+	}
+	for i := 0; i < 50; i++ {
+		if running() {
+			notify("JAC is ready. Hold Super+Alt+Space or say \"Benson\".")
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return errors.New("daemon did not come up; check `journalctl --user -u jac` or the log")
+}
+
+func quit() error {
+	if hasUserUnit() {
+		if out, err := exec.Command("systemctl", "--user", "stop", "jac.service").CombinedOutput(); err == nil {
+			return nil
+		} else if running() {
+			return fmt.Errorf("systemctl: %s", strings.TrimSpace(string(out)))
+		}
+	}
+	out, _ := exec.Command("pgrep", "-u", fmt.Sprint(os.Getuid()), "-f", "jac daemon").Output()
+	for _, pid := range strings.Fields(string(out)) {
+		_ = exec.Command("kill", pid).Run()
+	}
+	return nil
+}
+
+func stateDir() string {
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "jac")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "state", "jac")
+}
+
+func notify(msg string) {
+	if isTerminal() {
+		fmt.Println(msg)
+		return
+	}
+	_ = exec.Command("notify-send", "--app-name=JAC", "JAC", msg).Start()
+}
+
+func isTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// ---- setup ----
+
+func readSecret(prompt string) (string, error) {
+	fmt.Print(prompt)
+	if isTerminal() {
+		_ = exec.Command("stty", "-F", "/dev/tty", "-echo").Run()
+		defer func() { _ = exec.Command("stty", "-F", "/dev/tty", "echo").Run(); fmt.Println() }()
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	return strings.TrimSpace(line), err
+}
+
+func setup() error {
+	thenStart := len(os.Args) > 2 && os.Args[2] == "--then-start"
+	cfg, _ := config.Load()
+	fmt.Println("JAC setup")
+	fmt.Println("=========")
+
+	// 1. OpenRouter key
+	key := cfg.ResolveAPIKey()
+	if key != "" {
+		fmt.Println("✓ OpenRouter key found")
+	} else {
+		fmt.Println("Get a key at https://openrouter.ai/keys")
+		for {
+			k, err := readSecret("OpenRouter API key: ")
+			if err != nil {
+				return err
+			}
+			if k == "" {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			info, err := llm.New(cfg.BaseURL, k).Warm(ctx)
+			cancel()
+			if err != nil {
+				fmt.Println("✗ that key didn't work:", err)
+				continue
+			}
+			fmt.Printf("✓ key accepted (%s)\n", info.Label)
+			if err := config.StoreKey(k); err != nil {
+				fmt.Println("  keyring unavailable (" + err.Error() + "); saving to " + config.Path())
+				cfg.APIKey = k
+				if err := config.Save(cfg); err != nil {
+					return err
+				}
+			} else {
+				fmt.Println("✓ saved to your keyring")
+			}
+			break
+		}
+	}
+	if _, err := os.Stat(config.Path()); errors.Is(err, os.ErrNotExist) {
+		if err := config.Save(cfg); err == nil {
+			fmt.Println("✓ wrote", config.Path())
+		}
+	}
+
+	// 2. Speech models
+	if err := models(true); err != nil {
+		return err
+	}
+
+	// 3. uinput access
+	if f, err := os.OpenFile("/dev/uinput", os.O_WRONLY, 0); err != nil {
+		fmt.Println("✗ /dev/uinput is not writable:", err)
+		fmt.Println("  Install the package (it ships a udev rule) or log out and back in after installing.")
+	} else {
+		f.Close()
+		fmt.Println("✓ keyboard/mouse access (/dev/uinput)")
+	}
+
+	// 4. Bar plugin
+	if err := pluginInstall(); err != nil {
+		fmt.Println("✗ bar plugin:", err)
+	}
+
+	fmt.Println("\nDone. Hold Super+Alt+Space to talk, or say \"Benson, ...\".")
+	fmt.Println("Super+Ctrl+Escape (or moving your mouse) stops JAC.")
+	if thenStart {
+		return start()
+	}
+	return nil
+}
+
+func models(download bool) error {
+	cfg, _ := config.Load()
+	if voice.ModelsPresent(cfg.ModelsDir) {
+		fmt.Println("✓ speech models present in", cfg.ModelsDir)
+		return nil
+	}
+	if !download {
+		fmt.Println("✗ speech models missing; run `jac models download`")
+		return nil
+	}
+	fmt.Println("Downloading speech models (≈700 MB, once) to", cfg.ModelsDir)
+	last := ""
+	err := voice.EnsureModels(context.Background(), cfg.ModelsDir, func(name string, done, total int64) {
+		line := fmt.Sprintf("  %s: %d MB", name, done>>20)
+		if total > 0 {
+			line = fmt.Sprintf("  %s: %d / %d MB", name, done>>20, total>>20)
+		}
+		if line != last {
+			fmt.Printf("\r%-70s", line)
+			last = line
+		}
+	})
+	fmt.Println()
+	if err != nil {
+		return fmt.Errorf("model download: %w", err)
+	}
+	fmt.Println("✓ speech models ready")
+	return nil
+}
+
+func printBinds() error {
+	h, err := hypr.New()
+	if err != nil {
+		return err
+	}
+	b, err := h.Binds()
+	if err != nil {
+		return err
+	}
+	fmt.Println(agent.Cheatsheet(b))
+	return nil
+}
