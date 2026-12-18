@@ -39,7 +39,7 @@ omadive setup
 omadive start
 ```
 
-`omadive setup` validates and stores your OpenRouter key (in your keyring via `secret-tool`, or `~/.config/omadive/config.toml`), downloads the local speech models (~650 MB, once), checks `/dev/uinput` permissions (log out and back in once if needed after installing the udev rule), and enables the `omadive.panel` bar plugin.
+`omadive setup` validates and stores your OpenRouter key (in your keyring via `secret-tool`, or `~/.config/omadive/config.toml`), downloads the local speech models (~650 MB, once), checks `/dev/uinput` permissions (log out and back in once if needed after installing the udev rules), and enables the `omadive.panel` bar plugin.
 
 **Optional extras:**
 - **Start at login:** `systemctl --user enable omadive.service`

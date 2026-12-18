@@ -54,6 +54,8 @@ type Hands struct {
 	mu       sync.Mutex
 	expected [2]float64 // where Omadive last put the cursor (global logical)
 	haveExp  bool
+	moving   int    // pointer moves in flight (a glide takes a while)
+	moves    uint64 // counts pointer moves, so a stale reading can be told apart
 	tabID    string
 }
 
@@ -303,32 +305,58 @@ func (h *Hands) setCursor(x, y float64) error {
 	h.mu.Lock()
 	h.expected = [2]float64{x, y}
 	h.haveExp = true
+	h.moving++
+	h.moves++
 	h.mu.Unlock()
-	return h.Pointer.MoveCursor(x, y)
+	err := h.Pointer.MoveCursor(x, y)
+	h.mu.Lock()
+	h.moving--
+	h.mu.Unlock()
+	return err
+}
+
+// settled returns the move counter when no move of Omadive's is in flight.
+func (h *Hands) settled() (uint64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.moves, h.moving == 0
 }
 
 // Rebaseline records the cursor's current position as expected (after
-// actions that may legitimately warp it, e.g. switching workspaces).
+// actions that may legitimately warp it, e.g. switching workspaces). It does
+// nothing while Omadive is moving the cursor itself.
 func (h *Hands) Rebaseline() {
+	gen, ok := h.settled()
+	if !ok {
+		return
+	}
 	x, y, err := h.Pointer.CursorPos()
 	if err != nil {
 		return
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.moving > 0 || h.moves != gen {
+		return // a move started meanwhile: the reading is stale
+	}
 	h.expected = [2]float64{x, y}
 	h.haveExp = true
-	h.mu.Unlock()
 }
 
 // UserMoved reports whether the cursor is far from where Omadive left it.
+// It is always false while Omadive is moving the cursor itself.
 func (h *Hands) UserMoved(threshold float64) bool {
+	gen, ok := h.settled()
+	if !ok {
+		return false
+	}
 	x, y, err := h.Pointer.CursorPos()
 	if err != nil {
 		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.haveExp {
+	if !h.haveExp || h.moving > 0 || h.moves != gen {
 		return false
 	}
 	return math.Hypot(x-h.expected[0], y-h.expected[1]) > threshold
