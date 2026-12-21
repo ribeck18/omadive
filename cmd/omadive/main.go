@@ -319,14 +319,22 @@ func start() error {
 	}
 	ensurePlugin()
 	refreshShellPlugin()
-	for i := 0; i < 50; i++ {
-		if running() {
-			notify("Omadive started. " + talkHint(cfg))
-			return nil
+	// A listening control socket precedes device and catalog initialization.
+	// Wait until commands can be accepted before advertising the shortcuts.
+	for i := 0; i < 150; i++ {
+		rep, err := callReply(ipc.Request{Cmd: "status"})
+		if err == nil && rep.Status != nil {
+			if rep.Status.Error != "" {
+				return errors.New(rep.Status.Error)
+			}
+			if rep.Status.Ready && (!cfg.Direct() || rep.Status.STT != "") {
+				notify("Omadive started. " + talkHint(cfg))
+				return nil
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return errors.New("daemon did not come up; check `journalctl --user -u omadive` or the log")
+	return errors.New("daemon did not become ready, check `journalctl --user -u omadive` or the log")
 }
 
 func quit() error {

@@ -281,8 +281,22 @@ func (d *Daemon) setupHint() string {
 // ---- control socket ----
 
 func (d *Daemon) handle(req ipc.Request) ipc.Reply {
-	if !d.started.Load() && req.Cmd != "ping" && req.Cmd != "status" && req.Cmd != "quit" && req.Cmd != "stop" && req.Cmd != "cancel" {
-		return ipc.Reply{Error: "still starting up"}
+	if !d.started.Load() {
+		switch req.Cmd {
+		case "ping", "status", "quit":
+		case "stop", "cancel":
+			// Listen may already be accepting before d.server is assigned.
+			// Suppress automatic activation without publishing a status.
+			if c := d.direct; c != nil {
+				c.mu.Lock()
+				c.always = false
+				c.stop()
+				c.mu.Unlock()
+			}
+			return ipc.Reply{OK: true}
+		default:
+			return ipc.Reply{Error: "still starting up"}
+		}
 	}
 	switch req.Cmd {
 	case "quit":

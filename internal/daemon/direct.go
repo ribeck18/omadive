@@ -162,7 +162,7 @@ func (c *directController) begin(source, text string) ipc.Reply {
 		c.idle()
 		return ipc.Reply{OK: true}
 	}
-	if source == "wake" && c.current != nil && c.current.ctx.Err() == nil {
+	if source == "wake" && (!d.snapshot().Wake || c.current != nil) {
 		return ipc.Reply{OK: true} // ignore a queued detection after a trigger
 	}
 	if kind != agent.LocalAction {
@@ -177,11 +177,18 @@ func (c *directController) begin(source, text string) ipc.Reply {
 	}
 
 	prev := c.current
+	// A second request can reuse the live model's conversation and screen.
+	// A typed command alone never extends mic sharing in triggered mode.
+	if kind != agent.LocalAction && prev != nil && prev.canFollow(source) {
+		prev.follow(source, text)
+		return ipc.Reply{OK: true}
+	}
 	c.stop()
 	ctx, cancel := context.WithCancelCause(c.ctx)
 	r := &directRun{
 		directController: c, ctx: ctx, cancel: cancel, finished: make(chan struct{}),
 		source: source, continuous: c.always && c.mic != nil, updates: make(chan string, 1),
+		lastActivity: time.Now(), ready: source == "live",
 		text: make(chan string, 1), audio: make(chan agent.AudioChunk, 400),
 	}
 	c.current = r
@@ -196,7 +203,7 @@ func (c *directController) begin(source, text string) ipc.Reply {
 		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
 	}
 	if source == "ptt" {
-		r.held.Store(true)
+		r.pressed = time.Now()
 		r.audio <- agent.AudioChunk{Start: true}
 	}
 	if r.local == nil && (source != "typed" || r.continuous) {
@@ -220,7 +227,7 @@ func (c *directController) release() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.current
-	if r == nil || !r.held.Swap(false) || r.ctx.Err() != nil {
+	if r == nil || r.pressed.IsZero() || r.ctx.Err() != nil {
 		return
 	}
 	// Detach synchronously so the end marker follows the final held chunk.
@@ -231,7 +238,8 @@ func (c *directController) release() {
 	} else {
 		c.mic.AudioTap(localStopOnly)
 	}
-	r.touch()
+	r.pressed = time.Time{}
+	r.lastActivity = time.Now()
 	c.d.setState("thinking", nil)
 }
 
@@ -250,10 +258,49 @@ type directRun struct {
 	local         *agent.Action
 	audio         chan agent.AudioChunk
 	text, updates chan string
-	held          atomic.Bool
 	frames        atomic.Int64
-	lastActivity  atomic.Int64
-	screen        screen.Stream // under controller.mu
+
+	// Protected by controller.mu. Speech and PTT have separate boundaries:
+	// the VAD can fire more than once while the user holds the key.
+	lastActivity, pressed, speech time.Time
+	ready                         bool
+	screen                        screen.Stream
+}
+
+func (r *directRun) canFollow(source string) bool {
+	if !r.ready || r.ctx.Err() != nil || !r.pressed.IsZero() || !r.speech.IsZero() || !r.d.snapshot().StreamConnected {
+		return false
+	}
+	switch source {
+	case "typed":
+		return r.continuous && len(r.text) == 0
+	case "ptt":
+		return r.continuous || r.source != "typed" && r.d.cfg.FollowUpSeconds > 0
+	}
+	return false
+}
+
+func (r *directRun) follow(source, text string) {
+	r.ready = false
+	r.lastActivity = time.Now()
+	state := "thinking"
+	if source == "ptt" {
+		state = "listening"
+		r.pressed = r.lastActivity
+		r.mic.AudioTap(nil)
+		r.push(agent.AudioChunk{Start: true})
+		// OpenAI clears uncommitted audio on StartTurn. Gemini's automatic
+		// VAD has already received the pre-roll on this warm connection.
+		if r.d.cfg.Provider == "openai" {
+			r.mic.AudioTapWithPreRoll(r.enqueue)
+		} else {
+			r.mic.AudioTap(r.enqueue)
+		}
+	} else {
+		r.text <- text
+		r.d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
+	}
+	r.d.setState(state, func(s *ipc.Status) { s.Transcript, s.Reply, s.Step = text, "", 0 })
 }
 
 func (r *directRun) enqueue(pcm []byte) { r.push(agent.AudioChunk{PCM: pcm}) }
@@ -294,8 +341,12 @@ func (r *directRun) run(prev *directRun) {
 	if r.mic != nil {
 		r.mic.AudioTap(nil)
 	}
-	if r.local != nil && r.continuous && r.always && err == nil {
-		r.begin("live", "")
+	if r.always && (r.local != nil || !r.continuous) && err == nil {
+		if r.mic == nil {
+			r.idle() // voiceReady will activate the configured listener
+		} else if !r.begin("live", "").OK {
+			r.always = false
+		}
 		return
 	}
 	r.always = false
@@ -305,31 +356,38 @@ func (r *directRun) run(prev *directRun) {
 	}
 }
 
-func (r *directRun) touch() { r.lastActivity.Store(time.Now().UnixNano()) }
+// Bound missing key-up / speech-end events independently from the idle
+// timeout. Silence, JPEG heartbeats and unsolicited model output must never
+// extend a completed request's follow-up window.
+const maxUtterance = 2 * time.Minute
 
-// meter also enforces an inactivity deadline. Mic silence, JPEG heartbeats,
-// and resumption tokens never extend a triggered session.
 func (r *directRun) meter(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	last := time.Now()
 	idle := time.Duration(r.d.cfg.FollowUpSeconds) * time.Second
 	if idle == 0 || r.source == "typed" {
-		idle = 30 * time.Second // safety timeout if no response arrives
+		idle = 30 * time.Second // no follow-ups, timeout if no response arrives
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			if !r.continuous && !r.held.Load() && now.Sub(time.Unix(0, r.lastActivity.Load())) >= idle {
-				r.cancel(nil)
-				return
-			}
 			fps := float64(r.frames.Swap(0)) / now.Sub(last).Seconds()
 			last = now
 			r.mu.Lock()
-			if r.current == r && ctx.Err() == nil {
+			if r.current != r || ctx.Err() != nil {
+				r.mu.Unlock()
+				return
+			}
+			switch {
+			case !r.pressed.IsZero() && now.Sub(r.pressed) >= maxUtterance,
+				!r.speech.IsZero() && !r.continuous && now.Sub(r.speech) >= maxUtterance:
+				r.cancel(errors.New("listening timed out, please try again"))
+			case !r.continuous && r.speech.IsZero() && r.pressed.IsZero() && now.Sub(r.lastActivity) >= idle:
+				r.cancel(nil)
+			default:
 				r.d.setState("", func(s *ipc.Status) { s.StreamFPS = fps })
 			}
 			r.mu.Unlock()
@@ -340,7 +398,6 @@ func (r *directRun) meter(ctx context.Context) {
 // serve keeps one trigger alive across provider rotations. Never replay a
 // command on a fresh connection: the previous call may have taken effect.
 func (r *directRun) serve() error {
-	r.touch()
 	go r.meter(r.ctx)
 	if r.d.cfg.StopOnMouseMove {
 		go r.d.watchMouse(r.ctx, r.cancel)
@@ -354,7 +411,10 @@ func (r *directRun) serve() error {
 		if r.ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, agent.ErrUserMoved) || err == nil {
 			return err
 		}
-		if r.held.Load() || !r.continuous && resume == "" {
+		r.mu.Lock()
+		interrupted := !r.pressed.IsZero() || !r.speech.IsZero()
+		r.mu.Unlock()
+		if interrupted || !r.continuous && resume == "" {
 			return fmt.Errorf("stream interrupted: %w", err)
 		}
 		if time.Since(start) > 30*time.Second {
@@ -445,21 +505,25 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 			r.d.setState("idle", nil)
 			transcript = ""
 			if e.Kind == stream.EventSpeechStart {
-				r.touch()
+				r.mu.Lock()
+				r.speech, r.ready = time.Now(), false
+				r.mu.Unlock()
 				r.d.setState("listening", nil)
 			}
 		case stream.EventSpeechEnd:
-			if r.source == "wake" && cfg.FollowUpSeconds == 0 {
-				r.mu.Lock()
-				if r.current == r && r.ctx.Err() == nil {
-					r.mic.AudioTap(localStopOnly)
-				}
-				r.mu.Unlock()
+			r.mu.Lock()
+			if r.source == "wake" && cfg.FollowUpSeconds == 0 && r.current == r && r.ctx.Err() == nil {
+				r.mic.AudioTap(localStopOnly)
 			}
-			r.touch()
+			r.lastActivity, r.speech = time.Now(), time.Time{}
+			r.mu.Unlock()
 			r.d.setState("thinking", nil)
 		case stream.EventTranscript:
-			r.touch()
+			r.mu.Lock()
+			if !r.ready || e.ID == "" && !e.Final {
+				r.ready, r.lastActivity = false, time.Now()
+			}
+			r.mu.Unlock()
 			if e.Final || e.ID != captionID {
 				transcript = e.Text
 			} else {
@@ -480,11 +544,19 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 		if ctx.Err() != nil {
 			return
 		}
-		r.touch()
-		if e.Kind == "done" {
+		r.mu.Lock()
+		if !r.ready {
+			r.lastActivity = time.Now()
+		}
+		completing := e.Kind == "done" && r.pressed.IsZero() && r.speech.IsZero()
+		if completing {
+			r.ready = true
+		}
+		r.mu.Unlock()
+		if completing {
 			r.d.endDrive()
 			r.d.setState("idle", nil)
-			if !r.continuous && (r.source == "typed" || cfg.FollowUpSeconds == 0) && !r.held.Load() {
+			if !r.continuous && (r.source == "typed" || cfg.FollowUpSeconds == 0) {
 				completed.Store(true)
 				cancel()
 			}

@@ -14,6 +14,7 @@ import (
 	"github.com/ribeck18/omadive/internal/ipc"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
+	"github.com/ribeck18/omadive/internal/voice"
 )
 
 // Exercise IPC → daemon → real agent pumps with controlled media, a virtual
@@ -216,13 +217,13 @@ func TestDirectRotationAndTakeback(t *testing.T) {
 		f.command(t, "live", "")
 		f.command(t, "ptt_start", "")
 		f.command(t, "ptt_stop", "")
-		first := f.p.sessions[1]
+		first := f.p.sessions[0]
 		first.events <- stream.Event{Kind: stream.EventGoAway, ResumeHandle: "rotate"}
 		synctest.Wait()
-		if len(f.p.sessions) != 3 {
+		if len(f.p.sessions) != 2 {
 			t.Fatalf("%d sessions", len(f.p.sessions))
 		}
-		next := f.p.sessions[2]
+		next := f.p.sessions[1]
 		if !first.closed || next.cfg.ManualPTT || next.cfg.ResumeHandle != "rotate" || next.frames != 1 || len(next.audio) > 0 {
 			t.Fatal("rotation lost VAD, replayed input, or omitted the screen")
 		}
@@ -234,7 +235,7 @@ func TestDirectRotationAndTakeback(t *testing.T) {
 		f.d.direct.current.cancel(agent.ErrUserMoved)
 		f.checkStopped(t)
 		time.Sleep(time.Minute)
-		if len(f.p.sessions) != 3 {
+		if len(f.p.sessions) != 2 {
 			t.Fatal("reconnected after physical takeback")
 		}
 	})
@@ -266,5 +267,85 @@ func TestDirectStopDoesNotReconnect(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestDirectTriggerSafeguards(t *testing.T) {
+	for _, test := range []string{"disabled wake", "missing key release", "connection lost during speech", "long utterance", "unsolicited output", "warm follow-up"} {
+		t.Run(test, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupDirect(t, 2)
+				switch test {
+				case "disabled wake":
+					f.d.onVoice(voice.Event{Type: voice.WakeDetected})
+					synctest.Wait()
+					if len(f.p.sessions) != 0 {
+						t.Fatal("late wake started a new connection")
+					}
+				case "missing key release":
+					f.command(t, "ptt_start", "")
+					time.Sleep(maxUtterance + time.Second)
+				case "connection lost during speech":
+					f.command(t, "live", "")
+					s := f.p.sessions[0]
+					s.events <- stream.Event{Kind: stream.EventSpeechStart}
+					synctest.Wait()
+					f.m.feed("never")
+					s.events <- stream.Event{Kind: stream.EventError, Err: errors.New("lost socket")}
+					synctest.Wait()
+					f.m.feed("delete this")
+					time.Sleep(time.Second)
+					if len(f.p.sessions) > 1 {
+						t.Fatal("partial utterance handed to a new session")
+					}
+				case "long utterance":
+					f.d.status.Wake = true
+					f.d.onVoice(voice.Event{Type: voice.WakeDetected})
+					synctest.Wait()
+					s := f.p.sessions[0]
+					s.events <- stream.Event{Kind: stream.EventSpeechStart}
+					time.Sleep(4 * time.Second)
+					if !f.d.snapshot().StreamConnected {
+						t.Fatal("timed out during speech")
+					}
+					s.events <- stream.Event{Kind: stream.EventSpeechEnd}
+					time.Sleep(3 * time.Second)
+				case "unsolicited output":
+					f.command(t, "ptt_start", "")
+					f.command(t, "ptt_stop", "")
+					s := f.p.sessions[0]
+					s.events <- stream.Event{Kind: stream.EventToolCall, Name: "done", ID: "end"}
+					synctest.Wait()
+					for range 3 {
+						time.Sleep(time.Second)
+						s.events <- stream.Event{Kind: stream.EventReply, Text: "still here"}
+					}
+				case "warm follow-up":
+					f.command(t, "live", "")
+					f.command(t, "ask", "read the screen")
+					s := f.p.sessions[0]
+					if s.text != "read the screen" {
+						t.Fatal("typed request missed warm connection")
+					}
+					s.events <- stream.Event{Kind: stream.EventToolCall, Name: "done", ID: "end"}
+					synctest.Wait()
+					f.command(t, "ptt_start", "")
+					f.command(t, "ptt_stop", "")
+					if len(f.p.sessions) != 1 || !slices.Equal(s.audio, []string{"start", "pre-roll", "end"}) {
+						t.Fatal("expected follow-up on existing socket")
+					}
+					f.command(t, "stop", "")
+				}
+				f.checkStopped(t)
+			})
+		})
+	}
+}
+
+func TestDirectStartupStop(t *testing.T) {
+	d := &Daemon{}
+	d.direct = &directController{d: d, always: true}
+	if reply := d.handle(ipc.Request{Cmd: "stop"}); !reply.OK || d.direct.always {
+		t.Fatal("stop during startup must disable pending live mode")
 	}
 }
