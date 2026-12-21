@@ -56,7 +56,8 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 
 type openAISession struct {
 	*socket
-	voice bool
+	voice    bool
+	playback openAIPlayback // owned by the reader
 
 	frameMu sync.Mutex
 	frame   uint64
@@ -351,6 +352,37 @@ func (s *openAISession) Continue(ctx context.Context) error {
 	return s.request(ctx)
 }
 
+// Realtime can send PCM faster than it plays. PipeWire's raw player has
+// no playback cursor, so estimate the queued tail from sample counts and
+// monotonic time. Never count a gap between packets as heard speech.
+type openAIPlayback struct {
+	item     string
+	end      time.Time
+	duration time.Duration
+}
+
+func (p *openAIPlayback) queue(item string, samples int, now time.Time) {
+	if p.item != item {
+		p.item, p.duration = item, 0
+	}
+	if now.After(p.end) {
+		p.end = now
+	}
+	d := time.Duration(samples) * time.Second / 24000
+	p.duration += d
+	p.end = p.end.Add(d)
+}
+
+func (p *openAIPlayback) interrupt(now time.Time) (string, int64) {
+	item, remaining := p.item, p.end.Sub(now)
+	played := max(p.duration-remaining, 0)
+	*p = openAIPlayback{}
+	if remaining <= 0 {
+		return "", 0
+	}
+	return item, played.Milliseconds()
+}
+
 type openAIError struct {
 	Code, Message string
 }
@@ -392,7 +424,14 @@ func (s *openAISession) handle(b []byte) error {
 		s.interrupted = s.active // server VAD cancels generation
 		s.pending, s.queued = nil, false
 		s.mu.Unlock()
+		item, played := s.playback.interrupt(time.Now())
 		s.emit(Event{Kind: EventSpeechStart, ID: e.ItemID})
+		if item != "" {
+			return s.send(s.ctx, map[string]any{
+				"type": "conversation.item.truncate", "item_id": item,
+				"content_index": 0, "audio_end_ms": played,
+			})
+		}
 	case "input_audio_buffer.committed":
 		// Both server VAD and manual PTT commit an item before generation.
 		// Its transcript is asynchronous and may arrive after the tool calls.
@@ -419,7 +458,8 @@ func (s *openAISession) handle(b []byte) error {
 			if err != nil {
 				return err
 			}
-			s.emit(Event{Kind: EventAudioOut, Audio: pcm})
+			s.playback.queue(e.ItemID, len(pcm)/2, time.Now())
+			s.emit(Event{Kind: EventAudioOut, ID: e.ItemID, Audio: pcm})
 		}
 	case "response.done":
 		events, err := s.finish(&e)
@@ -469,6 +509,9 @@ func (s *openAISession) finish(e *openAIEvent) ([]Event, error) {
 			}
 			s.pending[item.CallID] = true
 			events = append(events, Event{Kind: EventToolCall, ID: item.CallID, Name: item.Name, Args: json.RawMessage(item.Arguments)})
+		}
+		for i := range events {
+			events[i].MoreInBatch = i+1 < len(events)
 		}
 	case "cancelled":
 		events = append(events, Event{Kind: EventToolCancel})

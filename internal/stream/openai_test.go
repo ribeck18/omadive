@@ -48,7 +48,9 @@ type openAIRequest struct {
 			ImageURL   string `json:"image_url"`
 		}
 	}
-	ItemID string `json:"item_id"`
+	ItemID       string `json:"item_id"`
+	AudioEnd     *int64 `json:"audio_end_ms"`
+	ContentIndex *int   `json:"content_index"`
 }
 
 type openAIPeer struct {
@@ -209,7 +211,7 @@ func TestOpenAIStreaming(t *testing.T) {
 	]}}`)
 	for _, id := range []string{"a", "b"} {
 		call := p.event(EventToolCall)
-		if call.ID != id || call.Name != "click" || !json.Valid(call.Args) {
+		if call.ID != id || call.Name != "click" || !json.Valid(call.Args) || call.MoreInBatch != (id == "a") {
 			t.Fatalf("unexpected call %+v", call)
 		}
 		p.must(p.SendToolResult(ctx, id, "click", "ok", true))
@@ -236,6 +238,45 @@ func TestOpenAIStreaming(t *testing.T) {
 	p.send(`{"type":"response.output_text.delta","delta":"Done"}`)
 	if e := p.event(EventReply); e.Text != "Done" {
 		t.Fatalf("unexpected text %+v", e)
+	}
+}
+
+func TestOpenAIVoiceInterruption(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{VoiceReply: true})
+	p.send(`{"type":"response.created","response":{"id":"speaking"}}`)
+	p.must(wsjson.Write(p.ctx, p.conn, map[string]any{
+		"type": "response.output_audio.delta", "item_id": "assistant", "delta": make([]byte, 48000),
+	}))
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"user"}`)
+	p.send(`{"type":"response.output_audio.delta","item_id":"assistant","delta":"AQI="}`)
+	p.send(`{"type":"response.done","response":{"id":"speaking","status":"cancelled"}}`)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"user"}`)
+	p.event(EventAudioOut)
+	p.event(EventSpeechStart)
+	msg := p.read("conversation.item.truncate")
+	if msg.ItemID != "assistant" || msg.AudioEnd == nil || *msg.AudioEnd < 0 || *msg.AudioEnd >= 1000 ||
+		msg.ContentIndex == nil || *msg.ContentIndex != 0 {
+		t.Fatalf("invalid playback truncation %+v", msg)
+	}
+	p.event(EventSpeechEnd) // the late audio packet was discarded
+}
+
+func TestOpenAIPlaybackCountsOnlyAudibleSamples(t *testing.T) {
+	now := time.Now()
+	var p openAIPlayback
+	p.queue("a", 2400, now)
+	p.queue("a", 2400, now.Add(time.Second))
+	if id, ms := p.interrupt(now.Add(1050 * time.Millisecond)); id != "a" || ms != 150 {
+		t.Fatalf("interrupted %q at %dms, want a at 150ms", id, ms)
+	}
+	p.queue("b", 2400, now)
+	if id, _ := p.interrupt(now.Add(200 * time.Millisecond)); id != "" {
+		t.Fatal("truncated an already played message")
+	}
+	p.queue("c", 2400, now)
+	p.queue("d", 2400, now)
+	if id, ms := p.interrupt(now.Add(20 * time.Millisecond)); id != "d" || ms != 0 {
+		t.Fatalf("played estimate underflow for queued item %q at %dms", id, ms)
 	}
 }
 

@@ -292,14 +292,14 @@ func (s *geminiSession) receive(data []byte) error {
 	if text := content.InputTranscription.Text; text != "" {
 		s.emit(Event{Kind: EventTranscript, Text: text})
 	}
-	for _, call := range m.ToolCall.FunctionCalls {
+	for i, call := range m.ToolCall.FunctionCalls {
 		if call.ID == "" || call.Name == "" {
 			return errors.New("gemini: tool call missing ID or name")
 		}
 		if len(call.Args) == 0 {
 			call.Args = json.RawMessage("{}")
 		}
-		if !s.emit(Event{Kind: EventToolCall, ID: call.ID, Name: call.Name, Args: call.Args}) {
+		if !s.emit(Event{Kind: EventToolCall, ID: call.ID, Name: call.Name, Args: call.Args, MoreInBatch: i+1 < len(m.ToolCall.FunctionCalls)}) {
 			return s.ctx.Err()
 		}
 	}

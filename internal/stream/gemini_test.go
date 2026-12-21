@@ -146,7 +146,7 @@ func TestGeminiLive(t *testing.T) {
 	p.send(`{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"0.6s"}}`)
 	p.event(s, Event{Kind: EventSpeechEnd})
 	p.send(`{"toolCall":{"functionCalls":[{"name":"click","id":"a","args":{"x":2,"y":3}},{"name":"done","id":"b"}]}}`)
-	p.event(s, Event{Kind: EventToolCall, ID: "a", Name: "click", Args: json.RawMessage(`{"x":2,"y":3}`)})
+	p.event(s, Event{Kind: EventToolCall, ID: "a", Name: "click", MoreInBatch: true, Args: json.RawMessage(`{"x":2,"y":3}`)})
 	p.event(s, Event{Kind: EventToolCall, ID: "b", Name: "done", Args: json.RawMessage(`{}`)})
 	if err := s.SendToolResult(p.ctx, "a", "click", "ok", true); err != nil {
 		t.Fatal(err)

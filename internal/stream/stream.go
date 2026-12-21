@@ -46,6 +46,7 @@ type Event struct {
 	Kind         EventKind
 	ID, Name     string          // tool call ID and function name
 	Args         json.RawMessage // complete arguments for one call
+	MoreInBatch  bool            // more tool calls follow in the same provider response
 	IDs          []string        // cancelled calls, empty cancels all pending calls
 	Text         string          // transcript or reply text delta
 	Final        bool            // Text contains the complete transcript
