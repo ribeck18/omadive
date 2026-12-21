@@ -43,8 +43,12 @@ func asrPresent(d string) bool {
 }
 
 func kwsPresent(d string) bool {
-	return fileOK(filepath.Join(d, "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx")) && fileOK(filepath.Join(d, "tokens.txt"))
+	return fileOK(filepath.Join(d, "encoder-"+kwsSuffix)) && fileOK(filepath.Join(d, "decoder-"+kwsSuffix)) &&
+		fileOK(filepath.Join(d, "joiner-"+kwsSuffix)) && fileOK(filepath.Join(d, "tokens.txt"))
 }
+
+// WakeModelPresent reports whether local wake and stop detection is available.
+func WakeModelPresent(dir string) bool { return kwsPresent(pathsFor(dir).KWSDir) }
 
 // CoreModelsPresent reports whether the lightweight local models needed for
 // VAD and wake-word spotting exist under dir (used by cloud STT backends).
@@ -178,19 +182,31 @@ func downloadTarBz2(ctx context.Context, url, dir, want, name string, progress f
 	return nil
 }
 
+// EnsureWakeModel installs just the optional keyword spotter for direct audio.
+func EnsureWakeModel(ctx context.Context, dir string, progress func(name string, done, total int64)) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if WakeModelPresent(dir) {
+		return nil
+	}
+	if err := downloadTarBz2(ctx, releaseBase+"kws-models/"+kwsDirName+".tar.bz2", dir, kwsDirName, "wake-word model", progress); err != nil {
+		return err
+	}
+	if !WakeModelPresent(dir) {
+		return fmt.Errorf("wake-word model incomplete after download in %s", dir)
+	}
+	return nil
+}
+
 // EnsureCoreModels downloads and extracts the VAD and wake-word models into dir.
 func EnsureCoreModels(ctx context.Context, dir string, progress func(name string, done, total int64)) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := EnsureWakeModel(ctx, dir, progress); err != nil {
 		return err
 	}
 	p := pathsFor(dir)
 	if !fileOK(p.VAD) {
 		if err := downloadFile(ctx, releaseBase+"asr-models/"+vadFile, p.VAD, "silero-vad", progress); err != nil {
-			return err
-		}
-	}
-	if !kwsPresent(p.KWSDir) {
-		if err := downloadTarBz2(ctx, releaseBase+"kws-models/"+kwsDirName+".tar.bz2", dir, kwsDirName, "wake-word model", progress); err != nil {
 			return err
 		}
 	}

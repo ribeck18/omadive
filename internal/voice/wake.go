@@ -41,7 +41,9 @@ func (p *processor) partialDue(pos int64) bool {
 }
 
 func newProcessor(e *Engine) *processor {
-	return &processor{e: e, stream: sherpa.NewKeywordStream(e.kws), lastWake: -1 << 40}
+	p := &processor{e: e, lastWake: -1 << 40}
+	p.freshStream()
+	return p
 }
 
 func (p *processor) cancelWakeStream() {
@@ -89,6 +91,9 @@ func ms(n int64) time.Duration        { return time.Duration(n) * time.Second / 
 func samplesOf(d time.Duration) int64 { return int64(d * sampleRate / time.Second) }
 
 func (p *processor) freshStream() {
+	if p.e.kws == nil {
+		return
+	}
 	if p.stream != nil {
 		sherpa.DeleteOnlineStream(p.stream)
 	}
@@ -102,12 +107,18 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		p.cancelWakeStream()
 		p.capturing = false
 		e.capturing.Store(false)
-		e.vad.Reset()
+		if e.vad != nil {
+			e.vad.Reset()
+		}
 		p.ambientReset()
 	}
 	ptt := e.pttActive.Load()
-	if ptt || p.capturing {
+	if e.cfg.NoLocalASR || ptt || p.capturing {
 		e.emit(Event{Type: Level, Value: levelFromRMS(rmsOf(chunk))})
+	}
+	if e.cfg.NoLocalASR {
+		p.directStep(chunk, pos)
+		return
 	}
 	if ptt {
 		if e.useDeepgram {
@@ -129,9 +140,54 @@ func (p *processor) handle(chunk []float32, pos int64) {
 	if e.alwaysOn.Load() {
 		p.ambientStep(chunk, pos)
 	}
-	if !e.wakeEnabled.Load() {
+	if !e.wakeEnabled.Load() || p.detect(chunk) == "" || pos-p.lastWake < samplesOf(wakeDebounce) {
 		return
 	}
+	p.lastWake = pos
+	p.detPos = pos
+	p.ambientReset() // the wake capture owns this phrase now
+	e.newUtterance()
+	p.lastPartial = pos
+	p.speechSeen = false
+	p.capturing = true
+	e.capturing.Store(true)
+	e.vad.Reset()
+	if e.useDeepgram {
+		p.cancelWakeStream()
+		p.wakeStream = e.startDeepgramStream(pos-samplesOf(wakePreRoll), pos, partialWake)
+	}
+	e.emit(Event{Type: WakeDetected})
+}
+
+// Direct providers handle VAD and transcription. Locally spot only the
+// wake word while idle, or stop while live, including during PTT.
+func (p *processor) directStep(chunk []float32, pos int64) {
+	if p.stream == nil {
+		return
+	}
+	e := p.e
+	live := e.tapped()
+	if !live && (e.pttActive.Load() || !e.wakeEnabled.Load()) {
+		return
+	}
+	keyword := p.detect(chunk)
+	if keyword == "" || p.reset.Load() {
+		return
+	}
+	if live {
+		if keyword == stopKeyword {
+			e.emit(Event{Type: StopDetected})
+		}
+		return
+	}
+	if strings.EqualFold(keyword, strings.TrimSpace(e.cfg.WakeWord)) && pos-p.lastWake >= samplesOf(wakeDebounce) {
+		p.lastWake = pos
+		e.emit(Event{Type: WakeDetected})
+	}
+}
+
+func (p *processor) detect(chunk []float32) string {
+	e := p.e
 	p.stream.AcceptWaveform(sampleRate, chunk)
 	for e.kws.IsReady(p.stream) {
 		e.kws.Decode(p.stream)
@@ -140,25 +196,9 @@ func (p *processor) handle(chunk []float32, pos int64) {
 			continue
 		}
 		e.kws.Reset(p.stream)
-		if pos-p.lastWake < samplesOf(wakeDebounce) {
-			continue
-		}
-		p.lastWake = pos
-		p.detPos = pos
-		p.ambientReset() // the wake capture owns this phrase now
-		e.newUtterance()
-		p.lastPartial = pos
-		p.speechSeen = false
-		p.capturing = true
-		e.capturing.Store(true)
-		e.vad.Reset()
-		if e.useDeepgram {
-			p.cancelWakeStream()
-			p.wakeStream = e.startDeepgramStream(pos-samplesOf(wakePreRoll), pos, partialWake)
-		}
-		e.emit(Event{Type: WakeDetected})
-		return
+		return r.Keyword
 	}
+	return ""
 }
 
 func (p *processor) finish(pos int64) {

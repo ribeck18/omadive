@@ -398,7 +398,14 @@ func TestIdleWakeLoopCPU(t *testing.T) {
 }
 
 func TestLiveCapture(t *testing.T) {
-	e := testEngine(t)
+	if os.Getenv("OMADIVE_TEST_MIC") != "1" {
+		t.Skip("set OMADIVE_TEST_MIC=1 to record from the real microphone")
+	}
+	e, err := New(Config{ModelsDir: modelsDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := e.Start(ctx); err != nil {
