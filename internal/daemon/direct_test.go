@@ -3,11 +3,15 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/ribeck18/omadive/internal/agent"
 	"github.com/ribeck18/omadive/internal/config"
 	"github.com/ribeck18/omadive/internal/input"
@@ -365,4 +369,92 @@ func TestDirectSilentTurnHandsBack(t *testing.T) {
 		}
 		f.command(t, "stop", "")
 	})
+}
+
+// Real loopback WebSockets exercise the handoff between the driver, daemon
+// and dispatcher's recent-call guard, including a replay after rotation.
+func TestDirectWebSocketResume(t *testing.T) {
+	for _, rotation := range []string{"goAway", "disconnect"} {
+		t.Run(rotation, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			peers := make(chan *websocket.Conn, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				c, err := websocket.Accept(w, req, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.CloseNow()
+				select {
+				case peers <- c:
+				case <-ctx.Done():
+					return
+				}
+				<-ctx.Done()
+			}))
+			defer server.Close()
+			defer cancel()
+			f := setupDirect(t, 0)
+			f.d.cfg.Provider = "gemini"
+			f.d.direct.model = "gemini-4-live"
+			f.d.direct.provider = stream.Gemini{URL: "ws" + strings.TrimPrefix(server.URL, "http")}
+			var typed []string
+			f.d.hands.TypeText = func(_ context.Context, s string) error { typed = append(typed, s); return nil }
+
+			var peer *websocket.Conn
+			send := func(data string) {
+				t.Helper()
+				if err := peer.Write(ctx, websocket.MessageText, []byte(data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expect := func(want string) {
+				t.Helper()
+				_, data, err := peer.Read(ctx)
+				if err != nil || !strings.Contains(string(data), want) {
+					t.Fatalf("expected %q, got %s (%v)", want, data, err)
+				}
+			}
+			connect := func(want string) {
+				t.Helper()
+				select {
+				case peer = <-peers:
+				case <-ctx.Done():
+					t.Fatalf("connection timed out, status %+v", f.d.snapshot())
+				}
+				expect(want)
+				send(`{"setupComplete":{}}`)
+				expect(`"video"`)
+			}
+			if !f.d.handle(ipc.Request{Cmd: "ask", Text: "write an example"}).OK {
+				t.Fatal("ask failed")
+			}
+			f.d.direct.mu.Lock()
+			run := f.d.direct.current
+			f.d.direct.mu.Unlock()
+			connect(`"sessionResumption":{}`)
+			expect("write an example")
+			const call = `{"toolCall":{"functionCalls":[{"id":"one","name":"type","args":{"text":"once"}}]}}`
+			send(call)
+			expect(`"scheduling":"SILENT"`)
+			send(`{"sessionResumptionUpdate":{"resumable":true,"newHandle":"example-token"}}`)
+			if rotation == "goAway" {
+				send(`{"goAway":{}}`)
+			} else {
+				peer.CloseNow()
+			}
+			connect(`"handle":"example-token"`)
+			send(call)
+			send(`{"toolCall":{"functionCalls":[{"id":"two","name":"done","args":{}}]}}`)
+			expect(`"id":"two"`)
+			select {
+			case <-run.finished:
+			case <-ctx.Done():
+				t.Fatal("session did not finish")
+			}
+			if !slices.Equal(typed, []string{"once"}) {
+				t.Fatalf("action replayed: %q", typed)
+			}
+		})
+	}
 }
