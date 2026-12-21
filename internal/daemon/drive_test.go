@@ -1,9 +1,13 @@
 package daemon
 
 import (
+	"net"
+	"path/filepath"
 	"testing"
 
+	"github.com/ribeck18/omadive/internal/config"
 	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/ipc"
 )
 
 func TestNearWarpTarget(t *testing.T) {
@@ -27,5 +31,40 @@ func TestNearWarpTarget(t *testing.T) {
 		if got := nearWarpTarget(tt.x, tt.y, tt.w, tt.m); got != tt.want {
 			t.Errorf("nearWarpTarget(%v,%v) = %v, want %v", tt.x, tt.y, got, tt.want)
 		}
+	}
+}
+
+func TestFastPointerWarpsOnce(t *testing.T) {
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(dir, ".socket.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var commands []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 512)
+			n, _ := conn.Read(buf)
+			commands = append(commands, string(buf[:n]))
+			conn.Write([]byte("ok"))
+			conn.Close()
+		}
+	}()
+	d := &Daemon{cfg: config.Config{Provider: "openai", FastCursor: true, CursorGlideMs: 150}, server: &ipc.Server{}}
+	pointer := glidePointer{d: d, h: hypr.NewWithDir(dir)}
+	if err := pointer.MoveCursor(-300, 800); err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	<-done
+	if len(commands) != 1 || commands[0] != "dispatch hl.dsp.cursor.move({x=-300,y=800})" {
+		t.Fatalf("unexpected compositor calls: %q", commands)
 	}
 }

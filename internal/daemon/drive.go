@@ -25,9 +25,20 @@ func (g *glidePointer) CursorPos() (float64, float64, error) { return g.h.Cursor
 
 func (g *glidePointer) MoveCursor(x, y float64) error {
 	g.d.beginDrive()
+	g.d.mu.Lock()
+	fast, maxMs := g.d.cfg.Direct() && g.d.cfg.FastCursor, g.d.cfg.CursorGlideMs
+	g.d.mu.Unlock()
+	if fast {
+		// Warp exactly once. Publish queues to subscribers without waiting for
+		// the overlay to render, preserving move order even during a drag.
+		if err := g.h.MoveCursor(x, y); err != nil {
+			return err
+		}
+		g.d.publishCursor(x, y, 60)
+		return nil
+	}
 	fx, fy, err := g.h.CursorPos()
 	dist := math.Hypot(x-fx, y-fy)
-	maxMs := g.d.cfg.CursorGlideMs
 	if err != nil || maxMs <= 0 || dist < 6 {
 		g.d.publishCursor(x, y, 0)
 		return g.h.MoveCursor(x, y)
@@ -68,13 +79,22 @@ func cursorMarker() string {
 // beginDrive hides the real cursor once per task, when the overlay is
 // there to draw the companion's pointer in its place.
 func (d *Daemon) beginDrive() {
-	if !d.cfg.HideCursor || !d.cfg.PillEnabled || d.server.Subscribers() == 0 {
+	d.mu.Lock()
+	hide := d.cfg.HideCursor && d.cfg.PillEnabled
+	d.mu.Unlock()
+	if !hide || d.server.Subscribers() == 0 {
 		return
 	}
-	if !d.cursorHidden.CompareAndSwap(false, true) {
+	d.cursorMu.Lock()
+	defer d.cursorMu.Unlock()
+	if d.cursorHidden {
 		return
 	}
-	_ = os.WriteFile(cursorMarker(), nil, 0o600)
+	if err := os.WriteFile(cursorMarker(), nil, 0o600); err != nil {
+		log.Printf("cursor recovery marker: %v", err)
+		return
+	}
+	d.cursorHidden = true
 	if err := d.hypr.Eval(`hl.config({cursor={invisible=true}})`); err != nil {
 		log.Printf("hide cursor: %v", err)
 	}
@@ -82,17 +102,21 @@ func (d *Daemon) beginDrive() {
 
 // endDrive shows the real cursor again.
 func (d *Daemon) endDrive() {
-	if !d.cursorHidden.CompareAndSwap(true, false) {
+	d.cursorMu.Lock()
+	defer d.cursorMu.Unlock()
+	if !d.cursorHidden {
 		return
 	}
-	d.showCursor()
+	d.cursorHidden = !d.showCursor()
 }
 
-func (d *Daemon) showCursor() {
+func (d *Daemon) showCursor() bool {
 	if err := d.hypr.Eval(`hl.config({cursor={invisible=false}})`); err != nil {
 		log.Printf("show cursor: %v", err)
+		return false // keep the marker for repair on the next start
 	}
 	_ = os.Remove(cursorMarker())
+	return true
 }
 
 // repairCursor undoes a hidden cursor left behind by a crashed daemon.

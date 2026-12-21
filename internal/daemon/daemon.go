@@ -50,10 +50,13 @@ type Daemon struct {
 	shotOpts   screen.Options
 	quit       context.CancelFunc
 
+	started      atomic.Bool
+	direct       *directController
 	amb          ambientState
 	live         *liveState // current live session (live_loop), under mu
 	glide        *glidePointer
-	cursorHidden atomic.Bool
+	cursorMu     sync.Mutex
+	cursorHidden bool
 	mouseNote    string // last logged mouse-watch mode (under mu)
 }
 
@@ -68,11 +71,15 @@ func Run(ctx context.Context) error {
 	}
 	cfg, err := config.Load()
 	if err != nil {
-		log.Printf("config: %v (using defaults)", err)
+		return fmt.Errorf("config: %w", err)
 	}
 	d := &Daemon{cfg: cfg, quit: quit}
 	d.exe, _ = os.Executable()
-	d.status = ipc.Status{State: "idle", Wake: cfg.WakeEnabled, AlwaysOn: cfg.AlwaysOn, Model: cfg.Model, Since: nowMS(), Pill: pillOf(cfg)}
+	d.status = ipc.Status{State: "idle", Wake: cfg.WakeEnabled, AlwaysOn: cfg.AlwaysOn && !cfg.Direct(), Provider: cfg.Provider, Model: cfg.ProviderModel(), Since: nowMS(), Pill: pillOf(cfg)}
+	if cfg.Direct() {
+		d.direct = newDirectController(ctx, d)
+		d.status.Wake = cfg.WakeEnabled && voice.WakeModelPresent(cfg.ModelsDir)
+	}
 	d.shotOpts = screen.Options{MaxWidth: cfg.ShotWidth, MaxHeight: cfg.ShotHeight, Quality: cfg.ShotQuality}
 
 	if d.hypr, err = hypr.New(); err != nil {
@@ -119,33 +126,30 @@ func Run(ctx context.Context) error {
 		}
 	}()
 
-	key := cfg.ResolveAPIKey()
-	d.llm = llm.New(cfg.BaseURL, key)
-	if key == "" {
-		d.fail("no OpenRouter API key: run `omadive setup`")
-	} else {
-		go d.warmLLM(ctx)
+	if d.direct == nil {
+		key := cfg.ResolveAPIKey()
+		d.llm = llm.New(cfg.BaseURL, key)
+		if key == "" {
+			d.fail("no OpenRouter API key: run `omadive setup`")
+		} else {
+			go d.warmLLM(ctx)
+		}
 	}
 	d.cdp = cdp.New(cfg.CDPPort)
-
-	// Voice loads models in the background; typed commands work meanwhile.
-	go d.startVoice(ctx)
 
 	wg.Wait()
 	log.Printf("hands ready in %s (%d omarchy commands, %d apps)", time.Since(t0).Round(time.Millisecond), catalog.Len(), len(apps))
 
 	d.hands = &agent.Hands{
 		Pointer:  d.glide,
+		FastMode: cfg.Direct() && cfg.FastCursor,
 		Keys:     deviceOrNil(d.dev),
 		TypeText: input.TypeText,
 		Browser:  d.cdp,
 		Catalog:  catalog,
 		Apps:     apps,
-		Run: func(ctx context.Context, name string, args ...string) (string, error) {
-			out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-			return string(out), err
-		},
-		Start: startDetached,
+		Run:      agent.RunCommand,
+		Start:    startDetached,
 		NewWindowWorkspace: func() bool {
 			d.mu.Lock()
 			defer d.mu.Unlock()
@@ -165,16 +169,21 @@ func Run(ctx context.Context) error {
 		OnEvent:  d.onAgentEvent,
 		Pins:     agent.LoadPins(config.StatePath("providers.json")),
 	}
-	d.agent.SetPrompts(cheats, catalog.Prompt())
+	d.setPrompts(cheats)
+	d.started.Store(true)
+	go d.startVoice(ctx, cfg)
 
 	d.registerBinds()
 	go d.watchHyprland(ctx)
-	if key != "" {
+	if d.llm != nil && d.llm.Key != "" {
 		go d.keepCacheWarm(ctx)
 	}
 	d.refreshReady()
 
 	<-ctx.Done()
+	if d.direct != nil {
+		d.direct.shutdown()
+	}
 	d.stopTask(errors.New("shutting down"))
 	d.endDrive()
 	d.unregisterBinds()
@@ -203,6 +212,7 @@ func (noKeyboard) Combo(string) error            { return errNoInput }
 
 func startDetached(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
+	cmd.Env = agent.CommandEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	if err := cmd.Start(); err != nil {
@@ -246,7 +256,7 @@ func (d *Daemon) fail(msg string) {
 }
 
 func (d *Daemon) refreshReady() {
-	ready := d.llm != nil && d.llm.Key != "" && d.dev != nil
+	ready := d.setupHint() == ""
 	d.setState("", func(s *ipc.Status) {
 		s.Ready = ready
 		if !ready && s.Error == "" {
@@ -258,7 +268,9 @@ func (d *Daemon) refreshReady() {
 // setupHint explains what is missing, or "" when Omadive is ready.
 func (d *Daemon) setupHint() string {
 	switch {
-	case d.llm == nil || d.llm.Key == "":
+	case d.direct != nil && d.direct.key == "":
+		return "no " + d.cfg.Provider + " API key: run `omadive setup`"
+	case d.direct == nil && (d.llm == nil || d.llm.Key == ""):
 		return "no OpenRouter API key: run `omadive setup`"
 	case d.dev == nil:
 		return "no keyboard/mouse access: /dev/uinput is not writable"
@@ -269,6 +281,9 @@ func (d *Daemon) setupHint() string {
 // ---- control socket ----
 
 func (d *Daemon) handle(req ipc.Request) ipc.Reply {
+	if !d.started.Load() && req.Cmd != "ping" && req.Cmd != "status" && req.Cmd != "quit" && req.Cmd != "stop" && req.Cmd != "cancel" {
+		return ipc.Reply{Error: "still starting up"}
+	}
 	switch req.Cmd {
 	case "quit":
 		go func() { time.Sleep(50 * time.Millisecond); d.quit() }()
@@ -278,16 +293,31 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 	case "status":
 		st := d.snapshot()
 		return ipc.Reply{OK: true, Status: &st}
+	case "live":
+		if d.direct == nil {
+			return ipc.Reply{Error: "live requires gemini or openai"}
+		}
+		return d.direct.live(req.Enabled)
 	case "ptt_start":
+		if d.direct != nil {
+			return d.direct.start("ptt", "")
+		}
 		d.pttStart()
 		return ipc.Reply{OK: true}
 	case "ptt_stop":
+		if d.direct != nil {
+			d.direct.release()
+			return ipc.Reply{OK: true}
+		}
 		d.pttStop()
 		return ipc.Reply{OK: true}
 	case "ask":
 		text := strings.TrimSpace(req.Text)
 		if text == "" {
 			return ipc.Reply{OK: false, Error: "empty request"}
+		}
+		if d.direct != nil {
+			return d.direct.start("typed", text)
 		}
 		go d.runTask(text, nil, nil)
 		return ipc.Reply{OK: true}
@@ -299,12 +329,22 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 		if req.Enabled != nil {
 			on = *req.Enabled
 		}
+		d.mu.Lock()
+		if on && d.direct != nil && (d.voice == nil || !d.voice.WakeAvailable()) {
+			d.mu.Unlock()
+			return ipc.Reply{Error: "install the optional wake model with omadive setup and restart the daemon"}
+		}
 		if d.voice != nil {
 			d.voice.SetWake(on)
 		}
-		d.setState("", func(s *ipc.Status) { s.Wake = on })
+		d.status.Wake = on
+		d.mu.Unlock()
+		d.setState("", nil)
 		return ipc.Reply{OK: true, Wake: &on}
 	case "always_on":
+		if d.direct != nil {
+			return ipc.Reply{Error: "use live with direct providers"}
+		}
 		on := !d.snapshot().AlwaysOn
 		if req.Enabled != nil {
 			on = *req.Enabled
@@ -312,7 +352,9 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 		d.setAlwaysOn(on)
 		return ipc.Reply{OK: true, Wake: &on}
 	case "config_reload":
-		if cfg, err := config.Load(); err == nil {
+		if cfg, err := config.Load(); err != nil {
+			return ipc.Reply{Error: err.Error()}
+		} else {
 			d.mu.Lock()
 			d.cfg.PillEnabled, d.cfg.PillPosition = cfg.PillEnabled, cfg.PillPosition
 			d.cfg.Character, d.cfg.Palette = cfg.Character, cfg.Palette
@@ -323,7 +365,7 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
 		}
 		if b, err := d.hypr.Binds(); err == nil && d.agent != nil {
-			d.agent.SetPrompts(agent.Cheatsheet(b), d.hands.Catalog.Prompt())
+			d.setPrompts(agent.Cheatsheet(b))
 		}
 		return ipc.Reply{OK: true}
 	}
@@ -332,52 +374,64 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 
 // ---- voice ----
 
-func (d *Daemon) startVoice(ctx context.Context) {
-	provider := d.cfg.STTProviderName()
-	dgKey := d.cfg.ResolveDeepgramAPIKey()
-	if provider == "deepgram" {
+func (d *Daemon) startVoice(ctx context.Context, cfg config.Config) {
+	provider := cfg.STTProviderName()
+	var dgKey string
+	if d.direct != nil {
+		provider = "direct"
+	} else if provider == "deepgram" {
+		dgKey = cfg.ResolveDeepgramAPIKey()
 		if dgKey == "" {
 			d.fail("no Deepgram API key: set DEEPGRAM_API_KEY, run `omadive setup`, or set deepgram_api_key in config.toml")
 			return
 		}
-		if !voice.CoreModelsPresent(d.cfg.ModelsDir) {
+		if !voice.CoreModelsPresent(cfg.ModelsDir) {
 			d.fail("core speech models missing: run `omadive setup` (typed commands still work)")
 			return
 		}
-	} else if !voice.ModelsPresent(d.cfg.ModelsDir) {
+	} else if !voice.ModelsPresent(cfg.ModelsDir) {
 		d.fail("speech models missing: run `omadive setup` (typed commands still work)")
 		return
 	}
 	t0 := time.Now()
 	eng, err := voice.New(voice.Config{
-		ModelsDir:        d.cfg.ModelsDir,
-		WakeWord:         d.cfg.WakeWord,
-		WakeEnabled:      d.cfg.WakeEnabled,
-		AlwaysOn:         d.cfg.AlwaysOn,
-		Threads:          d.cfg.ASRThreads,
-		Device:           d.cfg.MicDevice,
+		ModelsDir:        cfg.ModelsDir,
+		WakeWord:         cfg.WakeWord,
+		WakeEnabled:      d.snapshot().Wake,
+		AlwaysOn:         d.snapshot().AlwaysOn,
+		NoLocalASR:       d.direct != nil,
+		Threads:          cfg.ASRThreads,
+		Device:           cfg.MicDevice,
 		STTProvider:      provider,
 		DeepgramAPIKey:   dgKey,
-		DeepgramModel:    d.cfg.DeepgramModel,
-		DeepgramLanguage: d.cfg.DeepgramLanguage,
-		DeepgramKeyterms: d.cfg.DeepgramKeyterms,
+		DeepgramModel:    cfg.DeepgramModel,
+		DeepgramLanguage: cfg.DeepgramLanguage,
+		DeepgramKeyterms: cfg.DeepgramKeyterms,
 	})
 	if err != nil {
 		d.fail("speech engine: " + err.Error())
 		return
 	}
+	defer eng.Close()
 	if err := eng.Start(ctx); err != nil {
 		d.fail("microphone: " + err.Error())
 		return
 	}
 	d.mu.Lock()
 	d.voice = eng
+	if d.direct != nil && !eng.WakeAvailable() {
+		d.status.Wake = false
+	}
+	eng.SetWake(d.status.Wake)
 	d.mu.Unlock()
 	log.Printf("voice ready in %s (%s)", time.Since(t0).Round(time.Millisecond), eng.Provider())
 	d.setState("", func(s *ipc.Status) { s.STT = eng.Provider() })
 	if d.snapshot().State == "error" {
 		d.setState("idle", nil)
 		d.refreshReady()
+	}
+	if d.direct != nil {
+		d.direct.voiceReady(eng)
 	}
 	for {
 		select {
@@ -396,7 +450,13 @@ func (d *Daemon) onVoice(ev voice.Event) {
 	switch ev.Type {
 	case voice.Level:
 		d.server.Publish(ipc.Event{Type: "level", Value: ev.Value})
+	case voice.StopDetected:
+		d.stopAll()
 	case voice.WakeDetected:
+		if d.direct != nil {
+			d.direct.start("wake", "")
+			return
+		}
 		d.stopTask(errors.New("interrupted by wake word"))
 		d.setState("listening", func(s *ipc.Status) { s.Transcript = ""; s.Reply = "" })
 		if d.cfg.LiveLoop {
@@ -539,6 +599,11 @@ func (d *Daemon) stopTask(cause error) {
 }
 
 func (d *Daemon) stopAll() {
+	if d.direct != nil {
+		off := false
+		d.direct.live(&off)
+		return
+	}
 	d.stopTask(errors.New("stopped"))
 	d.mu.Lock()
 	eng := d.voice
@@ -653,7 +718,12 @@ func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc)
 	moved, readable, unreadable := input.WatchPointers(ctx)
 	d.noteMouseWatch(readable, unreadable)
 	if readable == 0 || unreadable > 0 {
-		go d.watchCursor(ctx, cancel)
+		go func() {
+			if d.direct != nil {
+				d.hands.Rebaseline()
+			}
+			d.watchCursor(ctx, cancel)
+		}()
 	}
 	select {
 	case <-ctx.Done():
@@ -897,11 +967,14 @@ func (d *Daemon) watchHyprland(ctx context.Context) {
 			continue
 		}
 		for ev := range evs {
+			if ev.Name == "focusedmon" && d.direct != nil {
+				d.direct.kick()
+			}
 			if ev.Name == "configreloaded" {
 				time.Sleep(150 * time.Millisecond)
 				d.registerBinds()
 				if b, err := d.hypr.Binds(); err == nil {
-					d.agent.SetPrompts(agent.Cheatsheet(b), d.hands.Catalog.Prompt())
+					d.setPrompts(agent.Cheatsheet(b))
 					log.Printf("hyprland config reloaded: binds re-registered, cheat sheet refreshed")
 				}
 			}

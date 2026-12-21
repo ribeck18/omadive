@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ribeck18/omadive/internal/agent"
+	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/ipc"
 	"github.com/ribeck18/omadive/internal/screen"
 )
@@ -170,18 +171,24 @@ func (d *Daemon) cancelLive(why string, sources ...string) bool {
 // companionArea is where the companion sits on the focused monitor: it
 // animates while listening, which must not count as the screen changing.
 func (d *Daemon) companionArea() []image.Rectangle {
-	if !d.cfg.PillEnabled {
-		return nil
-	}
 	m, err := d.hypr.FocusedMonitor()
 	if err != nil {
+		return nil
+	}
+	return d.companionOn(m)
+}
+
+func (d *Daemon) companionOn(m hypr.Monitor) []image.Rectangle {
+	d.mu.Lock()
+	enabled, pos := d.cfg.PillEnabled, d.cfg.PillPosition
+	d.mu.Unlock()
+	if !enabled {
 		return nil
 	}
 	lw, lh := m.LogicalSize()
 	const bw, bh = 220, 112 // Pill.qml boxW/boxH
 	x := m.X + int(lw-bw)/2
 	y := m.Y + int(lh) - bh
-	pos := d.cfg.PillPosition
 	if strings.HasPrefix(pos, "top") {
 		y = m.Y
 	}
