@@ -332,15 +332,12 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			case stream.EventTurnEnd:
 				// A provider turn can end in the middle of a sequence of tools.
 				if active && !hadTool && !inSpeech && !r.speaking.Load() {
-					active = false
-					if reply != "" {
-						// A plain-text answer can race a pending result or
-						// continuation. Stop the old work before handing back.
-						reset(false)
-						finishing = len(pending) > 0
-						if !finishing {
-							r.emit(Event{Kind: "done"})
-						}
+					// Even a silent final turn must release the desktop.
+					// Drain any pending cancellation before handing back.
+					reset(false)
+					finishing = len(pending) > 0
+					if !finishing {
+						r.emit(Event{Kind: "done"})
 					}
 				}
 				transcript, reply, hadTool = "", "", false

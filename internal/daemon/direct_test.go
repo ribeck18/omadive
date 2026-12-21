@@ -349,3 +349,20 @@ func TestDirectStartupStop(t *testing.T) {
 		t.Fatal("stop during startup must disable pending live mode")
 	}
 }
+
+func TestDirectSilentTurnHandsBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupDirect(t, 20)
+		f.command(t, "live", "")
+		s := f.p.sessions[0]
+		s.events <- stream.Event{Kind: stream.EventSpeechStart}
+		s.events <- stream.Event{Kind: stream.EventSpeechEnd}
+		s.events <- stream.Event{Kind: stream.EventTurnEnd}
+		synctest.Wait()
+		st := f.d.snapshot()
+		if st.State != "idle" || !st.StreamConnected || !f.d.direct.current.ready {
+			t.Fatal("silent turn failed to return control")
+		}
+		f.command(t, "stop", "")
+	})
+}
