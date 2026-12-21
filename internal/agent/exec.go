@@ -35,11 +35,6 @@ type Keyboard interface {
 // Runner starts external programs; swapped out in tests.
 type Runner func(ctx context.Context, name string, args ...string) (string, error)
 
-func execRunner(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	return string(out), err
-}
-
 // Hands executes actions on the desktop.
 type Hands struct {
 	FastMode bool // direct stream: skip pointer and virtual input delays
@@ -262,13 +257,15 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 		}
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		out, err := h.Run(cctx, "bash", "-lc", a.Command)
+		// A login shell would reload credentials from the user's profile.
+		out, err := h.Run(cctx, "bash", "-c", a.Command)
 		return clip(strings.TrimSpace(out), 2000), err
 
 	case "clipboard":
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(cctx, "wl-copy", "--")
+		cmd.Env = CommandEnv()
 		cmd.Stdin = strings.NewReader(a.Text)
 		return "ok", cmd.Run()
 

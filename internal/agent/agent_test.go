@@ -223,7 +223,7 @@ func TestRunLoop(t *testing.T) {
 		Settings: Settings{Model: "fast", DeepModel: "deep", Reasoning: "none", MaxSteps: 5},
 		Hands: &Hands{Pointer: ptr, Keys: keys,
 			TypeText: func(ctx context.Context, s string) error { typed = append(typed, s); return nil },
-			Run:      execRunner, Start: func(string, ...string) error { return nil }},
+			Run:      RunCommand, Start: func(string, ...string) error { return nil }},
 		Shoot: func(ctx context.Context) (*screen.Shot, error) {
 			shots++
 			return &screen.Shot{JPEG: []byte{0xff, 0xd8}, Width: 1280, Height: 720, Hash: uint64(shots) * 0xF0F0F0,

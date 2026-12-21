@@ -159,7 +159,7 @@ func TestLiveSessionActsWhileSpeaking(t *testing.T) {
 			execMu.Unlock()
 			return nil
 		},
-		Run: execRunner,
+		Run: RunCommand,
 		Start: func(name string, args ...string) error {
 			execMu.Lock()
 			opened = append(opened, name+" "+strings.Join(args, " "))
@@ -272,7 +272,7 @@ func TestLiveSessionLocalOnly(t *testing.T) {
 	ag := &Agent{
 		LLM:      llm.New(srv.URL, "k"),
 		Settings: Settings{Model: "fast", Live: true},
-		Hands: &Hands{Pointer: &fakePointer{}, Keys: &fakeKeys{}, Run: execRunner,
+		Hands: &Hands{Pointer: &fakePointer{}, Keys: &fakeKeys{}, Run: RunCommand,
 			Start: func(string, ...string) error { return nil }},
 		Shoot: func(ctx context.Context) (*screen.Shot, error) {
 			return &screen.Shot{Width: 10, Height: 10, StartedAt: time.Now()}, nil
@@ -305,7 +305,7 @@ func TestLiveSessionTyped(t *testing.T) {
 	ag := &Agent{
 		LLM:      llm.New(srv.URL, "k"),
 		Settings: Settings{Model: "fast", Live: true},
-		Hands: &Hands{Pointer: &fakePointer{}, Keys: keys, Run: execRunner,
+		Hands: &Hands{Pointer: &fakePointer{}, Keys: keys, Run: RunCommand,
 			TypeText: func(context.Context, string) error { return nil },
 			Start:    func(string, ...string) error { return nil }},
 		Shoot: func(ctx context.Context) (*screen.Shot, error) {
@@ -357,7 +357,7 @@ func liveTestAgent(url string, keys *fakeKeys) *Agent {
 	ag := &Agent{
 		LLM:      llm.New(url, "k"),
 		Settings: Settings{Model: "fast", Live: true, MaxSteps: 10},
-		Hands: &Hands{Pointer: &fakePointer{}, Keys: keys, Run: execRunner,
+		Hands: &Hands{Pointer: &fakePointer{}, Keys: keys, Run: RunCommand,
 			TypeText: func(context.Context, string) error { return nil },
 			Start:    func(string, ...string) error { return nil }},
 		Shoot: func(ctx context.Context) (*screen.Shot, error) {
