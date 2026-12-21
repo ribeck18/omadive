@@ -12,16 +12,14 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// The config file is a documented template: every setting is listed with
-// its default, commented out. Only lines the user uncomments override the
-// built-in defaults, so improved defaults reach everyone who hasn't chosen
-// otherwise. Settings added in later versions are appended, commented out.
+// Keep the provider explicit in new files so upgrades never implicitly
+// switch where audio is sent. Other default settings are commented out.
 
 const header = `# Omadive settings.
 #
-# Every setting is listed with its default value, commented out. To change
-# one, remove the leading "# " and edit the value. Lines you leave commented
-# follow Omadive's defaults, including improved defaults in future versions.
+# To change a setting, remove any leading "# " and edit its value.
+# Keep provider explicit. Older files without a provider use OpenRouter.
+# Other commented settings follow Omadive's defaults as they improve.
 #
 # Apply changes with:  omadive quit && omadive start
 # (window workspace, pill, cursor and always-on gate settings also apply with: omadive config-reload)
@@ -40,6 +38,18 @@ type setting struct {
 // settings lists every config key in file order. TestSettingsCoverConfig
 // keeps it in step with the Config struct.
 var settings = []setting{
+	{"provider", "Agent", `"gemini" or "openai" for direct audio and screen streaming, "openrouter" for separate speech recognition and screenshot turns.`},
+	{"gemini_api_key", "Direct streaming", "Prefer GEMINI_API_KEY or the keyring via omadive setup."},
+	{"openai_api_key", "Direct streaming", "Prefer OPENAI_API_KEY or the keyring via omadive setup."},
+	{"gemini_model", "Direct streaming", "Gemini Live model ID."},
+	{"openai_model", "Direct streaming", "OpenAI Realtime model ID."},
+	{"always_live", "Direct streaming", "Continuously send microphone audio and screen updates to the selected provider.\nLeave off to start a session only when triggered."},
+	{"follow_up_seconds", "Direct streaming", "Seconds to keep a triggered session open for follow-up requests. 0 disables follow-ups."},
+	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30). Gemini Live caps video at 1 FPS."},
+	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},
+	{"fast_cursor", "Direct streaming", "Move and click immediately while the companion animates independently."},
+	{"voice_reply", "Direct streaming", "Play spoken model responses. With playback off, Gemini still generates audio and Omadive uses its transcript."},
+
 	{"api_key", "OpenRouter", "OpenRouter API key. Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
 	{"base_url", "OpenRouter", "API endpoint."},
 	{"model", "OpenRouter", `Fast model: does most of the work. It must take images, and speed matters more than
@@ -57,7 +67,7 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 ~/.local/state/omadive/providers.json; delete that file to choose again), so the prompt cache stays warm.`},
 	{"live_loop", "OpenRouter", "Act while you are still talking: live transcripts and screen frames feed a continuous model loop.\nfalse = the classic listen, then screenshot-and-act turns."},
 
-	{"stt_provider", "Voice", `Speech-to-text backend: "local" (on-device Parakeet via sherpa-onnx) or "deepgram" (cloud streaming WebSocket).`},
+	{"stt_provider", "Voice", `OpenRouter speech recognition uses "local" (on-device Parakeet via sherpa-onnx) or "deepgram" (cloud streaming WebSocket).`},
 	{"deepgram_api_key", "Voice", `Deepgram API key (when stt_provider = "deepgram"). Prefer DEEPGRAM_API_KEY or the keyring.`},
 	{"deepgram_model", "Voice", `Deepgram streaming model (e.g. "nova-3", "nova-2").`},
 	{"deepgram_language", "Voice", `Deepgram language code: "en", "multi" (multilingual), etc.`},
@@ -68,7 +78,7 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 	{"asr_threads", "Voice", "CPU threads for speech recognition."},
 	{"models_dir", "Voice", "Where the speech models live."},
 
-	{"always_on", "Always-on", "Listen to everything, no wake word or key needed. Each phrase is judged by the gate model first; only commands run."},
+	{"always_on", "Always-on", "For OpenRouter, listen to everything, no wake word or key needed. Each phrase is judged by the gate model before commands run."},
 	{"gate_model", "Always-on", "OpenRouter decision model that judges whether a phrase is a command."},
 	{"gate_threshold", "Always-on", "Command probability (0 to 1) needed to act. Lower it if Omadive misses commands; raise it if it reacts to chatter."},
 
@@ -119,9 +129,9 @@ func line(key string, value any) string {
 	return strings.TrimSpace(b.String())
 }
 
-// render writes the settings, active (uncommented) where c differs from the
-// defaults and commented out elsewhere.
-func render(sb *strings.Builder, list []setting, c Config) {
+// render writes settings with the chosen provider and non-default values active.
+// When appending to older files, all additions are comments.
+func render(sb *strings.Builder, list []setting, c Config, appendOnly bool) {
 	def, cur := fieldValues(Default()), fieldValues(c)
 	section := ""
 	for _, s := range list {
@@ -134,7 +144,9 @@ func render(sb *strings.Builder, list []setting, c Config) {
 				sb.WriteString("# " + l + "\n")
 			}
 		}
-		if !reflect.DeepEqual(cur[s.key], def[s.key]) {
+		if s.key == "provider" && appendOnly {
+			sb.WriteString(`# provider = "openrouter"` + "\n")
+		} else if s.key == "provider" || !reflect.DeepEqual(cur[s.key], def[s.key]) {
 			sb.WriteString(line(s.key, cur[s.key]) + "\n")
 		} else if s.key == "api_key" {
 			sb.WriteString(`# api_key = "sk-or-..."` + "\n")
@@ -148,11 +160,73 @@ func render(sb *strings.Builder, list []setting, c Config) {
 func Template(c Config) string {
 	var sb strings.Builder
 	sb.WriteString(header)
-	render(&sb, settings, c)
+	render(&sb, settings, c, false)
 	return sb.String()
 }
 
-var keyLine = regexp.MustCompile(`(?m)^[ \t]*#?[ \t]*([a-z_]+)[ \t]*=`)
+// Update is for setup and CLI changes to scalar settings. Preserve existing
+// comments, omitted defaults and unknown keys instead of replacing the file.
+func Update(c Config) error {
+	if err := c.validate(); err != nil {
+		return err
+	}
+	p := Path()
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return Save(c)
+	}
+	if _, err := Sync(); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	text := string(b)
+	old, err := decode(text)
+	if err != nil || reflect.DeepEqual(old, c) {
+		return err
+	}
+	before, after := fieldValues(old), fieldValues(c)
+	for _, s := range settings {
+		if !reflect.DeepEqual(before[s.key], after[s.key]) {
+			text = setScalar(text, s.key, after[s.key])
+		}
+	}
+	// Refuse unusual syntax (e.g. a changed multiline value) if the edit
+	// wouldn't produce exactly the requested settings.
+	check, err := decode(text)
+	if err != nil || !reflect.DeepEqual(check, c) {
+		return fmt.Errorf("could not safely update %s, please edit it directly", p)
+	}
+	return writeAtomic(p, []byte(text))
+}
+
+// Match single-line TOML strings (which may contain '#') or bare scalars.
+// Leave any inline comment in place. A commented placeholder can be activated
+// only if the file has no active assignment.
+func setScalar(text, key string, value any) string {
+	// Omadive settings are top-level. Newly added commented defaults at
+	// the end of the file may fall inside a user's custom TOML table.
+	top := text
+	if loc := tableLine.FindStringIndex(text); loc != nil {
+		top = text[:loc[0]]
+	}
+	keyPattern := `(?:` + key + `|"` + key + `"|'` + key + `')[ \t]*=[ \t]*`
+	const scalar = `(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[a-zA-Z0-9_+.-]+)`
+	newLine := line(key, value)
+	for _, prefix := range []string{"", "#[ \t]*"} {
+		re := regexp.MustCompile(`(?m)^[ \t]*(` + prefix + keyPattern + scalar + `)[ \t]*(?:#[^\n]*)?\r?$`)
+		if m := re.FindStringSubmatchIndex(top); m != nil {
+			return text[:m[2]] + newLine + text[m[3]:]
+		}
+	}
+	return newLine + "\n" + text
+}
+
+var (
+	tableLine = regexp.MustCompile(`(?m)^[ \t]*\[`)
+	keyLine   = regexp.MustCompile(`(?m)^[ \t]*#?[ \t]*["']?([a-z_]+)["']?[ \t]*=`)
+)
 
 // missing returns the settings that appear nowhere in the file text, active
 // or commented.
@@ -188,12 +262,12 @@ func Sync() (string, error) {
 		return "", err
 	}
 	text := string(b)
+	c, err := decode(text)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", p, err)
+	}
 	if strings.HasPrefix(text, legacyHeader) {
-		c, err := Load()
-		if err != nil {
-			return "", fmt.Errorf("%s: %w", p, err)
-		}
-		if err := os.WriteFile(p+".bak", b, 0o600); err != nil {
+		if err := writeAtomic(p+".bak", b); err != nil {
 			return "", err
 		}
 		if err := Save(c); err != nil {
@@ -211,7 +285,7 @@ func Sync() (string, error) {
 		sb.WriteString("\n")
 	}
 	sb.WriteString("\n# ==== Added by an Omadive update (defaults shown, commented out) ====\n")
-	render(&sb, add, Default())
+	render(&sb, add, Default(), true)
 	if err := writeAtomic(p, []byte(sb.String())); err != nil {
 		return "", err
 	}
@@ -226,9 +300,18 @@ func writeAtomic(p string, b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".config-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(b)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), p)
 }

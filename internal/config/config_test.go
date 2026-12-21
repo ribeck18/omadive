@@ -37,8 +37,8 @@ func TestSettingsCoverConfig(t *testing.T) {
 	}
 }
 
-// The default template has every setting commented out, so it decodes to
-// exactly the built-in defaults, and every setting appears in it.
+// The default template pins only the provider to prevent upgrades from
+// changing where the user sends their audio and screen.
 func TestTemplateDefaults(t *testing.T) {
 	text := Template(Default())
 	c := Default()
@@ -46,7 +46,7 @@ func TestTemplateDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(md.Keys()) != 0 {
+	if len(md.Keys()) != 1 || !md.IsDefined("provider") || !reflect.DeepEqual(c, Default()) {
 		t.Fatalf("default template sets keys: %v", md.Keys())
 	}
 	if m := missing(text); len(m) != 0 {
@@ -135,7 +135,7 @@ func TestSyncAppendsMissingSettings(t *testing.T) {
 		t.Error("missing setting not appended")
 	}
 	c, err := Load()
-	if err != nil || !c.AlwaysOn || c.Palette != "aurora" {
+	if err != nil || !c.AlwaysOn || c.Palette != "aurora" || c.Provider != "openrouter" || c.AlwaysLive {
 		t.Fatalf("Load after sync: %+v %v", c, err)
 	}
 	if msg, _ := Sync(); msg != "" {
@@ -174,6 +174,7 @@ func TestLookNamesFallBack(t *testing.T) {
 }
 
 func TestSTTProviderConfig(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // don't query the user's keyring
 	c := Default()
 	if c.STTProviderName() != "local" {
 		t.Fatalf("default stt provider: %q", c.STTProviderName())
