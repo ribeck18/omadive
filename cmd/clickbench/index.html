@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Omadive · Click sprint</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font: 16px system-ui, sans-serif;
+    background: #0e121a;
+    color: #f6f8ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100dvh; display: grid; place-items: center; }
+  main {
+    display: grid; align-items: center; gap: 5vw;
+    grid-template-columns: min(92dvh, 63vw) min(24vw, 18rem);
+  }
+  #grid {
+    aspect-ratio: 1; display: grid; grid-template: repeat(15, 1fr) / repeat(15, 1fr);
+    gap: min(.5vw, .5dvh); touch-action: manipulation;
+  }
+  button {
+    border: 0; margin: 0; padding: 0; font: inherit; cursor: pointer;
+    background: #293344; border-radius: min(.5vw, .5dvh);
+  }
+  [aria-pressed=true] { background: #a3ff42; }
+  h1 { font-size: clamp(1.6rem, 3vw, 2.5rem); letter-spacing: -.045em; margin: .35rem 0; }
+  p, dt { color: #aab9cf; line-height: 1.5; margin: 0; }
+  small { color: #8cb9ff; text-transform: uppercase; letter-spacing: .16em; font-weight: 650; }
+  dl { margin: 1.5rem 0; font-variant-numeric: tabular-nums; }
+  dl div { border-top: 1px solid #303847; padding: .7rem 0; }
+  dd { margin: .25rem 0 0; font-size: 1.7rem; font-weight: 600; }
+  #reset { padding: .6rem 1rem; background: #bfd7ff; color: #101726; font-weight: 600; }
+  @media (max-aspect-ratio: 1) {
+    main { grid-template-columns: min(94vw, 66dvh); gap: 1.5rem; padding: 3vw 0; }
+    dl { display: flex; gap: 5vw; margin: .5rem 0; }
+    dt { font-size: .85rem; }
+    dd { font-size: 1.25rem; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="grid" role="group" aria-label="15 by 15 target grid"></div>
+  <section>
+    <small>Omadive / 15 × 15</small>
+    <h1>Click sprint</h1>
+    <p id="hint">Click the lime square to begin. Aim for 150 hits per minute.</p>
+    <dl>
+      <div><dt>Hits</dt><dd id="hits">0</dd></div>
+      <div><dt>Accuracy</dt><dd id="accuracy">—</dd></div>
+      <div><dt>Hits / min</dt><dd id="rate">—</dd></div>
+      <div><dt>Time left</dt><dd id="time">60 s</dd></div>
+    </dl>
+    <button id="reset">Reset</button>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  const auto = params.has('auto');
+  const grid = $('grid');
+  const cells = Array.from({length: 225}, (_, i) => {
+    const button = document.createElement('button');
+    button.setAttribute('aria-label', 'Square ' + (i + 1));
+    button.setAttribute('aria-pressed', 'false');
+    grid.appendChild(button);
+    return button;
+  });
+  let seed, current, since, start, duration, end, hits, attempts, timer;
+  const now = () => performance.timeOrigin + performance.now();
+  function light() {
+    // Draw uniformly among all cells except the one just clicked.
+    const previous = current;
+    if (previous) previous.setAttribute('aria-pressed', 'false');
+    do {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      current = cells[Math.floor(seed * cells.length / 2**32)];
+    } while (current === previous);
+    current.setAttribute('aria-pressed', 'true');
+    since = now();
+  }
+  function update() {
+    const elapsed = start ? Math.min(duration, now() - start) : 0;
+    $('hits').textContent = hits;
+    $('accuracy').textContent = attempts.length ? (100 * hits / attempts.length).toFixed(1) + '%' : '—';
+    $('rate').textContent = elapsed >= 1000 ? (60000 * hits / elapsed).toFixed(1) : '—';
+    $('time').textContent = Math.ceil((duration - elapsed) / 1000) + ' s';
+    if (elapsed === duration) {
+      clearInterval(timer);
+      $('hint').textContent = hits * 60000 >= 150 * duration ? 'Time up. Goal reached!' : 'Time up. Goal was 150 hits per minute.';
+      current.setAttribute('aria-pressed', 'false');
+    }
+  }
+  function reset(ms) {
+    clearInterval(timer);
+    seed = params.has('seed') ? Number(params.get('seed')) >>> 0 : Math.floor(Math.random() * 2**32);
+    duration = ms;
+    start = end = hits = 0;
+    attempts = [];
+    light();
+    if (auto) {
+      start = since;
+      end = start + duration;
+      $('hint').textContent = 'Aim for 150 hits per minute.';
+    }
+    update();
+    return start;
+  }
+  document.addEventListener('click', event => {
+    if (!event.isTrusted || event.target === $('reset')) return;
+    const at = now();
+    if (!start) {
+      if (auto || !grid.contains(event.target)) return;
+      start = at;
+      end = at + duration;
+      $('hint').textContent = 'Keep clicking the lime square.';
+      timer = setInterval(update, 200);
+    }
+    if (at >= end) return;
+    const hit = event.target === current;
+    attempts.push({hit, at, since});
+    if (hit) {
+      hits++;
+      light();
+    }
+    update();
+  });
+  if (auto) {
+    $('reset').hidden = true;
+    window.bench = {start: reset, score: () => attempts.slice()};
+  } else {
+    $('reset').addEventListener('click', () => location.reload());
+    reset(60000);
+  }
+})();
+</script>
+</body>
+</html>
