@@ -361,3 +361,88 @@ func TestOpenAIResampleAcrossOddChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAINeverDispatchesFailedOrDuplicateCalls(t *testing.T) {
+	const item = `{"type":"function_call","name":"click","call_id":"id","arguments":"{}"}`
+	for _, tc := range []struct {
+		name, payload string
+		want          EventKind
+	}{
+		{"cancelled", `{"status":"cancelled","output":[` + item + `]}`, EventToolCancel},
+		{"incomplete", `{"status":"incomplete","output":[` + item + `]}`, EventError},
+		{"malformed", `{"status":"completed","output":[` + item + `,` + item + `]}`, EventError},
+		{"partial item", `{"status":"completed","output":[{"type":"function_call","status":"incomplete","call_id":"id","name":"click","arguments":"{}"}]}`, EventTurnEnd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newOpenAIPeer(t, SessionConfig{})
+			p.send(`{"type":"response.output_item.done","item":` + item + `}`)
+			p.send(`{"type":"response.done","response":` + tc.payload + `}`)
+			p.event(tc.want)
+		})
+	}
+}
+
+func TestOpenAIConcurrentMediaDuringToolCall(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{})
+	ctx := p.ctx
+	const done = `{"type":"response.done","response":{"id":"r1","status":"completed","output":[
+		{"type":"function_call","call_id":"id","name":"key","arguments":"{}"}]}}`
+	p.send(done)
+	p.event(EventToolCall)
+	p.event(EventTurnEnd)
+	p.send(done) // replay mustn't arm a second call
+	p.send(`{"type":"conversation.item.input_audio_transcription.completed","transcript":"hello"}`)
+	p.event(EventTranscript)
+
+	const chunks = 16
+	errs := make(chan error, 3)
+	go func() {
+		for range chunks {
+			if err := p.SendAudio(ctx, make([]byte, 640)); err != nil {
+				errs <- err
+				return
+			}
+		}
+		errs <- nil
+	}()
+	go func() {
+		for range chunks {
+			if err := p.SendFrame(ctx, []byte{0xff, 0xd8, 0xff}); err != nil {
+				errs <- err
+				return
+			}
+		}
+		errs <- nil
+	}()
+	go func() { errs <- p.SendToolResult(ctx, "id", "key", "ok", false) }()
+	var frames, audio, deletes, results, responses int
+	for range 3 * chunks {
+		var req openAIRequest
+		p.must(wsjson.Read(ctx, p.conn, &req))
+		switch req.Type {
+		case "conversation.item.create":
+			if req.Item.Type == "function_call_output" {
+				results++
+			} else {
+				frames++
+			}
+		case "conversation.item.delete":
+			deletes++
+		case "response.create":
+			if results != 1 {
+				t.Fatal("response requested before result")
+			}
+			responses++
+		case "input_audio_buffer.append":
+			audio++
+		default:
+			t.Fatalf("unexpected %s", req.Type)
+		}
+	}
+	for range 3 {
+		p.must(<-errs)
+	}
+	if frames != chunks || audio != chunks || deletes != chunks-2 || results != 1 || responses != 1 {
+		t.Fatalf("frames=%d audio=%d deletes=%d results=%d responses=%d", frames, audio, deletes, results, responses)
+	}
+}

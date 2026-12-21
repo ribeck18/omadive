@@ -112,8 +112,10 @@ func (s *openAISession) configure(ctx context.Context, cfg SessionConfig) error 
 		"type": "realtime", "instructions": cfg.SystemPrompt, "tools": tools,
 		"audio": audio, "output_modalities": []string{modality},
 	}
-	// Earlier Realtime models reject reasoning settings.
-	if cfg.Model == "gpt-realtime-2" || strings.HasPrefix(cfg.Model, "gpt-realtime-2.") || strings.HasPrefix(cfg.Model, "gpt-realtime-2-") {
+	// Earlier Realtime models (including gpt-realtime-2025-08-28)
+	// reject reasoning settings.
+	version := strings.TrimPrefix(cfg.Model, "gpt-realtime-")
+	if version == "2" || strings.HasPrefix(version, "2.") || strings.HasPrefix(version, "2-") {
 		if cfg.Thinking == "" {
 			cfg.Thinking = "minimal"
 		}
@@ -320,7 +322,7 @@ func (s *openAISession) SendText(ctx context.Context, text string) error {
 	return s.request(ctx)
 }
 
-func (s *openAISession) SendToolResult(ctx context.Context, id, name, result string, silent bool) error {
+func (s *openAISession) SendToolResult(ctx context.Context, id, _, result string, silent bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.pending[id] {
@@ -420,7 +422,15 @@ func (s *openAISession) handle(b []byte) error {
 			s.emit(Event{Kind: EventAudioOut, Audio: pcm})
 		}
 	case "response.done":
-		return s.finish(e)
+		events, err := s.finish(&e)
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			if !s.emit(event) {
+				return s.ctx.Err()
+			}
+		}
 	}
 	return nil
 }
@@ -428,53 +438,44 @@ func (s *openAISession) handle(b []byte) error {
 // Even response.function_call_arguments.done and response.output_item.done
 // are sent on cancellation. Only a completed response authorizes its tools.
 // Register the full batch before exposing any call to the fast executor.
-func (s *openAISession) finish(e openAIEvent) error {
-	r := e.Response
+func (s *openAISession) finish(e *openAIEvent) ([]Event, error) {
+	r := &e.Response
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if r.ID != "" && s.lastID == r.ID {
-		s.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	s.lastID, s.active = r.ID, false
 	if s.interrupted || s.queued {
 		s.interrupted = false
-		defer s.mu.Unlock()
 		if s.queued {
-			return s.request(s.ctx)
+			return nil, s.request(s.ctx)
 		}
-		return nil
+		return nil, nil
 	}
-	var calls []Event
+	events := make([]Event, 0, len(r.Output)+1)
 	s.pending = nil
-	if r.Status == "completed" {
+	switch r.Status {
+	case "completed":
 		for _, item := range r.Output {
-			if item.Type != "function_call" || item.Status != "" && item.Status != "completed" {
+			if item.Type != "function_call" || (item.Status != "" && item.Status != "completed") {
 				continue
 			}
 			if item.CallID == "" || item.Name == "" || s.pending[item.CallID] {
-				s.mu.Unlock()
-				return errors.New("invalid OpenAI tool call identity")
+				return nil, errors.New("invalid OpenAI tool call identity")
 			}
 			if s.pending == nil {
 				s.pending = make(map[string]bool)
 			}
 			s.pending[item.CallID] = true
-			calls = append(calls, Event{Kind: EventToolCall, ID: item.CallID, Name: item.Name, Args: json.RawMessage(item.Arguments)})
-		}
-	}
-	s.mu.Unlock()
-	switch r.Status {
-	case "completed":
-		for _, call := range calls {
-			s.emit(call)
+			events = append(events, Event{Kind: EventToolCall, ID: item.CallID, Name: item.Name, Args: json.RawMessage(item.Arguments)})
 		}
 	case "cancelled":
-		s.emit(Event{Kind: EventToolCancel})
+		events = append(events, Event{Kind: EventToolCancel})
 	case "failed":
-		return r.Details.Error
+		return nil, r.Details.Error
 	default:
-		return fmt.Errorf("OpenAI response %s: %s", r.Status, r.Details.Reason)
+		return nil, fmt.Errorf("OpenAI response %s: %s", r.Status, r.Details.Reason)
 	}
-	s.emit(Event{Kind: EventTurnEnd})
-	return nil
+	return append(events, Event{Kind: EventTurnEnd}), nil
 }
