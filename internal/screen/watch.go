@@ -24,7 +24,7 @@ func Thumbnail(img *image.RGBA) []byte {
 		return out
 	}
 	var wg sync.WaitGroup
-	for y := 0; y < ThumbH; y += ThumbH/4 {
+	for y := 0; y < ThumbH; y += ThumbH / 4 {
 		wg.Go(func() { thumbnailRows(img, out, y, y+ThumbH/4) })
 	}
 	wg.Wait()

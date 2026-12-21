@@ -217,7 +217,7 @@ func (w *wayland) openSession() error {
 			}
 			return w.makeBuffer()
 		case 5: // stopped
-			return errors.New("compositor rejected capture")
+			return ErrCaptureStopped
 		}
 	}
 }
@@ -272,7 +272,10 @@ func (w *wayland) copyFrame(first bool) error {
 			return err
 		}
 		if e.object == w.session {
-			return errors.New("Wayland capture constraints changed or session stopped")
+			if e.op == 5 {
+				return ErrCaptureStopped
+			}
+			return errors.New("Wayland capture constraints changed")
 		}
 		if e.object != id {
 			continue
@@ -286,7 +289,10 @@ func (w *wayland) copyFrame(first bool) error {
 			w.presented = presentationTime(e.args)
 		case 3: // ready
 			return w.send(id, 0) // frame.destroy
-		case 4:
+		case 4: // failed
+			if len(e.args) == 4 && wire.Uint32(e.args) == 2 { // stopped
+				return ErrCaptureStopped
+			}
 			return errors.New("compositor failed to copy frame")
 		}
 	}
@@ -362,8 +368,9 @@ func captureWayland(ctx context.Context, o *output) error {
 		img := frameImage(ow, oh)
 		scalePixels(w.pixels, width, height, w.format, img)
 		o.offer(&rawFrame{img: img, Shot: Shot{
-			Width: ow, Height: oh, Monitor: o.mon, StartedAt: started, TakenAt: taken,
-			Timing: Timing{Spawn: startup, Read: ready.Sub(started), Scale: time.Since(ready), SrcSize: [2]int{width, height}},
+			// Waiting for damage is idle time, not frame processing time.
+			Width: ow, Height: oh, Monitor: o.mon, StartedAt: taken, TakenAt: taken,
+			Timing: Timing{Spawn: startup, Read: ready.Sub(taken), Scale: time.Since(ready), SrcSize: [2]int{width, height}},
 		}})
 		startup = 0
 		o.wait(ctx, started, captureInterval)

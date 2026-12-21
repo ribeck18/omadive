@@ -15,6 +15,10 @@ import (
 	"github.com/ribeck18/omadive/internal/hypr"
 )
 
+// ErrCaptureStopped means the compositor explicitly ended capture (for
+// example, the user revoked permission). Do not switch backends or retry it.
+var ErrCaptureStopped = errors.New("screen: compositor stopped capture")
+
 // Stream keeps an output hot while a provider is listening. Shots are immutable.
 // Start returns before the first frame. Cancellation or a terminal capture error
 // closes Frames. Slow readers skip intermediate images instead of queuing them.
@@ -40,6 +44,7 @@ const captureInterval = time.Second / 30
 type liveStream struct {
 	StreamOptions
 	gap, heartbeat time.Duration
+	sent           time.Time // sampler-owned. Rate limit spans output switches.
 	latest         atomic.Pointer[Shot]
 	frames         chan *Shot
 	kick           chan struct{}
@@ -160,14 +165,14 @@ func (s *liveStream) follow(ctx context.Context, mon hypr.Monitor) (hypr.Monitor
 		done <- s.capture(ctx, o)
 	}()
 	defer func() {
-		cancel()
-		<-done
-		o.raw.Swap(nil).release()
 		s.latest.Store(nil)
 		select {
 		case <-s.frames:
 		default:
 		}
+		cancel()
+		<-done
+		o.raw.Swap(nil).release()
 	}()
 
 	focus := time.NewTicker(500 * time.Millisecond)
@@ -176,7 +181,6 @@ func (s *liveStream) follow(ctx context.Context, mon hypr.Monitor) (hypr.Monitor
 	defer timer.Stop()
 	var alarm <-chan time.Time
 	var last *Shot
-	var sent time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -202,7 +206,7 @@ func (s *liveStream) follow(ctx context.Context, mon hypr.Monitor) (hypr.Monitor
 
 		// At the send deadline sample the newest available frame, including
 		// a change that occurred during throttling and then stayed still.
-		elapsed := time.Since(sent)
+		elapsed := time.Since(s.sent)
 		if elapsed < s.gap {
 			timer.Reset(s.gap - elapsed)
 			alarm = timer.C
@@ -223,11 +227,11 @@ func (s *liveStream) follow(ctx context.Context, mon hypr.Monitor) (hypr.Monitor
 			default:
 			}
 			s.frames <- next
-			last, sent = next, time.Now()
+			last, s.sent = next, time.Now()
 		}
 		alarm = nil
 		if s.heartbeat > 0 && last != nil {
-			timer.Reset(s.heartbeat - time.Since(sent))
+			timer.Reset(s.heartbeat - time.Since(s.sent))
 			alarm = timer.C
 		}
 	}
@@ -253,6 +257,9 @@ func captureOutput(ctx context.Context, o *output) error {
 	err := captureWayland(ctx, o)
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if errors.Is(err, ErrCaptureStopped) {
+		return err
 	}
 	if o.opts.OnError != nil {
 		o.opts.OnError(fmt.Errorf("screen: Wayland capture failed, falling back to grim: %w", err))

@@ -58,3 +58,30 @@ func BenchmarkStreamJPEG(b *testing.B) {
 		})
 	}
 }
+
+func TestScalePixelsAgainstReference(t *testing.T) {
+	const w, h = 48, 28
+	rgb := synth(w, h)
+	shm := make([]byte, w*h*4)
+	for _, format := range []uint32{0, 0x34324258, 0x30335258} {
+		r, g, b, _ := pixelShifts(format)
+		for i := range w * h {
+			p := rgb[3*i : 3*i+3]
+			binary.LittleEndian.PutUint32(shm[4*i:], uint32(p[0])<<r|uint32(p[1])<<g|uint32(p[2])<<b)
+		}
+		for _, size := range [][2]int{{w, h}, {w / 2, h / 2}, {w / 4, h / 4}, {13, 9}} {
+			ow, oh := size[0], size[1]
+			dst := image.NewRGBA(image.Rect(0, 0, ow, oh))
+			scalePixels(shm, w, h, format, dst)
+			for y := range oh {
+				for x := range ow {
+					want := refPixel(rgb, w, h, ow, oh, x, y)
+					p := dst.RGBAAt(x, y)
+					if got := [3]byte{p.R, p.G, p.B}; got != want || p.A != 255 {
+						t.Fatalf("format %x %dx%d at (%d,%d) got %v, want %v", format, ow, oh, x, y, p, want)
+					}
+				}
+			}
+		}
+	}
+}

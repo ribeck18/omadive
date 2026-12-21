@@ -192,6 +192,8 @@ func TestStreamMonitorSwitchAndClose(t *testing.T) {
 			t.Fatal("stale capture after focus switch")
 		}
 		b.offer(frame(b, 88))
+		noFrame(t, s) // output switches respect the same provider FPS budget
+		time.Sleep(200 * time.Millisecond)
 		if got := <-s.Frames(); got.Monitor != mon {
 			t.Fatal("new output did not send an initial image")
 		}

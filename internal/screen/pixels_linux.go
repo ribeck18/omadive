@@ -90,16 +90,16 @@ func shrinkRows(src []byte, w, factor int, dst *image.RGBA, y0, y1 int, red, blu
 		row := dst.Pix[oy*dst.Stride : (oy+1)*dst.Stride]
 		for x := 0; x < w; x += factor {
 			var rb, g uint64
-			for sy := oy*factor; sy < (oy+1)*factor; sy++ {
+			for sy := oy * factor; sy < (oy+1)*factor; sy++ {
 				line := src[(sy*w+x)*4 : (sy*w+x+factor)*4]
 				for len(line) >= 8 {
 					v := binary.LittleEndian.Uint64(line)
 					rb += v & mask
-					g += (v>>8) & mask
+					g += (v >> 8) & mask
 					line = line[8:]
 				}
 			}
-			chroma := uint32(rb)+uint32(rb>>32)
+			chroma := uint32(rb) + uint32(rb>>32)
 			r := ((chroma>>red)&0xffff + half) >> shift
 			b := ((chroma>>blue)&0xffff + half) >> shift
 			green := ((uint32(g)+uint32(g>>32))&0xffff + half) >> shift
