@@ -94,3 +94,16 @@ func TestCancelCommandsReleasesInput(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelledCommandsSkipNewPress(t *testing.T) {
+	d := recordInput(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c := d.Commands(ctx, true)
+	for _, err := range []error{c.Press(Left), c.Click(Right, 1), c.Scroll(1, 1), c.Combo("ctrl+l")} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected cancellation, got %v", err)
+		}
+	}
+	checkWrites(t, d, nil)
+}

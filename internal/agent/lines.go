@@ -2,9 +2,11 @@ package agent
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ribeck18/omadive/internal/input"
 )
 
 // The live loop's model writes plain commands, one per line, and each one
@@ -267,41 +269,27 @@ func heldWhileSpeaking(a Action) bool {
 	case "browser_type":
 		return a.Submit
 	case "type":
-		return strings.Contains(a.Text, "\n")
+		return a.Submit || strings.ContainsAny(a.Text, "\r\n")
 	case "key":
-		combo := normCombo(a.Keys)
-		parts := strings.Split(combo, "+")
-		switch parts[len(parts)-1] {
-		case "return", "enter", "kp_enter", "delete":
+		// Use the same resolved evdev codes as Combo. Aliases, right-hand
+		// modifiers, reordered chords and code:N spellings must agree.
+		codes, err := input.ParseCombo(firstNonEmpty(a.Keys, a.Text))
+		if err != nil {
 			return true
 		}
-		return riskyCombos[combo]
+		has := func(names ...string) bool {
+			for _, name := range names {
+				code, _ := input.KeyCode(name)
+				if slices.Contains(codes, code) {
+					return true
+				}
+			}
+			return false
+		}
+		return has("return", "kp_enter", "delete") ||
+			(has("alt", "alt_r") && has("F4")) ||
+			(has("ctrl", "ctrl_r") && has("w", "q", "s")) ||
+			(has("super", "super_r") && has("w", "q"))
 	}
 	return false
-}
-
-var riskyCombos = func() map[string]bool {
-	m := map[string]bool{}
-	for _, c := range []string{"alt+F4", "ctrl+w", "ctrl+q", "super+w", "super+q", "ctrl+shift+w", "ctrl+shift+q", "ctrl+s"} {
-		m[normCombo(c)] = true
-	}
-	return m
-}()
-
-// normCombo lower-cases a key combo and sorts its modifiers: "Shift+Ctrl+W"
-// and "ctrl+shift+w" compare equal.
-func normCombo(c string) string {
-	parts := strings.Split(strings.ToLower(strings.ReplaceAll(c, " ", "")), "+")
-	key := parts[len(parts)-1]
-	mods := parts[:len(parts)-1]
-	for i, m := range mods {
-		switch m {
-		case "control":
-			mods[i] = "ctrl"
-		case "meta", "win", "mod4":
-			mods[i] = "super"
-		}
-	}
-	sort.Strings(mods)
-	return strings.Join(append(mods, key), "+")
 }

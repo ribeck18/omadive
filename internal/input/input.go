@@ -243,12 +243,19 @@ func (c Commands) pause(d time.Duration) error {
 
 // Press holds a mouse button down.
 func (d *Device) Press(b Button) error {
+	return d.Commands(context.Background(), false).Press(b)
+}
+
+func (d Commands) Press(b Button) error {
 	c, err := b.code()
 	if err != nil {
 		return err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := context.Cause(d.ctx); err != nil {
+		return err
+	}
 	return d.emit(evKey, c, 1)
 }
 

@@ -42,6 +42,7 @@ func execRunner(ctx context.Context, name string, args ...string) (string, error
 
 // Hands executes actions on the desktop.
 type Hands struct {
+	FastMode bool // direct stream: skip pointer and virtual input delays
 	Pointer  Pointer
 	Keys     Keyboard
 	TypeText func(ctx context.Context, text string) error
@@ -80,6 +81,13 @@ type Action struct {
 	Element   *int     `json:"element,omitempty"`
 	Submit    bool     `json:"submit,omitempty"`
 	JS        string   `json:"js,omitempty"`
+
+	// Only direct provider tools use the normalized coordinate space.
+	// Classic actions keep their original image-pixel and wheel semantics.
+	Normalized bool         `json:"-"`
+	Button     input.Button `json:"-"`
+	Count      int          `json:"-"`
+	DX, DY     int          `json:"-"`
 }
 
 // Summary is a short human description for the UI.
@@ -96,6 +104,9 @@ func (a Action) Summary() string {
 	case "omarchy", "shell":
 		return clip(a.Command, 50)
 	case "scroll":
+		if a.Normalized {
+			return fmt.Sprintf("scroll %d,%d", a.DX, a.DY)
+		}
 		return "scroll " + a.Direction
 	case "wait":
 		return fmt.Sprintf("wait %d ms", a.Ms)
@@ -135,18 +146,22 @@ func settle(op string) time.Duration {
 // Exec runs one action against the current screenshot's coordinate space.
 // It returns a short result for the model.
 func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, error) {
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return "", err
+	}
+	keys := h.Keys
+	if dev, ok := keys.(*input.Device); ok {
+		keys = dev.Commands(ctx, h.FastMode)
 	}
 	switch a.Op {
 	case "click", "double_click", "right_click", "middle_click", "move":
-		if err := h.moveTo(a.X, a.Y, shot); err != nil {
+		if err := h.moveTo(ctx, a, shot); err != nil {
 			return "", err
 		}
 		if a.Op == "move" {
 			return "ok", nil
 		}
-		btn, n := input.Left, 1
+		btn, n := a.Button, max(1, a.Count)
 		switch a.Op {
 		case "double_click":
 			n = 2
@@ -155,37 +170,25 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 		case "middle_click":
 			btn = input.Middle
 		}
-		sleepCtx(ctx, 12*time.Millisecond) // let the pointer-enter reach the app
-		return "ok", h.Keys.Click(btn, n)
-
-	case "drag":
-		if err := h.moveTo(a.X, a.Y, shot); err != nil {
-			return "", err
-		}
-		if a.EndX == nil || a.EndY == nil {
-			return "", fmt.Errorf("drag needs end_x and end_y")
-		}
-		if err := h.Keys.Press(input.Left); err != nil {
-			return "", err
-		}
-		defer h.Keys.Release(input.Left)
-		sx, sy := shot.ToGlobal(*a.X, *a.Y)
-		ex, ey := shot.ToGlobal(clampF(*a.EndX, shot.Width), clampF(*a.EndY, shot.Height))
-		const steps = 12
-		for i := 1; i <= steps; i++ {
-			t := float64(i) / steps
-			if err := h.setCursor(sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
+		if !h.FastMode {
+			sleepCtx(ctx, 12*time.Millisecond) // let the pointer-enter reach the app
+			if err := context.Cause(ctx); err != nil {
 				return "", err
 			}
-			sleepCtx(ctx, 12*time.Millisecond)
 		}
-		return "ok", nil
+		return "ok", keys.Click(btn, n)
+
+	case "drag":
+		return "ok", h.drag(ctx, keys, a, shot)
 
 	case "scroll":
 		if a.X != nil && a.Y != nil {
-			if err := h.moveTo(a.X, a.Y, shot); err != nil {
+			if err := h.moveTo(ctx, a, shot); err != nil {
 				return "", err
 			}
+		}
+		if a.Normalized {
+			return "ok", keys.Scroll(a.DX, a.DY)
 		}
 		n := a.Amount
 		if n <= 0 {
@@ -205,7 +208,7 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 		default:
 			dy = n
 		}
-		return "ok", h.Keys.Scroll(dx, dy)
+		return "ok", keys.Scroll(dx, dy)
 
 	case "type":
 		if a.Text == "" {
@@ -214,14 +217,14 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 		return "ok", h.TypeText(ctx, a.Text)
 
 	case "key":
-		keys := strings.TrimSpace(a.Keys)
-		if keys == "" {
-			keys = strings.TrimSpace(a.Text)
+		combo := strings.TrimSpace(a.Keys)
+		if combo == "" {
+			combo = strings.TrimSpace(a.Text)
 		}
-		if keys == "" {
+		if combo == "" {
 			return "", fmt.Errorf("key needs keys")
 		}
-		return "ok", h.Keys.Combo(keys)
+		return "ok", keys.Combo(combo)
 
 	case "wait":
 		ms := a.Ms
@@ -232,7 +235,7 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 			ms = 10000
 		}
 		sleepCtx(ctx, time.Duration(ms)*time.Millisecond)
-		return "ok", ctx.Err()
+		return "ok", context.Cause(ctx)
 
 	case "launch":
 		return h.launch(ctx, a.App)
@@ -275,12 +278,50 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 	return "", fmt.Errorf("unknown op %q", a.Op)
 }
 
+func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.Shot) (err error) {
+	if a.EndX == nil || a.EndY == nil {
+		return fmt.Errorf("drag needs end_x and end_y")
+	}
+	if err := h.moveTo(ctx, a, shot); err != nil {
+		return err
+	}
+	if err := keys.Press(input.Left); err != nil {
+		return err
+	}
+	defer func() {
+		if releaseErr := keys.Release(input.Left); err == nil {
+			err = releaseErr
+		}
+	}()
+	sx, sy := a.global(shot, *a.X, *a.Y)
+	ex, ey := a.global(shot, *a.EndX, *a.EndY)
+	if h.FastMode {
+		// uinput and Hyprland use different queues. Let the press
+		// arrive before the first warp, then send all motion directly.
+		sleepCtx(ctx, time.Millisecond)
+	}
+	const steps = 12
+	for i := 1; i <= steps; i++ {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		t := float64(i) / steps
+		if err := h.setCursor(sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
+			return err
+		}
+		if !h.FastMode {
+			sleepCtx(ctx, 12*time.Millisecond)
+		}
+	}
+	return context.Cause(ctx)
+}
+
 // PointerTarget is where a pointer action will put the cursor, in global
 // logical coordinates (for drags, where the drag ends).
 func PointerTarget(a Action, shot *screen.Shot) (float64, float64, bool) {
 	x, y := a.X, a.Y
 	switch a.Op {
-	case "click", "double_click", "right_click", "middle_click", "move":
+	case "click", "double_click", "right_click", "middle_click", "move", "scroll":
 	case "drag":
 		x, y = a.EndX, a.EndY
 	default:
@@ -289,19 +330,30 @@ func PointerTarget(a Action, shot *screen.Shot) (float64, float64, bool) {
 	if x == nil || y == nil || shot == nil {
 		return 0, 0, false
 	}
-	gx, gy := shot.ToGlobal(clampF(*x, shot.Width), clampF(*y, shot.Height))
+	gx, gy := a.global(shot, *x, *y)
 	return gx, gy, true
 }
 
-func (h *Hands) moveTo(x, y *float64, shot *screen.Shot) error {
-	if x == nil || y == nil {
+func (a Action) global(shot *screen.Shot, x, y float64) (float64, float64) {
+	if a.Normalized {
+		return shot.ToGlobalNorm(x, y)
+	}
+	return shot.ToGlobal(clampF(x, shot.Width), clampF(y, shot.Height))
+}
+
+func (h *Hands) moveTo(ctx context.Context, a Action, shot *screen.Shot) error {
+	if a.X == nil || a.Y == nil {
 		return fmt.Errorf("needs x and y")
 	}
 	if shot == nil {
 		return fmt.Errorf("no screenshot to map coordinates")
 	}
-	gx, gy := shot.ToGlobal(clampF(*x, shot.Width), clampF(*y, shot.Height))
-	return h.setCursor(gx, gy)
+	gx, gy := a.global(shot, *a.X, *a.Y)
+	if err := h.setCursor(gx, gy); err != nil {
+		return err
+	}
+	// A user can take the pointer back while a move is in flight.
+	return context.Cause(ctx)
 }
 
 func (h *Hands) setCursor(x, y float64) error {
@@ -393,6 +445,9 @@ func (h *Hands) launch(ctx context.Context, name string) (string, error) {
 // startWindow applies placement to the launch command. The focus branch of
 // omarchy-launch-or-focus can still reuse a window on any workspace.
 func (h *Hands) startWindow(ctx context.Context, windowPattern, name string, args ...string) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	inNewWorkspace := h.NewWindowWorkspace != nil && h.NewWindowWorkspace()
 	if inNewWorkspace {
 		if name == "uwsm-app" {
@@ -453,17 +508,22 @@ func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, 
 			}
 			if t, err := h.Browser.FindTab(bctx, u.Host); err == nil && t != nil {
 				h.tabID = t.ID
-				_ = h.Browser.Activate(bctx, t.ID)
-				h.focusBrowserWindow()
-				if u.Path != "" && u.Path != "/" {
-					_ = h.Browser.Navigate(bctx, t.ID, target)
+				if err := h.Browser.Activate(bctx, t.ID); err != nil {
+					return "", err
+				}
+				if err := h.focusBrowserWindow(bctx); err != nil {
+					return "", err
+				}
+				if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+					if err := h.Browser.Navigate(bctx, t.ID, target); err != nil {
+						return "", err
+					}
 				}
 				return "switched to the open " + u.Host + " tab", nil
 			}
 			if t, err := h.Browser.NewTab(bctx, target); err == nil && t != nil {
 				h.tabID = t.ID
-				h.focusBrowserWindow()
-				return "opened in a new tab", nil
+				return "opened in a new tab", h.focusBrowserWindow(bctx)
 			}
 		}
 	}
@@ -473,10 +533,14 @@ func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, 
 	return "opened", nil
 }
 
-func (h *Hands) focusBrowserWindow() {
-	if h.Start != nil {
-		_ = h.Start("omarchy-launch-or-focus", "chromium|chrome|brave")
+func (h *Hands) focusBrowserWindow(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
+	if h.Start != nil {
+		return h.Start("omarchy-launch-or-focus", "chromium|chrome|brave")
+	}
+	return nil
 }
 
 func (h *Hands) activeTab(ctx context.Context) (string, error) {
