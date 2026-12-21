@@ -126,15 +126,8 @@ func (c *Client) ClickElement(ctx context.Context, id string, elem int) error {
 		return nil
 	}
 	x, y := box.X+box.W/2, box.Y+box.H/2
-	steps := []map[string]any{
-		{"type": "mouseMoved", "x": x, "y": y},
-		{"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
-		{"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
-	}
-	for _, ev := range steps {
-		if _, err := c.call(ctx, id, "Input.dispatchMouseEvent", ev); err != nil {
-			return fmt.Errorf("click %d: %w", elem, err)
-		}
+	if err := c.ClickAt(ctx, id, x, y); err != nil {
+		return fmt.Errorf("click %d: %w", elem, err)
 	}
 	return nil
 }
