@@ -2,7 +2,7 @@
 
 The daemon owns one microphone, a virtual input device and the connection to
 the Omarchy shell. It reads Hyprland's active keybindings and filters the
-local `omarchy commands --json` catalog at startup. A simple typed request
+local `omarchy commands --all --json` catalog at startup. A simple typed request
 such as “open Spotify” can resolve locally through `agent.MatchLocal`.
 
 The `provider` setting selects the control loop. New installations use
@@ -55,11 +55,15 @@ sharing on each start. Stop or takeback cancels active work and pauses direct
 sharing. The display of `stream_connected` and the measured `stream_fps` is
 independent of the agent's idle, listening, thinking and acting states.
 Mic silence and heartbeat images do not extend a follow-up window.
+A missing key release or a triggered utterance without a speech-end event
+times out after two minutes. Another push-to-talk request during the idle
+follow-up reuses the socket. A typed follow-up can reuse an always-live
+session.
 
 When Google rotates the connection, the daemon can resume Gemini with the
 latest valid handle. A fresh connection requires new user input before acting. The daemon
 limits reconnect attempts and avoids replaying desktop commands whose
-results are uncertain. If a connection drops during push-to-talk,
+results are uncertain. If a connection drops during speech or push-to-talk,
 release the key and start a new request.
 
 ### Capture and dispatch
@@ -118,7 +122,9 @@ deletes older image items. Push-to-talk can commit a manual turn and switch
 back to server voice activity detection for follow-ups. After a visual tool
 result, the responder requests a new response once it sends a fresh frame
 or reaches the static-screen timeout. The driver coordinates pending
-function outputs to avoid overlapping responses.
+function outputs to avoid overlapping responses. On a voice interruption,
+the driver estimates how much audio was played using received sample counts
+and elapsed time. PipeWire buffering can make this estimate imprecise.
 
 ## OpenRouter
 

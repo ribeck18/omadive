@@ -104,6 +104,8 @@ Use `omadive config-reload` for companion appearance, cursor visibility and glid
 
 ## Measure click speed
 
+See the [implementation and benchmark report](docs/STREAMING-REPORT.md) for local measurements and limitations.
+
 Open [the 15×15 grid](cmd/clickbench/index.html) in a browser to try it by hand. A hit immediately lights a different random square. A miss leaves the target in place. The goal is **150 confirmed hits per minute**, or 400 ms per hit on average.
 
 Run both local controls from the repository root with Chromium installed. Each uses a fresh browser profile, the production streaming dispatcher and a JPEG pixel detector over a loopback WebSocket. No provider key is needed.
