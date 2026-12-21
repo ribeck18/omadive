@@ -19,25 +19,35 @@ func Thumbnail(img *image.RGBA) []byte {
 	if w == 0 || h == 0 {
 		return out
 	}
-	for ty := 0; ty < ThumbH; ty++ {
+	if w*h < 128*1024 {
+		thumbnailRows(img, out, 0, ThumbH)
+		return out
+	}
+	var wg sync.WaitGroup
+	for y := 0; y < ThumbH; y += ThumbH/4 {
+		wg.Go(func() { thumbnailRows(img, out, y, y+ThumbH/4) })
+	}
+	wg.Wait()
+	return out
+}
+
+func thumbnailRows(img *image.RGBA, out []byte, start, end int) {
+	w, h := img.Rect.Dx(), img.Rect.Dy()
+	for ty := start; ty < end; ty++ {
 		y0, y1 := ty*h/ThumbH, max((ty+1)*h/ThumbH, ty*h/ThumbH+1)
 		for tx := 0; tx < ThumbW; tx++ {
 			x0, x1 := tx*w/ThumbW, max((tx+1)*w/ThumbW, tx*w/ThumbW+1)
-			var sum, n uint32
-			for y := y0; y < y1 && y < h; y++ {
-				row := img.Pix[y*img.Stride:]
-				for x := x0; x < x1 && x < w; x++ {
-					i := x * 4
-					sum += (299*uint32(row[i]) + 587*uint32(row[i+1]) + 114*uint32(row[i+2])) / 1000
-					n++
+			var sum uint32
+			for y := y0; y < y1; y++ {
+				row := img.Pix[y*img.Stride+x0*4 : y*img.Stride+x1*4]
+				for len(row) >= 4 {
+					sum += (299*uint32(row[0]) + 587*uint32(row[1]) + 114*uint32(row[2])) / 1000
+					row = row[4:]
 				}
 			}
-			if n > 0 {
-				out[ty*ThumbW+tx] = byte(sum / n)
-			}
+			out[ty*ThumbW+tx] = byte(sum / uint32((y1-y0)*(x1-x0)))
 		}
 	}
-	return out
 }
 
 // ChangedCells counts thumbnail cells whose brightness differs by more than
