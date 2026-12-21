@@ -5,9 +5,10 @@ Serves docs/PROTOCOL.md (v1) on a unix socket and loops through a scripted
 session: listening (with microphone levels at 20 Hz), transcribing, thinking,
 acting (with `cursor` events and click actions that carry x,y), a reply, idle,
 then an error. Before each task, always-on "hearing" is shown. `ask`, `stop`,
-`wake` and `always_on` commands are honoured.
+`wake`, `always_on` and `live` commands are honoured.
 
     python3 fake-daemon.py                       # socket in a temp dir, path printed
+    python3 fake-daemon.py --provider gemini --no-loop  # test the Always live toggle
     OMADIVE_SOCKET=/tmp/omadive-fake.sock python3 fake-daemon.py
     OMADIVE_SOCKET=/tmp/omadive-fake.sock quickshell ... # start the shell with the same variable
 
@@ -23,6 +24,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--socket", default=os.environ.get("OMADIVE_SOCKET", ""))
 parser.add_argument("--state", default="", help="hold this state instead of looping")
 parser.add_argument("--no-loop", action="store_true")
+parser.add_argument("--provider", default="openrouter", choices=("openrouter", "gemini", "openai"))
 parser.add_argument("--screen", default="2560x1440+0+0")
 parser.add_argument("--character", default="pill")
 parser.add_argument("--palette", default="aurora")
@@ -40,9 +42,11 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 
 lock = threading.Lock()
 subscribers = []
-status = {"state": "idle", "wake": True, "ready": True, "model": "anthropic/claude-haiku-5.5",
+models = {"openrouter": "anthropic/claude-haiku-5.5", "gemini": "gemini-4-live", "openai": "gpt-realtime"}
+status = {"state": "idle", "wake": True, "ready": True, "model": models[args.provider],
+          "provider": args.provider, "always_live": False, "stream_connected": False, "stream_fps": 0,
           "transcript": "", "reply": "", "error": "", "step": 0, "since": int(time.time() * 1000),
-          "always_on": True, "hearing": False,
+          "always_on": args.provider == "openrouter", "hearing": False,
           "pill": {"enabled": not args.no_pill, "character": args.character, "palette": args.palette, "position": args.pill_position}}
 
 m = re.match(r"(\d+)x(\d+)(?:\+(-?\d+)\+(-?\d+))?$", args.screen)
@@ -70,6 +74,9 @@ def broadcast(event):
 
 def set_state(state, **extra):
     status.update(state=state, since=int(time.time() * 1000), **extra)
+    if args.provider != "openrouter":
+        connected = status["always_live"] or state not in ("idle", "error")
+        status.update(stream_connected=connected, stream_fps=4.5 if connected else 0)
     broadcast({"type": "status", "status": dict(status)})
 
 
@@ -105,8 +112,14 @@ class Handler(socketserver.StreamRequestHandler):
                 interrupt.set()
                 self.reply({"ok": True})
             elif cmd == "stop":
+                if args.provider != "openrouter":
+                    set_state("idle", always_live=False)
                 interrupt.set()
                 self.reply({"ok": True})
+            elif cmd == "live" and args.provider != "openrouter":
+                enabled = bool(req.get("enabled", not status["always_live"]))
+                set_state("idle", always_live=enabled)
+                self.reply({"ok": True, "wake": enabled})
             elif cmd == "wake":
                 status["wake"] = bool(req["enabled"]) if "enabled" in req else not status["wake"]
                 broadcast({"type": "status", "status": dict(status)})
@@ -224,15 +237,15 @@ def main_loop():
             session(text)
             continue
         if args.no_loop:
-            interrupt.wait(1)
+            nap(1)
             continue
         if nap(4.0):
             continue
         session("open youtube")
         if nap(3.0):
             continue
-        set_state("error", error="OpenRouter request failed")
-        broadcast({"type": "error", "message": "OpenRouter request failed"})
+        set_state("error", error="Provider request failed")
+        broadcast({"type": "error", "message": "Provider request failed"})
         if nap(3.0):
             pass
         set_state("idle", error="")

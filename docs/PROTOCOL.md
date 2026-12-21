@@ -18,6 +18,7 @@ Send one line, read one line back, close. A reply with `"ok":false` carries `"er
 | `stop` | | `{"ok":true}` cancel the running task and listening |
 | `wake` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` |
 | `always_on` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` (the reply reuses the `wake` field for the new always-on value) |
+| `live` | `enabled` (bool, optional, omit to toggle) | `{"ok":true,"wake":true}` (the new always-live value for Gemini or OpenAI) |
 | `config_reload` | | `{"ok":true}` |
 
 ## Subscription
@@ -34,6 +35,10 @@ The first event is always a full `status`.
   "wake": true,               // wake word enabled
   "ready": true,              // models loaded, key present
   "model": "anthropic/claude-haiku-5.5",
+  "provider": "openrouter",  // gemini | openai | openrouter
+  "always_live": false,      // continuous mic and screen sharing enabled
+  "stream_connected": false, // direct provider session established
+  "stream_fps": 0,           // recent screen frames sent per second
   "transcript": "open youtube",  // last thing the user said or typed
   "reply": "",                // last text the agent showed the user
   "error": "",
@@ -49,6 +54,11 @@ The first event is always a full `status`.
   }
 }
 ```
+
+A triggered session can report `stream_connected: true` with `always_live: false`.
+A still screen can report 0 FPS while the session remains connected. Use
+`stop` to cancel the current session. A client that wants to enable continuous
+sharing should send `live` with an explicit `enabled: true`.
 
 ### Events
 
@@ -83,4 +93,4 @@ returns to `idle` or `error`.
 ## CLI mapping
 
 `omadive ptt start|stop`, `omadive ask <text>`, `omadive stop`, `omadive wake [on|off]`, `omadive always-on [on|off]`,
-`omadive status [--json]`, `omadive watch` (prints the event stream).
+`omadive live [on|off]`, `omadive status [--json]`, `omadive watch` (prints the event stream).

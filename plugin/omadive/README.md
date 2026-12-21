@@ -8,13 +8,20 @@ One manifest, three kinds:
 | kind | entry | what it is |
 |---|---|---|
 | `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor, the reply card (`ReplyCard.qml`) and the floating pill (`Pill.qml`) |
-| `bar-widget` | `BarWidget.qml` | status glyph and popup (transcript, reply, wake-word and always-listening switches, Stop, Start) |
+| `bar-widget` | `BarWidget.qml` | status glyph and popup (provider, stream health, transcript, reply, listening switches, Stop, Start) |
 | `overlay` | `CommandBar.qml` | typed command bar |
 
 The service subscribes once (`{"v":1,"cmd":"subscribe"}`) and parses the pushed
 NDJSON events; nothing polls a running daemon. While the daemon is down it
 reconnects with backoff (0.5 s doubling to 8 s). `OMADIVE_SOCKET` overrides the
 socket path (default `$XDG_RUNTIME_DIR/omadive/control.sock`).
+
+With Gemini or OpenAI a dot on the glyph marks a connected provider session.
+The tooltip and popup show its recent frame rate. A still screen can drop to
+0 FPS while the session is connected. **Always live** continuously shares
+the microphone and screen with the selected provider. In on-demand mode,
+only a triggered session connects. Click **Stop** or right-click the glyph
+to cancel a session. OpenRouter keeps its **Always listening** switch.
 
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`
@@ -114,8 +121,10 @@ behind until the next `omadive plugin install`.
 ## Developing without the daemon
 
 ```bash
+python3 tools/test-stream.py                  # offscreen live controls and status checks
 python3 tools/fake-daemon.py                 # prints OMADIVE_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
+python3 tools/fake-daemon.py --provider gemini --no-loop  # test Always live and Stop
 python3 tools/fake-daemon.py --hearing --character raindrop --palette ember --pill-position top-left
 python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout
 omarchy plugin validate .

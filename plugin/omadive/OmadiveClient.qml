@@ -24,6 +24,11 @@ Item {
   property bool wake: false
   property bool ready: false
   property string model: ""
+  // A daemon can be connected while the provider session is idle.
+  property string provider: ""
+  property bool alwaysLive: false
+  property bool streamConnected: false
+  property real streamFPS: 0
   property string transcript: ""
   property string reply: ""
   property string errorText: ""
@@ -76,6 +81,7 @@ Item {
   function ask(text) { send({ cmd: "ask", text: String(text) }) }
   function setWake(enabled) { send({ cmd: "wake", enabled: enabled === true }) }
   function setAlwaysOn(enabled) { send({ cmd: "always_on", enabled: enabled === true }) }
+  function setLive(enabled) { send({ cmd: "live", enabled: enabled === true }) }
   function startDaemon() { Quickshell.execDetached(["omadive", "start"]) }
 
   function applyStatus(s) {
@@ -84,6 +90,11 @@ Item {
     if (typeof s.wake === "boolean") wake = s.wake
     if (typeof s.ready === "boolean") ready = s.ready
     if (typeof s.model === "string") model = s.model
+    provider = typeof s.provider === "string" ? s.provider : ""
+    alwaysLive = s.always_live === true
+    streamConnected = s.stream_connected === true
+    streamFPS = streamConnected && typeof s.stream_fps === "number" && isFinite(s.stream_fps)
+      ? Math.max(0, s.stream_fps) : 0
     if (typeof s.transcript === "string") transcript = s.transcript
     if (typeof s.reply === "string") reply = s.reply
     if (typeof s.error === "string") errorText = s.error
@@ -157,6 +168,10 @@ Item {
         root.connected = true
       } else {
         root.connected = false
+        root.provider = ""
+        root.alwaysLive = false
+        root.streamConnected = false
+        root.streamFPS = 0
         root.state = "idle"
         root.level = 0
         root.hearing = false

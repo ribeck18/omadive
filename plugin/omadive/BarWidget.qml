@@ -4,7 +4,7 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Omadive in the bar: one glyph for what Omadive is doing, and a card with the last
-// transcript and reply, the wake word switch, Stop, and Start when Omadive is off.
+// transcript and reply, stream health, listening switches, Stop, and Start.
 BarWidget {
   id: root
   moduleName: "omadive.panel"
@@ -66,7 +66,23 @@ BarWidget {
     }
   }
 
-  readonly property string stateLabel: strings.t("state." + liveState)
+  readonly property string stateLabel: strings.t("state." + liveState, strings.t("state.error"))
+  // Never put arbitrary IPC strings in the shared tooltip.
+  readonly property string providerName: {
+    switch (omadive.provider) {
+    case "gemini": return "Gemini"
+    case "openai": return "OpenAI"
+    case "openrouter": return "OpenRouter"
+    default: return ""
+    }
+  }
+  readonly property bool direct: omadive.provider === "gemini" || omadive.provider === "openai"
+  readonly property string streamLabel: {
+    if (!direct) return providerName
+    if (omadive.streamConnected)
+      return strings.t("stream.connected").arg(providerName).arg(Commons.I18n.formatNumber(omadive.streamFPS, 1))
+    return strings.t(omadive.alwaysLive || liveState === "error" ? "stream.disconnected" : "stream.idle").arg(providerName)
+  }
 
   property bool popupOpen: false
   function close() { popupOpen = false }
@@ -92,7 +108,9 @@ BarWidget {
     text: root.glyph
     foreground: root.glyphColor
     active: root.liveState === "error"
-    tooltipText: root.online ? strings.t("tooltip.base").replace("%1", root.stateLabel) : strings.t("tooltip.offline")
+    tooltipText: !root.online ? strings.t("tooltip.offline")
+      : root.direct ? strings.t("tooltip.stream").arg(root.stateLabel).arg(root.streamLabel)
+      : strings.t("tooltip.base").arg(root.stateLabel)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         if (root.online) root.omadive.stop()
@@ -116,6 +134,18 @@ BarWidget {
       running: root.animating && root.liveState === "transcribing"
       onRunningChanged: if (!running) spin.rotation = 0
     }
+  }
+
+  // Keep a visible sharing indicator even when a still desktop sends 0 FPS.
+  Rectangle {
+    visible: root.online && root.direct && root.omadive.streamConnected
+    anchors.top: button.top
+    anchors.right: button.right
+    anchors.margins: Style.space(3)
+    width: Style.space(5)
+    height: width
+    radius: width / 2
+    color: root.accentColor
   }
 
   Loader {
@@ -152,7 +182,8 @@ BarWidget {
           }
           Text {
             textFormat: Text.PlainText
-            text: root.online && !root.omadive.ready && root.forceState === "" ? strings.t("popup.notReady") : root.stateLabel
+            text: root.online && !root.omadive.ready && root.forceState === "" && root.liveState !== "error"
+              ? strings.t(root.direct ? "popup.directNotReady" : "popup.notReady") : root.stateLabel
             color: Commons.Color.popups.text
             opacity: 0.7
             font.family: Style.font.family
@@ -188,6 +219,30 @@ BarWidget {
           width: parent.width
           spacing: Style.space(8)
           visible: root.online
+
+          Text {
+            textFormat: Text.PlainText
+            visible: root.streamLabel !== ""
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: root.streamLabel
+            color: root.omadive.streamConnected ? root.accentColor : Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: root.liveState === "error" && text !== ""
+            width: parent.width
+            wrapMode: Text.Wrap
+            maximumLineCount: 3
+            elide: Text.ElideRight
+            text: root.omadive.errorText.slice(0, 512)
+            color: Commons.Color.urgent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
 
           Column {
             width: parent.width
@@ -248,11 +303,22 @@ BarWidget {
 
           Toggle {
             width: parent.width
+            visible: !root.direct
             label: strings.t("popup.alwaysOn")
             description: strings.t("popup.alwaysOn.description")
             checked: root.omadive.alwaysOn
             foreground: Commons.Color.popups.text
             onClicked: root.omadive.setAlwaysOn(!root.omadive.alwaysOn)
+          }
+
+          Toggle {
+            width: parent.width
+            visible: root.direct
+            label: strings.t("popup.alwaysLive")
+            description: strings.t("popup.alwaysLive.description").arg(root.providerName)
+            checked: root.omadive.alwaysLive
+            foreground: Commons.Color.popups.text
+            onClicked: root.omadive.setLive(!root.omadive.alwaysLive)
           }
 
           Row {

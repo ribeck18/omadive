@@ -36,19 +36,23 @@ type Reply struct {
 
 // Status is the daemon's public state.
 type Status struct {
-	State      string `json:"state"`
-	Wake       bool   `json:"wake"`
-	Ready      bool   `json:"ready"`
-	Model      string `json:"model"`
-	STT        string `json:"stt,omitempty"`
-	Transcript string `json:"transcript"`
-	Reply      string `json:"reply"`
-	Error      string `json:"error"`
-	Step       int    `json:"step"`
-	Since      int64  `json:"since"`
-	AlwaysOn   bool   `json:"always_on"` // listening without wake word or key
-	Hearing    bool   `json:"hearing"`   // always-on: speech in progress, not yet a command
-	Pill       Pill   `json:"pill"`
+	State           string  `json:"state"`
+	Wake            bool    `json:"wake"`
+	Ready           bool    `json:"ready"`
+	Model           string  `json:"model"`
+	STT             string  `json:"stt,omitempty"`
+	Provider        string  `json:"provider"`
+	AlwaysLive      bool    `json:"always_live"`      // continuous mic and screen sharing enabled
+	StreamConnected bool    `json:"stream_connected"` // direct provider session established
+	StreamFPS       float64 `json:"stream_fps"`       // recent frame send rate, zero on a static screen
+	Transcript      string  `json:"transcript"`
+	Reply           string  `json:"reply"`
+	Error           string  `json:"error"`
+	Step            int     `json:"step"`
+	Since           int64   `json:"since"`
+	AlwaysOn        bool    `json:"always_on"` // listening without wake word or key
+	Hearing         bool    `json:"hearing"`   // always-on: speech in progress, not yet a command
+	Pill            Pill    `json:"pill"`
 }
 
 // Pill is the floating on-screen companion's appearance (from config.toml).
