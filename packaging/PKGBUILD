@@ -10,7 +10,7 @@ license=(Apache-2.0)
 depends=(glibc gcc-libs pipewire-audio wtype grim hyprland)
 makedepends=(go git)
 optdepends=(
-  'libsecret: keep the OpenRouter API key in the Secret Service'
+  'libsecret: keep provider API keys in the Secret Service'
   'chromium: faster browser control through DevTools (--remote-debugging-port=9222)'
 )
 install=omadive.install

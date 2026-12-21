@@ -12,10 +12,11 @@ post_install() {
 
 ==> Omadive is installed. Open it from the app launcher, or run as your user:
 
-    omadive setup    # OpenRouter key, speech models (~650 MB, once), bar plugin
+    omadive setup    # provider, API key, optional speech models and bar plugin
     omadive start
 
-    Hold Super+Alt+Space to talk, or say "Omadive, ...". Moving the mouse or
+    Hold Super+Alt+Space to talk. Direct sessions share your screen and mic
+    during requests and follow-ups. Moving the mouse or
     Super+Ctrl+Escape stops it. Omadive does not start at login unless you run:
       systemctl --user enable omadive.service
 

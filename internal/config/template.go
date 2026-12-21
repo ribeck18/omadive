@@ -39,6 +39,7 @@ type setting struct {
 // keeps it in step with the Config struct.
 var settings = []setting{
 	{"provider", "Agent", `"gemini" or "openai" for direct audio and screen streaming, "openrouter" for separate speech recognition and screenshot turns.`},
+	{"max_steps", "Agent", "Maximum desktop actions per direct request or screenshot turns per OpenRouter request."},
 	{"gemini_api_key", "Direct streaming", "Prefer GEMINI_API_KEY or the keyring via omadive setup."},
 	{"openai_api_key", "Direct streaming", "Prefer OPENAI_API_KEY or the keyring via omadive setup."},
 	{"gemini_model", "Direct streaming", "Gemini Live model ID."},
@@ -60,7 +61,6 @@ smarts here: every step waits on it. Good picks (OpenRouter ids):
 	{"deep_model", "OpenRouter", "Stronger model the agent escalates to when stuck."},
 	{"reasoning", "OpenRouter", "Thinking for the fast model: none | low | medium | high. none is fastest."},
 	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: low | medium | high."},
-	{"max_steps", "OpenRouter", "Most screenshot-and-act turns per request."},
 	{"provider_sort", "OpenRouter", `OpenRouter provider routing: "latency", "throughput", "price", or "" for OpenRouter's choice.`},
 	{"provider_order", "OpenRouter", `Providers tried first (OpenRouter slugs, e.g. "amazon-bedrock", "google-vertex", "anthropic"); others are
 still used as fallbacks. [] = each model sticks to the first provider that serves it (saved in
