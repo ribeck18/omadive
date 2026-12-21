@@ -32,6 +32,7 @@ func main() {
 
 func run() error {
 	providers := flag.String("provider", "local", "comma-separated local, local-openai, gemini or openai (remote modes send grid JPEGs and incur API usage)")
+	delay := flag.Duration("local-delay", 0, "extra decision latency for local controls only, e.g. 300ms")
 	duration := flag.Duration("duration", time.Minute, "measurement window per provider")
 	fps := flag.Float64("fps", 5, "maximum screenshots per second, subject to provider limits")
 	seed := flag.Uint64("seed", uint64(rand.Uint32()), "32-bit target sequence seed")
@@ -50,6 +51,9 @@ func run() error {
 		}
 		seen[name] = true
 	}
+	if *delay < 0 || *delay > time.Second || (*delay != 0 && (seen["openai"] || seen["gemini"])) {
+		return errors.New("-local-delay accepts 0..1s for local controls only")
+	}
 	if *csv != "" {
 		if err := os.MkdirAll(*csv, 0700); err != nil {
 			return err
@@ -67,13 +71,16 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	fmt.Printf("15×15  Chromium CDP  duration %s each  seed %d  goal %.1f hits/min\n", *duration, *seed, *goal)
+	if *delay > 0 {
+		fmt.Printf("Local detector adds %s per decision\n", *delay)
+	}
 	var failures []error
 	for _, name := range names {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		rate := stream.FrameRate(name, *fps)
-		result, err := measure(ctx, name, uint32(*seed), *duration, rate)
+		result, err := measure(ctx, name, uint32(*seed), *duration, rate, *delay)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", name, err))
 			continue
@@ -95,7 +102,7 @@ func run() error {
 	return errors.Join(failures...)
 }
 
-func measure(ctx context.Context, name string, seed uint32, duration time.Duration, fps float64) (clickbench.Result, error) {
+func measure(ctx context.Context, name string, seed uint32, duration time.Duration, fps float64, delay time.Duration) (clickbench.Result, error) {
 	var empty clickbench.Result
 	opts := stream.SessionConfig{
 		SystemPrompt: "Use only the click tool. Coordinates are 0..1000 independently on each axis across the entire image, from top left.",
@@ -108,11 +115,11 @@ func measure(ctx context.Context, name string, seed uint32, duration time.Durati
 	var provider stream.Provider
 	if name == "local" || name == "local-openai" {
 		if name == "local" {
-			server := clickbench.NewDetector()
+			server := clickbench.NewDetector(delay)
 			defer server.Close()
 			provider = stream.Gemini{URL: server.URL}
 		} else {
-			server := clickbench.NewOpenAIDetector()
+			server := clickbench.NewOpenAIDetector(delay)
 			defer server.Close()
 			provider = stream.OpenAI{URL: server.URL}
 		}

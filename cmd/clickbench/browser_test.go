@@ -79,7 +79,7 @@ func TestLoopback(t *testing.T) {
 	}
 	for _, name := range []string{"local", "local-openai"} {
 		t.Run(name, func(t *testing.T) {
-			result, err := measure(t.Context(), name, 20261221, 2*time.Second, 5)
+			result, err := measure(t.Context(), name, 20261221, 2*time.Second, 5, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

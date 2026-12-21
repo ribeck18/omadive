@@ -15,6 +15,8 @@ The default is one minute at 5 FPS. The page records trusted clicks anywhere in 
 
 Both local controls use a pixel detector on the JPEG. The detector receives no DOM state, seed or target coordinates. `local` exercises Gemini's WebSocket message format on loopback. `local-openai` exercises the OpenAI format, including explicit requests for the next response. These measure the local software path. They omit remote inference, network latency and provider rate limits.
 
+Add `-local-delay 300ms` to test how much inference and network delay the loop can tolerate. The local server waits after each detection before returning a tool call. The model column includes this delay. This controlled experiment cannot predict a particular model’s speed or accuracy.
+
 ## Live providers
 
 ```sh

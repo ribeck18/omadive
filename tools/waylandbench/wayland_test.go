@@ -42,17 +42,17 @@ func TestWaylandClickSprint(t *testing.T) {
 	duration := benchmarkDuration(t)
 	hidpi := hypr.Monitor{Name: "HEADLESS-1", Width: 5120, Height: 2880, Scale: 2, Focused: true}
 	t.Run("GeminiWire", func(t *testing.T) {
-		detector := clickbench.NewDetector()
+		detector := clickbench.NewDetector(0)
 		defer detector.Close()
 		runSprint(t, duration, standard, stream.Gemini{URL: detector.URL})
 	})
 	t.Run("OpenAIWire", func(t *testing.T) {
-		detector := clickbench.NewOpenAIDetector()
+		detector := clickbench.NewOpenAIDetector(0)
 		defer detector.Close()
 		runSprint(t, duration, standard, stream.OpenAI{URL: detector.URL})
 	})
 	t.Run("HiDPI", func(t *testing.T) {
-		detector := clickbench.NewDetector()
+		detector := clickbench.NewDetector(0)
 		defer detector.Close()
 		runSprint(t, duration, hidpi, stream.Gemini{URL: detector.URL})
 	})

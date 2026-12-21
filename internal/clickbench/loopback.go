@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -15,10 +16,10 @@ import (
 // NewDetector speaks a small subset of Gemini Live on loopback. It exercises
 // real WebSocket serialization, tool parsing and dispatch without an API key.
 // Close the returned server after closing the provider session.
-func NewDetector() *httptest.Server { return newDetector(false) }
+func NewDetector(delay time.Duration) *httptest.Server { return newDetector(false, delay) }
 
 // NewOpenAIDetector exercises the explicit response.create path.
-func NewOpenAIDetector() *httptest.Server { return newDetector(true) }
+func NewOpenAIDetector(delay time.Duration) *httptest.Server { return newDetector(true, delay) }
 
 type request struct {
 	// Gemini
@@ -38,7 +39,7 @@ type request struct {
 	}
 }
 
-func newDetector(openAI bool) *httptest.Server {
+func newDetector(openAI bool, delay time.Duration) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -95,6 +96,15 @@ func newDetector(openAI bool) *httptest.Server {
 			if err != nil {
 				_ = conn.Close(websocket.StatusUnsupportedData, err.Error())
 				return
+			}
+			// Delay the decision on the server side. Capture and input still
+			// run at full speed, so any stale-frame bugs remain visible.
+			if delay > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
 			}
 			count++
 			id := strconv.Itoa(count)
