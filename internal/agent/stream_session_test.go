@@ -360,3 +360,114 @@ func TestStreamSessionResumeDoesNotReplayOrResetBudget(t *testing.T) {
 		t.Fatal(r.keys.log)
 	}
 }
+
+func TestStreamSessionCancelBeforeUICleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newStreamRig()
+		r.s.Hands.TypeText = func(ctx context.Context, _ string) error {
+			sleepCtx(ctx, time.Millisecond)
+			return ctx.Err()
+		}
+		r.s.OnStream = func(e stream.Event) {
+			if e.Kind == stream.EventToolCancel {
+				time.Sleep(time.Second)
+			}
+		}
+		r.run(t, true)
+		r.events <- call("typing", "type", `{"text":"unsent"}`)
+		r.events <- call("submit", "key", `{"combo":"Return"}`)
+		synctest.Wait()
+		r.events <- stream.Event{Kind: stream.EventToolCancel}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if len(r.keys.log) > 0 || len(r.writes) > 0 {
+			t.Fatal("work continued during UI cleanup")
+		}
+	})
+}
+
+func TestStreamSessionLateReplyEndsPendingContinuation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newStreamRig()
+		r.s.Session = explicitRig{r}
+		ended := make(chan struct{})
+		r.s.OnEvent = func(e Event) {
+			if e.Kind == "done" {
+				close(ended)
+			}
+		}
+		r.run(t, true)
+		r.events <- call("a", "click", clickArgs)
+		r.events <- stream.Event{Kind: stream.EventTurnEnd}
+		r.expect(t, "a true ok")
+		synctest.Wait()
+		r.events <- stream.Event{Kind: stream.EventReply, Text: "Finished"}
+		r.events <- stream.Event{Kind: stream.EventTurnEnd}
+		streamRead(t, ended)
+		time.Sleep(time.Second)
+		r.events <- call("late", "key", `{"combo":"ctrl+w"}`)
+		r.expect(t, "late true ERROR")
+		if !slices.Equal(r.keys.log, []string{"click1"}) {
+			t.Fatal(r.keys.log)
+		}
+	})
+}
+
+func TestStreamSessionPartialSpeechCannotResume(t *testing.T) {
+	r := newStreamRig()
+	_, done := r.run(t, false)
+	r.events <- stream.Event{Kind: stream.EventSpeechStart}
+	r.events <- stream.Event{Kind: stream.EventTranscript, Text: "send the"}
+	r.events <- stream.Event{Kind: stream.EventGoAway}
+	if err := streamRead(t, done); !errors.Is(err, io.EOF) || r.s.ResumeActive {
+		t.Fatalf("resume=%t, err=%v", r.s.ResumeActive, err)
+	}
+	r.run(t, false)
+	r.events <- stream.Event{Kind: stream.EventTranscript, Text: " message"}
+	r.events <- call("late", "key", `{"combo":"Return"}`)
+	r.expect(t, "late true ERROR")
+	if len(r.keys.log) > 0 {
+		t.Fatal(r.keys.log)
+	}
+}
+
+func TestStreamSessionMonitorChangeAndAllowlist(t *testing.T) {
+	r := newStreamRig()
+	r.s.Allow = func(a Action) bool { return a.Op == "click" }
+	r.run(t, true)
+	switched := *r.Latest()
+	switched.Monitor.X = 0
+	r.latest.Store(&switched) // new output ready locally, not sent yet
+	r.events <- call("stale", "click", clickArgs)
+	r.events <- call("key", "key", `{"combo":"Return"}`)
+	r.expect(t, "stale false ERROR", "key true ERROR")
+	if len(r.keys.log) > 0 {
+		t.Fatal(r.keys.log)
+	}
+}
+
+type failedAudioRig struct {
+	*streamRig
+	err error
+}
+
+func (r failedAudioRig) SendAudio(context.Context, []byte) error { return r.err }
+
+func TestStreamSessionTransportFailureInterruptsAction(t *testing.T) {
+	r := newStreamRig()
+	want := errors.New("lost connection")
+	r.s.Session = failedAudioRig{r, want}
+	entered := make(chan struct{})
+	r.s.Hands.TypeText = func(ctx context.Context, _ string) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	_, done := r.run(t, true)
+	r.events <- call("typing", "type", `{"text":"unsent"}`)
+	streamRead(t, entered)
+	r.audio <- AudioChunk{PCM: []byte("audio")}
+	if got := streamRead(t, done); !errors.Is(got, want) {
+		t.Fatal(got)
+	}
+}
