@@ -1,117 +1,199 @@
 # Omadive architecture
 
-Omadive is a voice-driven computer-use agent for
-Omarchy (Hyprland on Arch). You hold a key or say "Omadive", say what you want,
-and Omadive takes over the keyboard and mouse ("drive mode") until the job is done.
+The daemon owns one microphone, a virtual input device and the connection to
+the Omarchy shell. It reads Hyprland's active keybindings and filters the
+local `omarchy commands --json` catalog at startup. A simple typed request
+such as “open Spotify” can resolve locally through `agent.MatchLocal`.
 
-Speed is the product. Every design choice below exists to cut latency:
+The `provider` setting selects the control loop. New installations use
+`gemini`. Existing files without a provider retain `openrouter`.
+The [setup guide](../README.md#setup) explains how to switch.
 
-- The daemon stays resident with everything warm: the microphone stream, the
-  speech models, the uinput device, the Hyprland socket, the HTTP/2 connection
-  to OpenRouter and any Chrome DevTools sockets.
-- **It acts while you are still talking** (the live loop, `live_loop = true`,
-  below). The classic loop (`live_loop = false`) waits for the whole request,
-  then takes screenshot-and-act turns.
-- Requests stick to one provider: each model is pinned to the first provider
-  that serves it (saved in `~/.local/state/omadive/providers.json`; moved if
-  another provider serves three calls in a row), or `provider_order` when set,
-  so the prompt cache stays in one place; the static prompt prefix (rules, the
-  user's own keybind cheat sheet, the Omarchy command list) is cached.
-- Simple commands ("open spotify", "go to youtube.com") never reach the model,
-  and neither does the first clause of a longer one when it is that simple
-  ("open up Gmail in Chrome and ..." opens Gmail as soon as "and" is heard).
+## Direct streaming
 
-## The live loop
+Gemini Live and OpenAI Realtime each use one bidirectional WebSocket per
+session. The daemon starts capture while the socket connects. Audio, frames,
+tool execution and tool results run independently.
 
-```
- mic ──► Parakeet every 250 ms on the audio so far ──► "heard so far" ─┐
- screen ──► Watcher: capture when kicked (or every 500 ms) ─────────────┼──► tick: one model call
- executor ──► results of the commands that ran ─────────────────────────┘        │
-                                                                                 ▼
-                                   command lines stream back; each runs when its line ends
+```text
+pw-record ── 16 kHz mono PCM ──────────────┐
+                                           ├──► stream.Session ──► provider
+Wayland ── latest scaled frame ── JPEG ────┘          ▲                │
+                                                      │                │
+                                              tool results       provider events
+                                                      │                │
+Hyprland / uinput / wtype / CDP ◄── Hands.Exec ◄── agent.StreamSession ┘
+                                          │
+                              action and cursor events
+                                          ▼
+                                 Omarchy shell plugin
 ```
 
-- **Live transcripts** (`voice`): while push-to-talk is held, after the wake
-  word, or during an always-on phrase, the audio so far is re-transcribed every
-  250 ms (Parakeet runs at ~0.06x real time on CPU) and sent as `Partial`
-  events. The final transcript usually reuses the last partial, so it arrives
-  right when the end-of-speech silence (500 ms) is over.
-- **Sessions** (`agent.Session`) start the moment the user starts: push-to-talk
-  pressed, wake word heard, or an always-on phrase whose first words the gate
-  judges a command. A tick goes to the model when the words both of the last
-  two partials agree on grow, when the transcript becomes final, or when the
-  screen responds to the last commands.
-- **Overlapping ticks**: a tick doesn't wait for the one in flight. When the
-  stable words grow again (at least 300 ms after the last tick started), or
-  the transcript turns final, another call goes out at once, with at most two
-  in flight (the final transcript replaces the older one). The first tick to
-  write a command claims the session and the rest are cancelled, so nothing
-  runs twice. A local fast-path action cancels the ticks that don't know about
-  it.
-- **"wait" leaves no trace**: a tick that only says `wait` isn't added to the
-  conversation, so the history (and the prompt cache) stays as it was and the
-  next tick carries all the words heard since. `wait MS` only pauses between
-  two commands of one reply (at most 1 s); the loop already waits for the
-  screen to respond after each batch.
-- **No look after done**: a reply that ends with `done` on the final transcript
-  ends the session without another call to check the result.
-- **Cache warmup** only for push-to-talk and the wake word, where the session
-  starts before the words. Typed and always-on sessions start with words in
-  hand, so the first real call would race the warmup.
-- **Frames** (`screen.Watcher`): after commands run the watcher captures back
-  to back (~130 ms each at 5K) until the screen changes and settles (fine
-  128x80 thumbnail diff, skipping the glow at the edges and the animated
-  companion), instead of fixed sleeps.
-- **Commands, not JSON**: the model writes `click 640 312`, `type ...`,
-  `open mail.google.com`, ... one per line, with `wait` for "nothing to do yet"
-  and `done` at the end. Fewer tokens before the first action, and nothing to
-  hand back between ticks, so the conversation only grows (cache-friendly).
-- **Final-only actions**: while the user is still speaking, commands that could
-  commit something (Return/Enter, delete, close, ctrl+s, shell, omarchy, eval,
-  submit) are held and reported back; the model repeats them once the
-  transcript is final.
-- **One screenshot in context**: every image in a request adds ~350 ms before
-  the first token on Bedrock, cached or not, so older frames are replaced with
-  a placeholder. A request costs ~640 ms to the first token without an image
-  and ~1 s with one (measured with `TestLiveTTFT`).
-- The mouse watch (move the mouse to take over) starts at the first action, not
-  while the user is still talking.
+### Session lifetime and privacy
+
+`internal/daemon/direct.go` serializes triggers and hands the microphone tap to
+one run at a time. A replacement run waits for the old executor to finish
+before taking control. If a connection stalls and the bounded microphone
+queue fills, the daemon cancels the run to avoid executing a partial command.
+
+| Trigger | What the provider receives |
+|---|---|
+| Typed request in on-demand mode | The first frame, the text and subsequent screen changes. Microphone audio stays local. |
+| Push-to-talk or wake word | Up to 250 ms of pre-roll, live audio and images of the focused monitor. The default follow-up window lasts until 20 seconds of inactivity. |
+| Always live | Continuous audio and sampled screen changes, including between requests. The provider can detect speech even when the bar shows 0 FPS. |
+
+`follow_up_seconds = 0` disables follow-ups. In this mode releasing
+push-to-talk ends outbound mic audio while the task can continue.
+The wake-word path uses provider speech detection to find the end of the
+utterance. The daemon keeps the local PipeWire capture open between requests.
+The optional keyword spotter can recognize “stop” locally. The dispatcher
+also checks incoming transcripts for stop and cancel commands. Use the
+emergency key or physical mouse for takeback independent of transcription.
+
+`omadive live on` affects the running daemon. `always_live = true` opts into
+sharing on each start. Stop or takeback cancels active work and pauses direct
+sharing. The display of `stream_connected` and the measured `stream_fps` is
+independent of the agent's idle, listening, thinking and acting states.
+Mic silence and heartbeat images do not extend a follow-up window.
+
+When Google rotates the connection, the daemon can resume Gemini with the
+latest valid handle. A fresh connection requires new user input before acting. The daemon
+limits reconnect attempts and avoids replaying desktop commands whose
+results are uncertain. If a connection drops during push-to-talk,
+release the key and start a new request.
+
+### Capture and dispatch
+
+1. `screen.Stream` follows the focused output and publishes only the latest
+   sampled JPEG. A slow sender skips obsolete frames. The
+   [screen package](../internal/screen/stream.go) owns the change detector,
+   scaling and image encoder.
+2. The audio worker sends 25 ms PCM chunks. Push-to-talk boundaries use the
+   same queue as the samples. A short press waits for the first image before
+   completing its turn. Typed input also follows the first image.
+3. `agent.StreamSession` receives typed events and complete function calls.
+   `ParseStreamTool` validates arguments before any input is emitted. The
+   dispatcher tracks recent call IDs and pending work, rejects unsolicited
+   actions and preserves its action budget across a resumed connection.
+4. A single executor runs desktop actions in order through `agent.Hands`.
+   Pointer calls use the monitor associated with the latest sent image.
+   A changed monitor invalidates queued pointer coordinates. A failed action
+   prevents dependent actions in the same batch from running on the wrong
+   target. The default `max_steps` is 25 actions per request.
+5. A separate worker sends results. Visual actions wake the sampler. The
+   executor stays available while the provider waits for a new image.
+   New speech or cancellation can interrupt pending work and playback.
+
+The shared tools cover `click`, `drag`, `scroll`, `type`, `key`, `launch`,
+`open_url`, `omarchy`, `shell`, `browser`, `reply` and `done`. The prompt
+includes the user's live shortcut cheat sheet and allowed Omarchy routes.
+Configuration reload refreshes the instructions on an active connection.
+The catalog filters the `omarchy` tool. Shell commands and browser JavaScript
+are separate capabilities with access to the user's environment. Prompt
+instructions and speech-time action checks are limited safeguards. A click
+can still submit a form or trigger another irreversible change.
+
+### Provider protocols
+
+Both drivers in `internal/stream` use `github.com/coder/websocket`.
+`Connect` waits for setup acknowledgement. Setup uses the same validation
+path without sending mic data or screen images. The runtime maps tool
+cancellations, transcripts, text, optional spoken output and connection
+events into a common event channel.
+
+**Gemini Live** uses the v1beta `BidiGenerateContent` endpoint, minimal
+thinking, non-blocking tools, proactive video and sliding-window context
+compression. The driver sends `realtimeInput.audio` at 16 kHz and
+`realtimeInput.video` as JPEG. [Google's video limit](https://aistudio.google.com/docs/live-api/capabilities#send-video)
+caps the sampler at 1 FPS. Routine visual results can use `SILENT`
+scheduling. [Gemini 4 Live supports audio responses with transcripts](https://discuss.ai.google.dev/t/title-gemini-3-8-live-gemini-4-live-docs-say-output-text-and-audio-but-the-live-api-rejects-text-is-a-text-only-response-possible/212432).
+When `voice_reply = false`, Omadive requests concise tool replies and
+discards returned audio. The API may still generate audio.
+
+**OpenAI Realtime** uses `/v1/realtime`, bearer authentication and a
+[`session.update` configuration](https://developers.openai.com/api/docs/guides/realtime-conversations).
+The driver resamples 16 kHz PCM to 24 kHz, selects text or audio output and
+adds JPEGs as image conversation items. It keeps the newest two images and
+deletes older image items. Push-to-talk can commit a manual turn and switch
+back to server voice activity detection for follow-ups. After a visual tool
+result, the responder requests a new response once it sends a fresh frame
+or reaches the static-screen timeout. The driver coordinates pending
+function outputs to avoid overlapping responses.
+
+## OpenRouter
+
+`provider = "openrouter"` selects the HTTP/2 and server-sent events path.
+`stt_provider = "local"` loads Parakeet. With `stt_provider = "deepgram"`,
+a separate WebSocket sends speech to Deepgram and receives partial and final
+transcripts. The optional `always_on` gate sends candidate transcripts to
+an OpenRouter decision model. It runs separately from direct streaming.
+
+The daemon primes the static prompt prefix. Each model sticks to its first
+serving provider, recorded in `~/.local/state/omadive/providers.json`, unless
+`provider_order` overrides routing. The classic loop (`live_loop = false`)
+waits for the full request and then takes screenshot-and-act turns.
+
+### OpenRouter live loop
+
+`live_loop = true` is the OpenRouter default. The diagram shows local
+transcription. Deepgram supplies its own stream of partial transcripts.
+
+```text
+Parakeet partial transcripts ────┐
+screen.Watcher screenshots ──────┼──► OpenRouter request ──► streamed commands
+previous command results ────────┘                              │
+                      ▲                                        ▼
+                      └──────────────────────────────────── Hands.Exec
+```
+
+- **Speech.** The engine re-transcribes buffered audio every 250 ms during
+  push-to-talk, after the wake word or in an always-on phrase. A final
+  transcript can reuse the last partial.
+- **Request timing.** A session starts on a key press, a wake word or an
+  always-on phrase accepted by the gate. A model call starts when the last
+  two partials agree on more words, when the transcript becomes final or
+  when the screen responds. Local matches can handle the first clause of a
+  longer request while the user continues speaking.
+- **Overlap.** Up to two model calls can run concurrently. A larger stable
+  prefix can trigger a new call after 300 ms. A final transcript can
+  replace an older call immediately. The first call that writes a command
+  claims the session and cancels the others.
+- **History.** A per-request cache warmup runs for push-to-talk and the wake
+  word. History retains one screenshot and replaces older images with
+  placeholders. A response containing only `wait` stays out of the history.
+- **Execution.** The model writes one command per line, such as
+  `click 640 312` or `open mail.google.com`. During speech the executor
+  defers potentially committing commands such as Return, Delete, window
+  close, shell execution and form submission. A `wait MS` command can
+  pause between commands for up to a second. A `done` response after the
+  final transcript ends the session.
+- **Screen changes.** `screen.Watcher` samples every 500 ms and captures
+  more frequently after actions until changes settle. It uses the same
+  thumbnail comparison and companion exclusion as direct streaming. The
+  physical mouse watch starts at the first OpenRouter live action.
 
 ## Processes
 
-```
-Hyprland binds ──exec──> omadive ptt start|stop / omadive stop / omadive ask "..."
-                                │  (short-lived CLI, NDJSON over unix socket)
-                                ▼
-                    omadive daemon (long-lived, systemd --user omadive.service)
-   ┌────────────┬───────────┬──────────┬──────────┬──────────┬──────────┐
-   │ voice      │ screen    │ input    │ hypr     │ cdp      │ llm      │
-   │ pw-record  │ grim→Go   │ uinput + │ .socket  │ DevTools │ OpenRouter│
-   │ KWS+VAD+   │ downscale │ wtype    │ .socket2 │ websocket│ SSE       │
-   │ Parakeet   │ → JPEG    │          │          │          │           │
-   └────────────┴───────────┴──────────┴──────────┴──────────┴──────────┘
-                                │ events (NDJSON push)
-                                ▼
-            Omarchy shell plugin (QML): bar widget, drive-mode screen glow,
-            reply card, command bar
-```
-
-Control socket: `$XDG_RUNTIME_DIR/omadive/control.sock`, see `docs/PROTOCOL.md`.
+Hyprland executes the short-lived CLI for push-to-talk and emergency stop.
+The CLI and the QML plugin both connect to the resident daemon over a Unix
+socket at `$XDG_RUNTIME_DIR/omadive/control.sock`. The bar, reply card,
+companion and glow consume [NDJSON events](PROTOCOL.md). Each subscriber
+has its own bounded queue so a slow animation cannot block input dispatch.
 
 ## Packages and contracts
 
-Module path: `github.com/ribeck18/omadive`. Go 1.27. Keep dependencies minimal.
-Each package lives under `internal/` and must be testable on its own.
+The Go module is `github.com/ribeck18/omadive`. The examples below show
+the core contracts. See [go.mod](../go.mod) for toolchain and dependencies.
 
 ### internal/hypr — Hyprland IPC (Hyprland 0.57+, Lua config)
 
-Hyprland 0.57 uses a Lua config. Dispatchers are Lua expressions:
-`dispatch hl.dsp.cursor.move({x=700,y=500})`. Raw socket protocol: connect to
-`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`, write the
-command, read until EOF (one connection per request). `j/<cmd>` returns JSON.
+Hyprland 0.57 uses Lua dispatchers such as
+`dispatch hl.dsp.cursor.move({x=700,y=500})`. The client connects to
+`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`, writes the
+command and reads until EOF (one connection per request). `j/<cmd>` returns JSON.
 `eval <lua>` runs Lua (returns "ok"). Events arrive line by line on
 `.socket2.sock` as `EVENT>>DATA`. The global Lua table `o` (Omarchy helpers)
-is available inside `eval`: `o.bind(keys, desc, cmd, opts)` and
+provides `o.bind(keys, desc, cmd, opts)` and
 `o.bind_hold(keys, pressDesc, pressCmd, releaseDesc, releaseCmd)`.
 
 ```go
@@ -140,37 +222,74 @@ type Event struct { Name, Data string }
 
 ### internal/screen — fast screenshots
 
-`grim` alone scales slowly (5K capture + `-s 0.5` ≈ 700 ms). Capture full
-resolution PPM instead (`grim -o <monitor> -t ppm -`, ≈ 100 ms on 5120×2880),
-then box-downscale in Go across goroutines and encode JPEG.
+A direct session opens a private Wayland connection and uses
+`ext-image-copy-capture-v1` with a reusable shared-memory buffer. The capture
+loop targets 30 FPS and can wait for compositor damage. It scales images
+to fit 1280×800 by default, preserving aspect ratio. If the compositor
+explicitly stops capture, the daemon ends the session. On other failures,
+such as a missing capture protocol or unsupported pixel format, the stream
+logs a warning and falls back to `grim` PPM capture with CPU downscaling.
+The OpenRouter path also uses `grim`.
+
+The sampler reads the latest scaled frame from an atomic slot. It compares
+a 128×80 grayscale thumbnail with the last sent image. Two changed cells
+qualify, ignoring the outer glow and companion area. The JPEG still
+contains these areas. Changed frames are encoded at quality 70 by default,
+using libjpeg-turbo when available and Go's JPEG encoder otherwise.
+The optional idle heartbeat reuses the last image. An action can wake the
+sampler immediately, subject to the provider rate limit.
+
+`Shot.ToGlobalNorm` maps each axis from 0…1000 to the monitor's logical
+size and adds the output origin. The far edge clamps to the last logical
+pixel. For example, a 5120×2880 monitor at 2× scale has a 2560×1440
+logical extent. A normalized click at (500, 500) falls at (1280, 720)
+relative to the monitor's origin, regardless of the JPEG dimensions.
 
 ```go
+type Stream interface {
+    Start(context.Context) error
+    Latest() *Shot
+    Frames() <-chan *Shot
+    Kick()
+    Close() error
+}
+
 type Shot struct {
     JPEG          []byte
     Width, Height int     // image pixels sent to the model
     Monitor       hypr.Monitor
     Hash          uint64  // perceptual dHash for change detection
-    TakenAt       time.Time
+    Thumb         []byte
+    StartedAt, TakenAt time.Time
 }
 func Capture(ctx context.Context, mon hypr.Monitor, opt Options) (*Shot, error)
 type Options struct { MaxWidth, MaxHeight int /*default 1280x800*/; Quality int /*default 70*/ }
 func (s *Shot) ToGlobal(px, py float64) (x, y float64) // image px → global logical coords for hypr.MoveCursor
+func (s *Shot) ToGlobalNorm(nx, ny float64) (x, y float64)
 func (s *Shot) FromGlobal(x, y float64) (px, py float64)
 func Distance(a, b uint64) int                          // hamming distance between hashes
 ```
 
 ### internal/input — keyboard and mouse like a real user
 
-One uinput virtual device (keyboard keys + mouse buttons + wheel), created
-once at startup and kept open. The cursor is positioned through Hyprland
-(`hypr.MoveCursor`), never with relative uinput motion. Unicode text goes
-through `wtype` (Wayland virtual keyboard). Key combos go through uinput, so
-they trigger the user's own Hyprland binds.
+The daemon creates a uinput device for keyboard keys, mouse buttons and
+wheel events once at startup. It positions the pointer through Hyprland
+with `hypr.MoveCursor`. Unicode text goes through `wtype` (Wayland virtual
+keyboard). Key combos go through uinput, so they trigger the user's own
+Hyprland binds.
+
+With `fast_cursor = true`, direct control uses one Hyprland warp. The
+companion animates independently from a queued cursor event. A single
+click sends separate press and release reports without a deliberate hold.
+Multi-clicks retain a short gap for debouncing. Cancellation releases held
+buttons and modifiers. A marker under the runtime directory lets the daemon
+restore a hidden cursor after a crash.
 
 ```go
 type Device struct{}
 func Open() (*Device, error)                  // /dev/uinput; wait until the device is registered
 func (d *Device) Close() error
+func (d *Device) Commands(ctx context.Context, fast bool) Commands
 func (d *Device) Click(button Button, count int) error   // count 2 = double click
 func (d *Device) Press(button Button) error              // for drags
 func (d *Device) Release(button Button) error
@@ -185,53 +304,33 @@ type Button int // Left, Right, Middle
 
 `WatchPointers(ctx)` is how drive mode notices the user taking over. It reads
 the physical mice and touchpads (evdev nodes, found through world-readable
-sysfs; Omadive's own virtual device is skipped) and fires on a burst of real
-motion, a mouse-button press or a wheel turn. Cursor warps by Hyprland (focus
-and workspace changes, `cursor:no_warps = false`) don't show up there, so they
-never stop a task. Access comes from `70-omadive-pointers.rules` (pointer
-devices only). While a pointer can't be read, the daemon also watches the cursor
-position and forgives a jump that lands exactly on the focused window's or
-monitor's middle, which is where Hyprland warps it.
+sysfs), skips Omadive's virtual device and fires on a burst of real motion,
+a mouse-button press or a wheel turn. Hyprland cursor warps on focus and
+workspace changes produce no physical pointer events. The package grants
+access through `70-omadive-pointers.rules`. When a pointer cannot be read,
+the daemon also watches the cursor position. It ignores jumps that land near
+the center of the focused window or monitor, where Hyprland warps it.
 
 ### internal/voice — microphone, wake word, push-to-talk, speech-to-text
 
-Modeled on Superwhisper for Linux: warm microphone, CPU speech recognition
-with NVIDIA Parakeet TDT 0.6B through sherpa-onnx (official Go bindings,
-`github.com/k2-fsa/sherpa-onnx-go-linux`), a tiny streaming keyword spotter
-for the wake word "Omadive", and Silero VAD to find the end of a wake-word
-command.
+`pw-record` supplies 16 kHz mono float32 samples. Direct sessions set
+`NoLocalASR` and use a level meter, a rolling buffer and the optional local
+keyword spotter. `AudioTapWithPreRoll` delivers buffered samples before
+installing the live PCM16LE tap without a gap. The callback only queues
+audio. `AudioTap(nil)` detaches synchronously. Optional spoken replies
+play through `pw-play` at 24 kHz with interruptible, bounded buffering.
 
-```go
-type Config struct { ModelsDir string; WakeWord string /*"omadive"*/; WakeEnabled bool; Threads int; Device string }
-type Engine struct{}
-func New(cfg Config) (*Engine, error)               // loads models (slow, once)
-func (e *Engine) Start(ctx context.Context) error   // starts pw-record (16 kHz mono f32) + wake loop
-func (e *Engine) Events() <-chan Event
-func (e *Engine) BeginPTT()                          // push-to-talk pressed: start collecting audio now
-func (e *Engine) EndPTT() (string, error)            // released: transcribe collected audio
-func (e *Engine) CancelPTT()
-func (e *Engine) SetWake(enabled bool)
-func (e *Engine) Transcribe(samples []float32) (string, error)
-func EnsureModels(ctx context.Context, dir string, progress func(name string, done, total int64)) error
-func ModelsPresent(dir string) bool
-
-type Event struct {
-    Type  EventType // WakeDetected, UtteranceStart, Utterance (Text set), Level (Value 0..1), Error
-    Text  string
-    Value float64
-    Err   error
-}
-```
-
-Wake flow: keyword spotter fires → `WakeDetected` → keep recording until VAD
-reports ~700 ms of silence (max 12 s) → transcribe from slightly before the
-keyword → strip the leading wake word → `Utterance{Text}`.
+OpenRouter uses Silero voice activity detection and either NVIDIA Parakeet
+TDT through sherpa-onnx or Deepgram. After a wake word, local segmentation
+waits for about 500 ms of silence or the 12-second capture limit. The
+transcript drops the leading wake word.
 
 ### internal/cdp — Chrome DevTools Protocol
 
-Fast path for browser work when Chromium/Chrome runs with
-`--remote-debugging-port=9222`. Raw CDP over websocket, connection pool kept
-warm. All methods take a context and fail fast when no browser is listening.
+The browser tools use a WebSocket connection pool when Chromium exposes
+DevTools on `cdp_port`, default 9222. The daemon can activate tabs, query
+elements, navigate, evaluate JavaScript and send input. Without DevTools
+the agent can still use desktop shortcuts and mouse actions.
 
 ```go
 type Client struct{}
@@ -251,40 +350,48 @@ type Tab struct { ID, Title, URL, WebSocketDebuggerURL string }
 type Element struct { Index int; Role, Name, Tag, Href string; X, Y, W, H float64 /*CSS px in viewport*/ }
 ```
 
-### internal/llm — OpenRouter client (v1 provider)
+### internal/llm — OpenRouter client
 
-OpenAI-compatible Chat Completions at `https://openrouter.ai/api/v1/chat/completions`,
-streaming SSE, function tools, HTTP/2 with keepalive pings, prompt caching via
-`cache_control` on content parts. Default models: `anthropic/claude-haiku-5.5`
-(fast) and `anthropic/claude-sonnet-5.5` (escalation for hard or stuck turns).
+The client streams Chat Completions from
+`https://openrouter.ai/api/v1/chat/completions` over HTTP/2, using
+`cache_control` on prompt content. The default fast model is
+`anthropic/claude-haiku-5.5`. Difficult requests can escalate to
+`anthropic/claude-sonnet-5.5`.
 
 ### internal/agent — the drive-mode loop
 
-System prompt + the user's live keybind cheat sheet (from `hyprctl binds`, so
-custom binds are what the model learns, never Omarchy defaults) + a compact
-Omarchy command catalog (`omarchy commands --json`, sudo commands removed).
-One tool, `act`, carries a batch of actions. Executes actions as they stream.
+Both paths share `agent.Hands`, the local command matcher, shortcut cheat
+sheet and Omarchy command catalog. The direct dispatcher lives in
+[`stream_session.go`](../internal/agent/stream_session.go).
+The OpenRouter live loop parses command lines in `live.go`. The classic
+OpenRouter loop uses the batched `act` tool.
 
-### internal/daemon — wiring, state machine, event broadcast
-### internal/ipc — NDJSON protocol types, server and client
-### internal/config — `~/.config/omadive/config.toml`, API key lookup
+### internal/config — settings and credentials
 
-API key lookup order: `OPENROUTER_API_KEY` env, then the Secret Service
-(`secret-tool lookup service omadive key openrouter`), then `api_key` in the config file.
+`~/.config/omadive/config.toml` stores provider selection and settings.
+Key lookup prefers the environment, then Secret Service with service
+`omadive`, then the configuration file.
+
+| Use | Environment | Keyring key | TOML |
+|---|---|---|---|
+| Gemini | `GEMINI_API_KEY` | `gemini` | `gemini_api_key` |
+| OpenAI | `OPENAI_API_KEY` | `openai` | `openai_api_key` |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter` | `api_key` |
+| Deepgram | `DEEPGRAM_API_KEY` | `deepgram` | `deepgram_api_key` |
 
 ## Packaging
 
 `packaging/PKGBUILD` builds `/usr/bin/omadive` (cgo, links the sherpa-onnx shared
 libraries installed to `/usr/lib/omadive/`), installs `omadive.desktop`, a systemd user
-unit (not enabled: launching Omadive from the app launcher starts it), udev rules
-giving the logged-in user `/dev/uinput` and read access to pointer devices, and the Omarchy plugin under
-`/usr/share/omadive/omarchy-plugin/`. Models download on first run to
-`~/.local/share/omadive/models`.
+unit disabled by default, udev rules granting the logged-in user access to
+`/dev/uinput` and physical pointers, and the Omarchy plugin under
+`/usr/share/omadive/omarchy-plugin/`. Setup downloads selected speech models
+to `~/.local/share/omadive/models` by default.
 
 ## Hyprland binds
 
-Registered at runtime by the daemon through `eval` (nothing is written to the
-user's config), and re-registered on the `configreloaded` event:
+The daemon registers binds through `eval` at runtime and on
+`configreloaded`. The user's Hyprland files stay unchanged.
 
 | Default | Action |
 |---|---|
@@ -292,5 +399,27 @@ user's config), and re-registered on the `configreloaded` event:
 | `SUPER + CTRL + ESCAPE` | stop Omadive immediately |
 | `SUPER + ALT + J` | typed command bar |
 
-All configurable in `config.toml`. Moving, clicking or scrolling the physical
+Edit these shortcuts in `config.toml`. Moving, clicking or scrolling the physical
 mouse or touchpad during drive mode also stops Omadive (`stop_on_mouse_move`).
+
+## Verification
+
+The [click sprint](../cmd/clickbench/README.md) runs the shared WebSocket
+drivers and executor against an isolated Chromium page. Local runs use the
+JPEG alone to find the target. A separate [Wayland test](../tools/waylandbench/README.md)
+exercises native capture, including a 5K monitor, through a private compositor.
+Both tests use a local detector. The Wayland test substitutes Sway and a
+virtual pointer for the user's Hyprland session and uinput device.
+
+```sh
+go run ./cmd/clickbench -provider local,local-openai -seed 20261221
+OMADIVE_WAYLAND_BENCH=60s go test -v -count=1 ./tools/waylandbench
+```
+
+For a target that changes only after each successful click, 150 hits per
+minute allows 400 ms from one hit to the next. The 5 FPS default leaves a
+200 ms minimum spacing between JPEGs. The measured intervals include frame
+sampling and the provider's response time. Tool timings associate calls
+with the most recently sent frame because the provider does not identify
+which image informed a particular action. Actual hits and misses come from
+the page.
