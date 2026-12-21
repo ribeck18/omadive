@@ -22,6 +22,9 @@ The tooltip and popup show its recent frame rate. A still screen can drop to
 the microphone and screen with the selected provider. In on-demand mode,
 only a triggered session connects. Click **Stop** or right-click the glyph
 to cancel a session. OpenRouter keeps its **Always listening** switch.
+If a switch is unavailable, the popup shows the daemon's reason for eight
+seconds or until the next command. Enabling **Wake word** without the
+optional wake model, for example, shows how to install it.
 
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`

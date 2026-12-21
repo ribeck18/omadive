@@ -32,6 +32,10 @@ Item {
   property string transcript: ""
   property string reply: ""
   property string errorText: ""
+  // A rejected switch leaves daemon state unchanged. Keep its explanation
+  // separate so routine status pushes (e.g. FPS) cannot immediately erase it.
+  property string commandError: ""
+  property int _commandID: 0
   property string actionSummary: ""
   property int step: 0
   property real since: 0
@@ -73,8 +77,26 @@ Item {
 
   function send(request) {
     var payload = Object.assign({ v: 1 }, request)
-    var sock = oneShot.createObject(root, { line: JSON.stringify(payload) })
+    commandError = ""
+    _commandID++
+    var sock = oneShot.createObject(root, { line: JSON.stringify(payload), commandID: _commandID })
     sock.connected = true
+  }
+
+  function handleCommandReply(id, line) {
+    if (id !== _commandID) return
+    var result
+    try { result = JSON.parse(line) } catch (e) { return }
+    if (result && result.ok === false && typeof result.error === "string") {
+      commandError = result.error.slice(0, 512)
+      dismissError.restart()
+    }
+  }
+
+  Timer {
+    id: dismissError
+    interval: 8000
+    onTriggered: root.commandError = ""
   }
 
   function stop() { send({ cmd: "stop" }) }
@@ -168,6 +190,8 @@ Item {
         root.connected = true
       } else {
         root.connected = false
+        root._commandID++
+        root.commandError = ""
         root.provider = ""
         root.alwaysLive = false
         root.streamConnected = false
@@ -202,9 +226,11 @@ Item {
     Socket {
       id: shot
       property string line: ""
+      property int commandID
       path: root.socketPath
       parser: SplitParser {
         onRead: function(data) {
+          root.handleCommandReply(shot.commandID, data)
           shot.connected = false
           shot.destroy(50)
         }

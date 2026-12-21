@@ -67,6 +67,7 @@ BarWidget {
   }
 
   readonly property string stateLabel: strings.t("state." + liveState, strings.t("state.error"))
+  readonly property string popupError: omadive.commandError || (liveState === "error" ? omadive.errorText.slice(0, 512) : "")
   // Never put arbitrary IPC strings in the shared tooltip.
   readonly property string providerName: {
     switch (omadive.provider) {
@@ -107,7 +108,7 @@ BarWidget {
     bar: root.bar
     text: root.glyph
     foreground: root.glyphColor
-    active: root.liveState === "error"
+    active: root.liveState === "error" || root.popupError !== ""
     tooltipText: !root.online ? strings.t("tooltip.offline")
       : root.direct ? strings.t("tooltip.stream").arg(root.stateLabel).arg(root.streamLabel)
       : strings.t("tooltip.base").arg(root.stateLabel)
@@ -233,12 +234,12 @@ BarWidget {
 
           Text {
             textFormat: Text.PlainText
-            visible: root.liveState === "error" && text !== ""
+            visible: text !== ""
             width: parent.width
             wrapMode: Text.Wrap
             maximumLineCount: 3
             elide: Text.ElideRight
-            text: root.omadive.errorText.slice(0, 512)
+            text: root.popupError
             color: Commons.Color.urgent
             font.family: Style.font.family
             font.pixelSize: Style.font.body

@@ -16,7 +16,7 @@ import Quickshell
 ShellRoot {
   id: root
   property var widget
-  property int step: 0
+  property int step: -1
   Item { id: host }
   Timer {
     interval: 50
@@ -33,11 +33,20 @@ ShellRoot {
       if (!client.connected || client.provider !== "gemini") return
       if (!widget.direct || widget.streamLabel.indexOf("Gemini") < 0)
         throw new Error("missing direct provider label")
-      if (root.step === 0 || root.step === 2) {
+      if (root.step === -1) {
+        client.setWake(true)
+      } else if (root.step === 0 || root.step === 2) {
         if (client.streamConnected || client.alwaysLive || client.streamFPS !== 0) return
+        if (root.step === 0) {
+          if (!widget.popupError) return
+          client.applyStatus({provider: "gemini", state: "idle", error: ""})
+          if (client.wake || widget.popupError.indexOf("omadive setup") < 0)
+            throw new Error("missing rejected wake explanation")
+        }
         client.setLive(true)
       } else if (root.step === 1 || root.step === 3) {
         if (!client.streamConnected || !client.alwaysLive || client.streamFPS !== 4.5) return
+        if (widget.popupError) throw new Error("stale command rejection")
         if (widget.streamLabel.indexOf("FPS") < 0) throw new Error("missing send rate")
         if (root.step === 1) client.setLive(false)
         else client.stop()
@@ -72,7 +81,7 @@ with tempfile.TemporaryDirectory() as tmp:
                QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                QT_QPA_PLATFORMTHEME="", QT_STYLE_OVERRIDE="", XDG_RUNTIME_DIR=tmp)
     with subprocess.Popen([sys.executable, plugin / "tools/fake-daemon.py",
-                           "--provider", "gemini", "--no-loop"], env=env) as daemon:
+                           "--provider", "gemini", "--no-loop", "--no-wake-model"], env=env) as daemon:
         try:
             result = subprocess.run(["timeout", "10", "quickshell", "-p", work, "--no-color"],
                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

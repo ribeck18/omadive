@@ -25,6 +25,7 @@ parser.add_argument("--socket", default=os.environ.get("OMADIVE_SOCKET", ""))
 parser.add_argument("--state", default="", help="hold this state instead of looping")
 parser.add_argument("--no-loop", action="store_true")
 parser.add_argument("--provider", default="openrouter", choices=("openrouter", "gemini", "openai"))
+parser.add_argument("--no-wake-model", action="store_true", help="reject wake word activation")
 parser.add_argument("--screen", default="2560x1440+0+0")
 parser.add_argument("--character", default="pill")
 parser.add_argument("--palette", default="aurora")
@@ -43,7 +44,7 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 lock = threading.Lock()
 subscribers = []
 models = {"openrouter": "anthropic/claude-haiku-5.5", "gemini": "gemini-4-live", "openai": "gpt-realtime"}
-status = {"state": "idle", "wake": True, "ready": True, "model": models[args.provider],
+status = {"state": "idle", "wake": not args.no_wake_model, "ready": True, "model": models[args.provider],
           "provider": args.provider, "always_live": False, "stream_connected": False, "stream_fps": 0,
           "transcript": "", "reply": "", "error": "", "step": 0, "since": int(time.time() * 1000),
           "always_on": args.provider == "openrouter", "hearing": False,
@@ -121,7 +122,11 @@ class Handler(socketserver.StreamRequestHandler):
                 set_state("idle", always_live=enabled)
                 self.reply({"ok": True, "wake": enabled})
             elif cmd == "wake":
-                status["wake"] = bool(req["enabled"]) if "enabled" in req else not status["wake"]
+                enabled = bool(req.get("enabled", not status["wake"]))
+                if enabled and args.no_wake_model:
+                    self.reply({"ok": False, "error": "install the optional wake model with omadive setup"})
+                    return
+                status["wake"] = enabled
                 broadcast({"type": "status", "status": dict(status)})
                 self.reply({"ok": True, "wake": status["wake"]})
             elif cmd == "always_on":
