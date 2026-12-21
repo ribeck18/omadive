@@ -298,7 +298,9 @@ type rawFrame struct {
 var scaledImages sync.Pool
 
 func frameImage(w, h int) *image.RGBA {
-	if img, ok := scaledImages.Get().(*image.RGBA); ok && img.Rect.Dx() == w && img.Rect.Dy() == h {
+	if img, ok := scaledImages.Get().(*image.RGBA); ok && len(img.Pix) == w*h*4 {
+		// Portrait rotations exchange width and height without changing size.
+		img.Rect, img.Stride = image.Rect(0, 0, w, h), w*4
 		return img
 	}
 	return image.NewRGBA(image.Rect(0, 0, w, h))

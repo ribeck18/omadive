@@ -28,7 +28,7 @@ type wayland struct {
 
 	shm, sourceManager, captureManager, output uint32
 	session, buffer                            uint32
-	width, height, format                      uint32
+	width, height, format, transform           uint32
 	pixels                                     []byte
 	presented                                  time.Time
 }
@@ -282,9 +282,10 @@ func (w *wayland) copyFrame(first bool) error {
 		}
 		switch e.op {
 		case 0: // transform
-			if len(e.args) != 4 || wire.Uint32(e.args) != 0 {
-				return errors.New("capture requires output transformation")
+			if len(e.args) != 4 || wire.Uint32(e.args) > 7 {
+				return errors.New("invalid capture transform")
 			}
+			w.transform = wire.Uint32(e.args)
 		case 2: // presentation_time, on the compositor's monotonic clock
 			w.presented = presentationTime(e.args)
 		case 3: // ready
@@ -348,7 +349,6 @@ func captureWayland(ctx context.Context, o *output) error {
 		return err
 	}
 	width, height := int(w.width), int(w.height)
-	ow, oh := TargetSize(width, height, o.opts.Options)
 	startup := time.Since(begin)
 	for first := true; ctx.Err() == nil; first = false {
 		started := time.Now()
@@ -365,11 +365,10 @@ func captureWayland(ctx context.Context, o *output) error {
 		if taken.IsZero() {
 			taken = ready
 		}
-		img := frameImage(ow, oh)
-		scalePixels(w.pixels, width, height, w.format, img)
+		img := w.scaledImage(o.opts.Options)
 		o.offer(&rawFrame{img: img, Shot: Shot{
 			// Waiting for damage is idle time, not frame processing time.
-			Width: ow, Height: oh, Monitor: o.mon, StartedAt: taken, TakenAt: taken,
+			Width: img.Rect.Dx(), Height: img.Rect.Dy(), Monitor: o.mon, StartedAt: taken, TakenAt: taken,
 			Timing: Timing{Spawn: startup, Read: ready.Sub(taken), Scale: time.Since(ready), SrcSize: [2]int{width, height}},
 		}})
 		startup = 0

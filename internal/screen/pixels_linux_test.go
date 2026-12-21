@@ -85,3 +85,28 @@ func TestScalePixelsAgainstReference(t *testing.T) {
 		}
 	}
 }
+
+func TestScaleOutputTransforms(t *testing.T) {
+	// Each buffer is the same 4x2 pattern transformed by wl_output.
+	for transform, pattern := range []string{
+		"12345678", "48372615", "87654321", "51627384",
+		"43218765", "15263748", "56781234", "84736251",
+	} {
+		w := wayland{width: 4, height: 2, transform: uint32(transform)}
+		if transform&1 != 0 {
+			w.width, w.height = w.height, w.width
+		}
+		for _, v := range pattern {
+			w.pixels = append(w.pixels, 0, 0, byte(v), 255)
+		}
+		dst := w.scaledImage(Options{MaxWidth: 4, MaxHeight: 2})
+		if dst.Rect != image.Rect(0, 0, 4, 2) {
+			t.Fatalf("transform %d produced wrong bounds %s", transform, dst.Rect)
+		}
+		for i, v := range "12345678" {
+			if dst.Pix[i*4] != byte(v) {
+				t.Fatalf("transform %d: incorrect pixel %d", transform, i)
+			}
+		}
+	}
+}

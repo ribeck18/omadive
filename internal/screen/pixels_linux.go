@@ -28,6 +28,49 @@ func validFormat(format uint32) bool {
 	return ok
 }
 
+// Fit in logical orientation, then shrink before rotating to avoid a second
+// full-resolution buffer. Use the frame's own wl_output.transform because
+// some compositors already rotate the image before sending it.
+func (w *wayland) scaledImage(opts Options) *image.RGBA {
+	width, height := int(w.width), int(w.height)
+	ow, oh := TargetSize(width, height, opts)
+	if w.transform&1 != 0 {
+		oh, ow = TargetSize(height, width, opts)
+	}
+	img := frameImage(ow, oh)
+	scalePixels(w.pixels, width, height, w.format, img)
+	if w.transform == 0 {
+		return img
+	}
+
+	// Walk the source in the inverse direction of the buffer transform.
+	dx, dy := 4, img.Stride
+	if w.transform&1 != 0 {
+		ow, oh, dx, dy = oh, ow, dy, dx
+	}
+	switch w.transform {
+	case 1, 4:
+		dx = -dx
+	case 2, 7:
+		dx, dy = -dx, -dy
+	case 3, 6:
+		dy = -dy
+	}
+	dst := frameImage(ow, oh)
+	start := -min(0, dx)*(ow-1) - min(0, dy)*(oh-1)
+	for y := range oh {
+		i := start + y*dy
+		row := dst.Pix[y*dst.Stride : (y+1)*dst.Stride]
+		for len(row) >= 4 {
+			copy(row[:4], img.Pix[i:i+4])
+			i += dx
+			row = row[4:]
+		}
+	}
+	scaledImages.Put(img)
+	return dst
+}
+
 // Fuse format conversion with box filtering. Read directly from wl_shm and
 // keep only the small destination image after the compositor reuses the buffer.
 func scalePixels(src []byte, w, h int, format uint32, dst *image.RGBA) {
