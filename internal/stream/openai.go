@@ -1,0 +1,480 @@
+package stream
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// OpenAI connects to the GA Realtime WebSocket API.
+type OpenAI struct {
+	URL string // optional endpoint override for tests
+}
+
+func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error) {
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	if cfg.APIKey == "" {
+		return nil, errors.New("missing OpenAI API key")
+	}
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	if cfg.Model == "" {
+		cfg.Model = "gpt-realtime"
+	}
+	if p.URL == "" {
+		p.URL = "wss://api.openai.com/v1/realtime"
+	}
+	u, err := url.Parse(p.URL)
+	if err != nil {
+		return nil, errors.New("invalid OpenAI endpoint")
+	}
+	q := u.Query()
+	q.Set("model", cfg.Model)
+	u.RawQuery = q.Encode()
+	conn, err := dial(ctx, u.String(), http.Header{"Authorization": {"Bearer " + cfg.APIKey}})
+	if err != nil {
+		return nil, err
+	}
+	s := &openAISession{socket: conn, manual: cfg.ManualPTT, voice: cfg.VoiceReply}
+	setup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := s.configure(setup, cfg); err != nil {
+		s.Close()
+		return nil, redactKey(err, cfg.APIKey)
+	}
+	s.run(s.handle)
+	return s, nil
+}
+
+type openAISession struct {
+	*socket
+	voice bool
+
+	frameMu sync.Mutex
+	frame   uint64
+
+	// Serialize PTT boundaries with the audio pump, independently of JPEGs.
+	audioMu sync.Mutex
+	manual  bool
+	pcm     pcm24
+	buffer  int // uncommitted PTT bytes at 24 kHz
+
+	// Only one response can write to the conversation at a time. Mark it
+	// active at request time, before the server's response.created arrives.
+	mu          sync.Mutex
+	active      bool
+	interrupted bool
+	queued      bool            // new input waiting for a cancelled response to finish
+	pending     map[string]bool // non-nil until the last tool result is consumed
+	lastID      string
+}
+
+func openAITurnDetection(manual bool) any {
+	if manual {
+		return nil
+	}
+	return map[string]any{
+		"type": "server_vad", "create_response": true,
+		"interrupt_response": true, "silence_duration_ms": 300,
+	}
+}
+
+func (s *openAISession) configure(ctx context.Context, cfg SessionConfig) error {
+	type function struct {
+		Type string `json:"type"`
+		ToolDecl
+	}
+	tools := make([]function, len(cfg.Tools))
+	for i, tool := range cfg.Tools {
+		tools[i] = function{"function", tool}
+	}
+	format := map[string]any{"type": "audio/pcm", "rate": 24000}
+	audio := map[string]any{
+		"input": map[string]any{
+			"format": format, "turn_detection": openAITurnDetection(cfg.ManualPTT),
+			"transcription": map[string]string{"model": "gpt-transcribe"},
+		},
+	}
+	modality := "text"
+	if cfg.VoiceReply {
+		modality = "audio" // includes a text transcript
+		audio["output"] = map[string]any{"format": format}
+	}
+	session := map[string]any{
+		"type": "realtime", "instructions": cfg.SystemPrompt, "tools": tools,
+		"audio": audio, "output_modalities": []string{modality},
+	}
+	// Earlier Realtime models reject reasoning settings.
+	if cfg.Model == "gpt-realtime-2" || strings.HasPrefix(cfg.Model, "gpt-realtime-2.") || strings.HasPrefix(cfg.Model, "gpt-realtime-2-") {
+		if cfg.Thinking == "" {
+			cfg.Thinking = "minimal"
+		}
+		session["reasoning"] = map[string]string{"effort": cfg.Thinking}
+	}
+	if err := s.send(ctx, map[string]any{"type": "session.update", "session": session}); err != nil {
+		return err
+	}
+	// session.created only acknowledges the socket, not our configuration.
+	for {
+		b, err := s.read(ctx)
+		if err != nil {
+			return err
+		}
+		var e openAIEvent
+		if err := json.Unmarshal(b, &e); err != nil {
+			return err
+		}
+		switch e.Type {
+		case "session.updated":
+			return nil
+		case "error":
+			return e.Error
+		}
+	}
+}
+
+func (s *openAISession) UpdateContext(ctx context.Context, prompt string) error {
+	return s.send(ctx, map[string]any{
+		"type":    "session.update",
+		"session": map[string]string{"type": "realtime", "instructions": prompt},
+	})
+}
+
+func (s *openAISession) setManual(ctx context.Context, manual bool) error {
+	if manual == s.manual {
+		return nil
+	}
+	err := s.send(ctx, map[string]any{
+		"type": "session.update",
+		"session": map[string]any{
+			"type":  "realtime",
+			"audio": map[string]any{"input": map[string]any{"turn_detection": openAITurnDetection(manual)}},
+		},
+	})
+	if err == nil {
+		s.manual = manual
+	}
+	return err
+}
+
+func (s *openAISession) StartTurn(ctx context.Context) error {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.interrupt(ctx); err != nil {
+		return err
+	}
+	if err := s.setManual(ctx, true); err != nil {
+		return err
+	}
+	s.pcm, s.buffer = pcm24{}, 0
+	return s.send(ctx, map[string]string{"type": "input_audio_buffer.clear"})
+}
+
+func (s *openAISession) EndTurn(ctx context.Context) error {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	if !s.manual {
+		return nil
+	}
+	// A very short tap can end before Realtime has its minimum 100 ms.
+	if s.buffer > 0 {
+		if pad := 2400*2 - s.buffer; pad > 0 {
+			if err := s.appendPCM(ctx, make([]byte, pad)); err != nil {
+				return err
+			}
+		}
+		if err := s.send(ctx, map[string]string{"type": "input_audio_buffer.commit"}); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		err := s.request(ctx)
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	// Hands-free follow-ups use server VAD until the next press.
+	return s.setManual(ctx, false)
+}
+
+func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
+	if len(pcm)%2 != 0 {
+		return errors.New("incomplete PCM16 sample")
+	}
+	if len(pcm) == 0 {
+		return nil
+	}
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	data := s.pcm.resample(pcm)
+	if s.manual {
+		s.buffer += len(data)
+	}
+	return s.appendPCM(ctx, data)
+}
+
+func (s *openAISession) appendPCM(ctx context.Context, data []byte) error {
+	// encoding/json encodes []byte as base64 directly.
+	return s.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": data})
+}
+
+// pcm24 linearly interpolates 16 kHz PCM at a ratio of 3:2. Carry both
+// phase and the last sample across packets, including odd sample counts.
+type pcm24 struct {
+	prev int32
+	odd  bool
+	init bool
+}
+
+func (p *pcm24) resample(src []byte) []byte {
+	dst := make([]byte, 0, len(src)/2*3+1)
+	for len(src) > 0 {
+		v := int32(int16(binary.LittleEndian.Uint16(src)))
+		src = src[2:]
+		if !p.init {
+			p.prev, p.init = v, true
+		}
+		if p.odd {
+			dst = binary.LittleEndian.AppendUint16(dst, uint16((2*p.prev+v)/3))
+			dst = binary.LittleEndian.AppendUint16(dst, uint16(v))
+		} else {
+			dst = binary.LittleEndian.AppendUint16(dst, uint16((p.prev+2*v)/3))
+		}
+		p.prev, p.odd = v, !p.odd
+	}
+	return dst
+}
+
+func (s *openAISession) item(ctx context.Context, item map[string]any) error {
+	return s.send(ctx, map[string]any{"type": "conversation.item.create", "item": item})
+}
+
+func (s *openAISession) SendFrame(ctx context.Context, jpeg []byte) error {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	frameID := func(n uint64) string { return "omadive_" + strconv.FormatUint(n, 10) }
+	next := s.frame + 1
+	if err := s.item(ctx, map[string]any{
+		"type": "message", "role": "user", "id": frameID(next),
+		"content": []map[string]string{{
+			"type": "input_image", "image_url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpeg),
+		}},
+	}); err != nil {
+		return err
+	}
+	s.frame = next
+	// Client-assigned IDs let us evict old images without waiting for an
+	// acknowledgement or accidentally removing a text or audio message.
+	const keep = 2
+	if s.frame > keep {
+		return s.send(ctx, map[string]string{"type": "conversation.item.delete", "item_id": frameID(s.frame - keep)})
+	}
+	return nil
+}
+
+// interrupt and request run under mu. Do not start a replacement response
+// until the server has sent response.done for the previous one.
+func (s *openAISession) interrupt(ctx context.Context) error {
+	s.pending, s.queued = nil, false
+	if !s.active || s.interrupted {
+		return nil
+	}
+	s.interrupted = true
+	return s.send(ctx, map[string]string{"type": "response.cancel"})
+}
+
+func (s *openAISession) request(ctx context.Context) error {
+	if s.active {
+		s.queued = true
+		return nil
+	}
+	if err := s.send(ctx, map[string]string{"type": "response.create"}); err != nil {
+		return err
+	}
+	s.active, s.queued, s.pending = true, false, nil
+	return nil
+}
+
+func (s *openAISession) SendText(ctx context.Context, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.interrupt(ctx); err != nil {
+		return err
+	}
+	if err := s.item(ctx, map[string]any{
+		"type": "message", "role": "user",
+		"content": []map[string]string{{"type": "input_text", "text": text}},
+	}); err != nil {
+		return err
+	}
+	return s.request(ctx)
+}
+
+func (s *openAISession) SendToolResult(ctx context.Context, id, name, result string, silent bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.pending[id] {
+		return nil // already answered or superseded by new input
+	}
+	if err := s.item(ctx, map[string]any{
+		"type": "function_call_output", "call_id": id, "output": result,
+	}); err != nil {
+		return err
+	}
+	delete(s.pending, id)
+	if !silent && len(s.pending) == 0 {
+		return s.request(ctx)
+	}
+	return nil
+}
+
+// Continue requests one model turn for the entire tool batch, once the
+// executor has supplied both the results and a fresh view of the screen.
+func (s *openAISession) Continue(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil || len(s.pending) != 0 {
+		return nil
+	}
+	return s.request(ctx)
+}
+
+type openAIError struct {
+	Code, Message string
+}
+
+func (e openAIError) Error() string {
+	return fmt.Sprintf("OpenAI Realtime %s: %s", e.Code, e.Message)
+}
+
+type openAIEvent struct {
+	Type, Delta, Transcript string
+	ItemID                  string `json:"item_id"`
+	Error                   openAIError
+	Response                struct {
+		ID, Status string
+		Details    struct {
+			Error  openAIError
+			Reason string
+		} `json:"status_details"`
+		Output []struct {
+			Type, Status, Arguments, Name string
+			CallID                        string `json:"call_id"`
+		}
+	}
+}
+
+func (s *openAISession) handle(b []byte) error {
+	var e openAIEvent
+	if err := json.Unmarshal(b, &e); err != nil {
+		return err
+	}
+	switch e.Type {
+	case "error", "conversation.item.input_audio_transcription.failed":
+		// A cancel can cross response.done on the wire.
+		if e.Error.Code != "response_cancel_not_active" {
+			return e.Error
+		}
+	case "input_audio_buffer.speech_started":
+		s.mu.Lock()
+		s.interrupted = s.active // server VAD cancels generation
+		s.pending, s.queued = nil, false
+		s.mu.Unlock()
+		s.emit(Event{Kind: EventSpeechStart, ID: e.ItemID})
+	case "input_audio_buffer.committed":
+		// Both server VAD and manual PTT commit an item before generation.
+		// Its transcript is asynchronous and may arrive after the tool calls.
+		s.emit(Event{Kind: EventSpeechEnd, ID: e.ItemID})
+	case "conversation.item.input_audio_transcription.delta":
+		s.emit(Event{Kind: EventTranscript, ID: e.ItemID, Text: e.Delta})
+	case "conversation.item.input_audio_transcription.completed":
+		s.emit(Event{Kind: EventTranscript, ID: e.ItemID, Text: e.Transcript, Final: true})
+	case "response.created":
+		s.mu.Lock()
+		s.active = true
+		s.mu.Unlock()
+	case "response.output_audio.delta", "response.output_audio_transcript.delta", "response.output_text.delta":
+		s.mu.Lock()
+		interrupted := s.interrupted
+		s.mu.Unlock()
+		if interrupted {
+			return nil
+		}
+		if e.Type != "response.output_audio.delta" {
+			s.emit(Event{Kind: EventReply, Text: e.Delta})
+		} else if s.voice {
+			pcm, err := base64.StdEncoding.DecodeString(e.Delta)
+			if err != nil {
+				return err
+			}
+			s.emit(Event{Kind: EventAudioOut, Audio: pcm})
+		}
+	case "response.done":
+		return s.finish(e)
+	}
+	return nil
+}
+
+// Even response.function_call_arguments.done and response.output_item.done
+// are sent on cancellation. Only a completed response authorizes its tools.
+// Register the full batch before exposing any call to the fast executor.
+func (s *openAISession) finish(e openAIEvent) error {
+	r := e.Response
+	s.mu.Lock()
+	if r.ID != "" && s.lastID == r.ID {
+		s.mu.Unlock()
+		return nil
+	}
+	s.lastID, s.active = r.ID, false
+	if s.interrupted || s.queued {
+		s.interrupted = false
+		defer s.mu.Unlock()
+		if s.queued {
+			return s.request(s.ctx)
+		}
+		return nil
+	}
+	var calls []Event
+	s.pending = nil
+	if r.Status == "completed" {
+		for _, item := range r.Output {
+			if item.Type != "function_call" || item.Status != "" && item.Status != "completed" {
+				continue
+			}
+			if item.CallID == "" || item.Name == "" || s.pending[item.CallID] {
+				s.mu.Unlock()
+				return errors.New("invalid OpenAI tool call identity")
+			}
+			if s.pending == nil {
+				s.pending = make(map[string]bool)
+			}
+			s.pending[item.CallID] = true
+			calls = append(calls, Event{Kind: EventToolCall, ID: item.CallID, Name: item.Name, Args: json.RawMessage(item.Arguments)})
+		}
+	}
+	s.mu.Unlock()
+	switch r.Status {
+	case "completed":
+		for _, call := range calls {
+			s.emit(call)
+		}
+	case "cancelled":
+		s.emit(Event{Kind: EventToolCancel})
+	case "failed":
+		return r.Details.Error
+	default:
+		return fmt.Errorf("OpenAI response %s: %s", r.Status, r.Details.Reason)
+	}
+	s.emit(Event{Kind: EventTurnEnd})
+	return nil
+}
