@@ -21,6 +21,7 @@ type desktopRequest struct {
 	cancel             context.CancelFunc
 	progress           []Action
 	lastInstruction    string
+	lastRevision       uint64
 	failures           int
 	lastVisual         time.Time
 	clicks             clickHistory
@@ -209,7 +210,12 @@ func actionIdentity(a Action) string {
 		if u.Path == "/" {
 			u.Path = ""
 		}
-		return a.Op + " " + u.String()
+		// URL loaders are interchangeable once the browser is in focus.
+		// A request for a fresh window is distinct even at the same URL.
+		if a.Op == "browser_new_window" {
+			return "new window " + u.String()
+		}
+		return "navigate " + u.String()
 	case "launch":
 		return "app " + normalize(a.App)
 	case "type":
@@ -225,8 +231,8 @@ func actionIdentity(a Action) string {
 // Suppress an immediate retry of a side effect on the identical live
 // instruction. Allow a new request to repeat it and allow sequences of
 // navigation keys (e.g. Tab) that intentionally repeat.
-func (d *desktopRequest) repeatedLive(a Action, text string) bool {
-	if len(d.progress) == 0 || d.lastInstruction != text {
+func (d *desktopRequest) repeatedLive(a Action, text string, revision uint64) bool {
+	if len(d.progress) == 0 || d.lastInstruction != text || d.lastRevision == revision {
 		return false
 	}
 	switch a.Op {
@@ -253,6 +259,11 @@ func (d *desktopRequest) alreadyPerformed(a Action) bool {
 		return false
 	}
 	for _, done := range d.progress {
+		if done.Op == "browser_new_window" && (a.Op == "open_url" || a.Op == "browser_navigate") {
+			// The URL was loaded as part of the launch. Reloading it
+			// would discard any edits made during the same utterance.
+			done.Op = "browser_navigate"
+		}
 		if key == actionIdentity(done) {
 			return true
 		}

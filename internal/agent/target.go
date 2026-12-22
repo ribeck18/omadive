@@ -95,6 +95,9 @@ func (r *streamRun) groundedClick(j *streamJob) (out string, err error) {
 	}
 	// Retry read-only lookups only while waiting for a recent UI change.
 	for {
+		if j.superseded() {
+			return "", errors.New("instruction changed during target lookup")
+		}
 		out, err = r.clickOnce(j)
 		deadline := j.request.lastVisual.Add(2200 * time.Millisecond)
 		if j.early && navigationAction(j.request.navigation) && !j.request.handoffPending.Load() {
@@ -215,6 +218,9 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		return "", errors.New("icon verification unavailable")
 	}
 	current := func() bool {
+		if j.superseded() {
+			return false
+		}
 		if w != nil {
 			now, err := r.window()
 			if err != nil || now.Address != w.Address || now.PID != w.PID || now.At != w.At || now.Size != w.Size ||

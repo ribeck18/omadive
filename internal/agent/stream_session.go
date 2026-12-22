@@ -79,7 +79,7 @@ type streamBatch struct {
 type streamJob struct {
 	batch                      *streamBatch
 	request                    *desktopRequest
-	early                      bool
+	early, replayed            bool
 	revision                   uint64
 	pressPossible              bool
 	finalize, instruction      string
@@ -521,6 +521,10 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 	return j
 }
 
+func (j *streamJob) superseded() bool {
+	return j.early && j.revision != 0 && j.revision <= j.request.invalidLive.Load()
+}
+
 func (r *streamRun) execute(ctx context.Context) error {
 	for {
 		select {
@@ -536,7 +540,7 @@ func (r *streamRun) execute(ctx context.Context) error {
 				continue
 			}
 			if j.ctx.Err() == nil {
-				if j.early && j.revision <= j.request.invalidLive.Load() {
+				if j.superseded() {
 					j.timing.Err = errors.New("speech changed or transcription interrupted. Use the latest instruction")
 					j.terminal = true
 				}
@@ -598,9 +602,9 @@ func (r *streamRun) perform(j *streamJob) {
 			r.emit(Event{Kind: "reply", Text: say})
 		}
 		j.result = "ok"
-	} else if t.Err == nil && ((j.early && j.request.repeatedLive(a, j.instruction)) || (!j.early && j.request.alreadyPerformed(a))) {
+	} else if t.Err == nil && ((j.early && j.request.repeatedLive(a, j.instruction, j.revision)) || (!j.early && j.request.alreadyPerformed(a))) {
 		j.result = "Already performed during this utterance. Continue from the current screen. Do not repeat."
-		j.terminal = j.early
+		j.replayed = true
 	} else if t.Err == nil {
 		r.emit(Event{Kind: "state", State: "acting", Step: j.step})
 		ev := Event{Kind: "action", Op: a.Op, Summary: a.Summary()}
@@ -649,8 +653,8 @@ func (r *streamRun) perform(j *streamJob) {
 	if j.early && !j.complete {
 		if t.Err != nil {
 			j.request.failures++
-		} else if !j.terminal {
-			j.request.lastInstruction = j.instruction
+		} else if !j.replayed {
+			j.request.lastInstruction, j.request.lastRevision = j.instruction, j.revision
 			j.request.progress = append(j.request.progress, a)
 		}
 	}
@@ -699,7 +703,7 @@ func (r *streamRun) respond(ctx context.Context) error {
 				r.finished <- wait
 				wait, fallback, cancelled = nil, nil, nil
 			}
-			if (!explicit && !j.early) || j.terminal || j.more {
+			if !j.early && (!explicit || j.terminal) || j.more {
 				if !j.early && j.complete && j.ctx.Err() == nil {
 					r.emit(Event{Kind: "done"})
 				}

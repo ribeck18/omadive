@@ -409,10 +409,48 @@ func TestSameLiveSubmissionIsNotReplayedOnUnchangedWords(t *testing.T) {
 		if got := streamRead(t, r.writes); !strings.HasPrefix(got, "retry true Already performed") {
 			t.Fatal(got)
 		}
+		// The result feeds back into the same conversation even when a
+		// replay was suppressed and speech has not changed.
+		req = r.expectRequest(t, words)
+		r.respond(req, call("yield", "done", `{}`))
+		r.expect(t, "yield true ok")
 		words += " and repeat it once"
 		r.partial(words)
 		req = r.expectRequest(t, words)
 		r.respond(req, submit("intentional"))
 		r.expect(t, "typed search\n", "intentional true ok")
 	})
+}
+
+func TestOrderedKeyRepetitionWithinOneLiveBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newSpeechRig()
+		r.run(t, false)
+		r.start(t)
+		r.partial("Insert two blank lines")
+		req := r.expectRequest(t, "Insert two blank lines")
+		r.respond(req, call("first", "key", `{"combo":"Return"}`), call("second", "key", `{"combo":"Return"}`), call("listen", "done", `{}`))
+		r.expect(t, "first true ok", "second true ok", "listen true ok")
+		if !slices.Equal(r.keys.log, []string{"combo Return", "combo Return"}) {
+			t.Fatal(r.keys.log)
+		}
+		r.release(t, "voice", 1)
+		synctest.Wait()
+		if len(r.writes) != 0 {
+			t.Fatal("final response requested before the new screen was available")
+		}
+		r.expect(t, "final voice [2 live actions succeeded, 0 failed. See preceding calls and results.]")
+	})
+}
+
+func TestAudioContinuationKeepsEditsWhenURLWasPartOfNewWindow(t *testing.T) {
+	d := desktopRequest{progress: []Action{{Op: "browser_new_window", URL: "example.org"}, {Op: "type", Text: "an edit"}}}
+	for _, op := range []string{"browser_navigate", "open_url"} {
+		if !d.alreadyPerformed(Action{Op: op, URL: "https://example.org/"}) {
+			t.Errorf("%s would reload a completed destination", op)
+		}
+		if d.alreadyPerformed(Action{Op: op, URL: "https://example.org/next"}) {
+			t.Errorf("%s blocked a different page", op)
+		}
+	}
 }
