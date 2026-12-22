@@ -80,8 +80,9 @@ type streamJob struct {
 	batch                      *streamBatch
 	request                    *desktopRequest
 	early                      bool
+	revision                   uint64
 	pressPossible              bool
-	finalize                   string
+	finalize, instruction      string
 	ctx                        context.Context
 	timing                     StreamTiming
 	action                     Action
@@ -100,11 +101,12 @@ type streamRun struct {
 	first, fresh  chan struct{}
 	restart       chan bool // true for PTT, false for text
 	plans         chan planRequest
-	proposals     chan planAnswer
+	failures      chan planFailure
+	revision      uint64
 	request       *desktopRequest // dispatch owns the current pointer
 	speech        *speechTurn     // dispatch only
 	jobs, results chan *streamJob
-	finished      chan string
+	finished      chan *streamJob
 }
 
 // Run returns the cause of takeback, cancellation, or a transport failure.
@@ -122,8 +124,8 @@ func (s *StreamSession) Run(parent context.Context) error {
 	r := &streamRun{
 		StreamSession: s,
 		first:         make(chan struct{}), fresh: make(chan struct{}, 1), restart: make(chan bool),
-		plans: make(chan planRequest, 1), proposals: make(chan planAnswer, 1),
-		jobs: make(chan *streamJob, 64), results: make(chan *streamJob, 64), finished: make(chan string, 64),
+		plans: make(chan planRequest, 1), failures: make(chan planFailure, 1),
+		jobs: make(chan *streamJob, 64), results: make(chan *streamJob, 64), finished: make(chan *streamJob, 64),
 	}
 	var wg sync.WaitGroup
 	for _, pump := range []func(context.Context) error{r.audio, r.frames, r.execute, r.respond, r.plan} {
@@ -237,7 +239,7 @@ func (r *streamRun) frames(ctx context.Context) error {
 			if strings.TrimSpace(task) == "" {
 				continue
 			}
-			if kind, _ := MatchLocal(task, nil); kind == LocalStop {
+			if IsStop(task) {
 				return context.Canceled
 			}
 			select {
@@ -280,23 +282,34 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 		active, r.steps, transcript, reply, hadTool, finishing = authorized, 0, "", "", false, false
 		batch = new(streamBatch)
 	}
+	first := r.first
 	for {
+		ready := r.advanceSpeech(len(pending))
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-first:
+			first = nil
+		case <-ready:
+			r.speech.ready = nil
 		case manual := <-r.restart:
 			reset(true)
 			speechID = ""
 			inSpeech = false
 			if manual {
 				manualTurn++
-				r.beginSpeech("")
+				r.beginSpeech("", manualTurn)
 			}
-		case proposal := <-r.proposals:
-			r.acceptProposal(proposal)
-		case id := <-r.finished:
-			pending[id]()
-			delete(pending, id)
+		case failure := <-r.failures:
+			if err := r.planFailed(failure); err != nil {
+				return err
+			}
+		case j := <-r.finished:
+			if j.early && j.request == r.request && r.speech != nil && j.ctx.Err() == nil {
+				r.speech.follow = !j.terminal
+			}
+			pending[j.timing.ID]()
+			delete(pending, j.timing.ID)
 			if finishing && len(pending) == 0 {
 				finishing = false
 				r.emit(Event{Kind: "done"})
@@ -313,27 +326,37 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					continue // stale VAD during a press, or a late manual acknowledgement
 				}
 			}
+			if e.Live != 0 && (r.speech == nil || r.speech.revision != e.Live) {
+				continue // cancelled or superseded live response
+			}
 			frame, received := r.last.Load(), time.Now()
+			if e.Live != 0 {
+				frame = r.speech.frame
+			}
 			// Cancel desktop work before calling out to the UI. Restoring
 			// the cursor via compositor IPC can itself take some time.
 			switch e.Kind {
 			case stream.EventSpeechStart:
-				if r.speech != nil && r.speech.id == "" {
+				if r.speech != nil && r.speech.id == "" && r.speech.committed == "" {
 					continue // delayed VAD from before a manual press
 				}
 				reset(false)
 				speechID, inSpeech, r.seenVAD = e.ID, true, true
-				r.beginSpeech(speechID)
+				r.beginSpeech(speechID, 0)
 			case stream.EventLiveTranscript:
-				if !r.speechMatches(e.ID) {
+				if r.speech == nil || e.ID != r.speech.id {
 					continue
 				}
-				if r.partial(e.Text) {
+				if r.speech.sent != "" && strings.TrimSpace(e.Text) != "" && !strings.HasPrefix(strings.TrimSpace(e.Text), r.speech.sent) {
+					r.request.invalidLive.Store(r.revision)
+				}
+				if r.speech.partial(e.Text) {
 					return context.Canceled
 				}
 			case stream.EventLiveUnavailable:
-				if r.speechMatches(e.ID) {
-					r.speech.cancel()
+				if r.speech != nil && e.ID == r.speech.id {
+					r.speech.unavailable = true
+					r.request.invalidLive.Store(r.revision)
 				}
 			case stream.EventSpeechEnd:
 				if e.Turn != 0 {
@@ -350,11 +373,12 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				if inSpeech && speechID == e.ID {
 					inSpeech, active = false, true
 				}
-				if err := r.finishSpeech(ctx, e.ID); err != nil {
-					return err
+				if r.speech != nil && e.ID != "" {
+					r.speech.committed = e.ID
+					r.request.handoffPending.Store(true)
 				}
 			case stream.EventTranscript:
-				if e.ID != "" && (r.speech != nil && r.speech.id == "" || speechID != "" && speechID != e.ID) {
+				if e.ID != "" && (r.speech != nil && r.speech.id == "" && r.speech.committed == "" || speechID != "" && speechID != e.ID) {
 					continue
 				}
 				if e.Final || transcriptID != e.ID {
@@ -363,11 +387,8 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					transcript += e.Text
 				}
 				transcriptID = e.ID
-				if kind, _ := MatchLocal(transcript, nil); kind == LocalStop {
+				if IsStop(transcript) {
 					return context.Canceled
-				}
-				if e.Final && r.request.stopEarly != nil && speechHold.MatchString(speechDictation.Split(transcript, 2)[0]) {
-					r.request.stopEarly()
 				}
 				// Item transcriptions can arrive after the corresponding
 				// response. Only VAD or PTT authorizes these turns. Untagged
@@ -406,6 +427,11 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				reply += e.Text
 				r.emit(Event{Kind: "reply", Text: reply})
 			case stream.EventTurnEnd:
+				if e.Live != 0 {
+					r.speech.revision = 0
+					hadTool, batch = false, new(streamBatch)
+					continue
+				}
 				// A provider turn can end in the middle of a sequence of tools.
 				if active && !hadTool && !inSpeech && !r.speaking.Load() && r.speech == nil && !r.request.handoffPending.Load() {
 					// Even a silent final turn must release the desktop.
@@ -435,12 +461,13 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				r.recent[r.next] = e.ID
 				r.next = (r.next + 1) % len(r.recent)
 				hadTool = true
-				j := r.prepare(e, frame, received, active && r.speech == nil && !r.request.handoffPending.Load(), inSpeech || r.speaking.Load())
-				if j.complete {
+				authorized := e.Live != 0 || (active && r.speech == nil && !r.request.handoffPending.Load())
+				j := r.prepare(e, frame, received, authorized, inSpeech || r.speaking.Load())
+				if j.complete && !j.early {
 					active = false
 				}
 				j.batch, j.more = group, e.MoreInBatch
-				j.ctx, pending[e.ID] = context.WithCancel(ctx)
+				j.ctx, pending[e.ID] = context.WithCancel(r.request.ctx)
 				select {
 				case r.jobs <- j:
 				default:
@@ -452,7 +479,8 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 }
 
 func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time, active, speaking bool) *streamJob {
-	j := &streamJob{request: r.request, timing: StreamTiming{ID: e.ID, Name: e.Name, Received: received}}
+	j := &streamJob{request: r.request, early: e.Live != 0,
+		timing: StreamTiming{ID: e.ID, Name: e.Name, Received: received, Early: e.Live != 0}}
 	if frame != nil {
 		j.shot = frame.shot
 		j.timing.FrameStarted, j.timing.FrameSent = frame.shot.StartedAt, frame.at
@@ -462,13 +490,20 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 		j.terminal = true
 		return j
 	}
+	if j.early {
+		j.instruction, j.revision = r.speech.sent, e.Live
+	}
 	j.action, j.timing.Err = ParseStreamTool(e.Name, e.Args)
 	if j.timing.Err != nil {
+		r.steps++
+		j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
+		j.complete = j.terminal
 		return j
 	}
 	j.action.focusedOnly = r.GroundClicks
+	j.action.unmodified = j.early && r.speaking.Load()
 	switch {
-	case speaking && (heldWhileSpeaking(j.action) || j.action.Op == "reply" || j.action.Op == "done"):
+	case !j.early && speaking && (heldWhileSpeaking(j.action) || j.action.Op == "reply" || j.action.Op == "done"):
 		j.timing.Err = errors.New("wait until the user finishes speaking")
 		j.terminal = true
 	case j.action.Op == "reply" || j.action.Op == "done":
@@ -501,6 +536,10 @@ func (r *streamRun) execute(ctx context.Context) error {
 				continue
 			}
 			if j.ctx.Err() == nil {
+				if j.early && j.revision <= j.request.invalidLive.Load() {
+					j.timing.Err = errors.New("speech changed or transcription interrupted. Use the latest instruction")
+					j.terminal = true
+				}
 				if j.batch.failed && j.timing.Err == nil {
 					j.timing.Err = errors.New("skipped after earlier action failed or was cancelled")
 				}
@@ -514,9 +553,6 @@ func (r *streamRun) execute(ctx context.Context) error {
 			if j.timing.Err != nil || j.ctx.Err() != nil {
 				j.batch.failed = true
 			}
-			if j.early {
-				continue // report these once, via the final audio handoff
-			}
 			select {
 			case r.results <- j:
 			case <-ctx.Done():
@@ -529,17 +565,29 @@ func (r *streamRun) execute(ctx context.Context) error {
 func (r *streamRun) perform(j *streamJob) {
 	a := j.action
 	t := &j.timing
+	// open_url is contextual. Once a browser has been selected for this
+	// request, reusing a different tab or xdg-open loses that context.
+	if a.Op == "open_url" && j.request.browserWindow != nil {
+		a.Op = "browser_navigate"
+	}
 	if t.Err == nil && a.X != nil && a.Icon == "" {
 		// A queued call must never jump to a different output after focus moves.
 		if latest := r.Screen.Latest(); j.shot == nil || latest == nil || latest.Monitor != j.shot.Monitor {
 			t.Err = errors.New("screen changed monitors or is not ready")
 		}
 	}
-	if !j.complete && !j.early && j.request.clicks.blocked != nil {
-		// A failed lookup is not permission to start guessing or to type
-		// into whatever had focus. Allow the model one clarification turn.
+	if t.Err == nil && !j.complete && j.request.clicks.blocked != nil && !j.request.canRecoverFocus(a) {
 		t.Err = j.request.clicks.blocked
-		j.complete, j.terminal = true, true
+	}
+	if t.Err == nil && !j.complete && r.GroundClicks {
+		a.browserWindow = j.request.browserWindow
+		t.Err = j.request.checkBrowserFocus(r.Hands, a)
+		if t.Err == nil && j.request.origin != nil && !switchesWindow(a) && (a.Op == "type" || a.Op == "key" || a.Op == "drag" || a.Op == "scroll") {
+			w, err := r.window()
+			if err != nil || w == nil || j.request.stillOnPreviousScreen(w) {
+				t.Err = errors.New("previous window is still focused after navigation. Inspect the current screen before entering input")
+			}
+		}
 	}
 	if j.complete {
 		say := a.Text
@@ -550,8 +598,9 @@ func (r *streamRun) perform(j *streamJob) {
 			r.emit(Event{Kind: "reply", Text: say})
 		}
 		j.result = "ok"
-	} else if t.Err == nil && j.request.alreadyPerformed(a) {
+	} else if t.Err == nil && ((j.early && j.request.repeatedLive(a, j.instruction)) || (!j.early && j.request.alreadyPerformed(a))) {
 		j.result = "Already performed during this utterance. Continue from the current screen. Do not repeat."
+		j.terminal = j.early
 	} else if t.Err == nil {
 		r.emit(Event{Kind: "state", State: "acting", Step: j.step})
 		ev := Event{Kind: "action", Op: a.Op, Summary: a.Summary()}
@@ -560,7 +609,16 @@ func (r *streamRun) perform(j *streamJob) {
 		}
 		r.emit(ev)
 		started := time.Now()
+		var origin *hypr.Window
+		if navigationAction(a) {
+			origin, _ = r.window()
+			if a.Op == "browser_navigate" && a.browserWindow == nil && a.focusedOnly && r.Hands.FocusedWindow != nil {
+				a.browserWindow = origin
+			}
+		}
 		switch {
+		case r.GroundClicks && a.Op == "browser_new_window":
+			j.result, t.Err = j.request.execBrowser(j.ctx, r.Hands, a)
 		case a.Op == "click" && (r.GroundClicks || a.Label != "" || a.Icon != ""):
 			j.result, t.Err = r.groundedClick(j)
 		case r.GroundClicks && (a.Op == "browser_click" || a.Op == "browser_type" || a.Op == "browser_eval"):
@@ -568,34 +626,32 @@ func (r *streamRun) perform(j *streamJob) {
 		default:
 			j.result, t.Err = r.Hands.Exec(j.ctx, a, j.shot)
 		}
-		j.visual = t.Err == nil && a.Op != "browser_elements" && a.Op != "browser_eval" && a.Op != "shell"
+		j.visual = t.Err == nil && a.Op != "browser_elements" && a.Op != "browser_eval"
 		if j.visual {
-			if j.early {
-				j.request.progress = append(j.request.progress, a)
-			} else {
+			if !j.early {
 				j.request.changedSinceSpeech = true
 			}
 			if r.GroundClicks && a.Op == "click" {
 				// OCR and close-up verification may span several frames.
 				// A frame received during lookup cannot show this click.
 				started = time.Now()
-				j.batch.clicked = !j.early
+				j.batch.clicked = true
+			}
+			if navigationAction(a) {
+				started = time.Now()
 			}
 			j.request.lastVisual = started
-			switch a.Op {
-			case "open_url", "browser_navigate", "launch":
-				j.request.expectedSite = ""
-				if site, ok := strings.CutPrefix(actionIdentity(a), "site "); ok {
-					j.request.expectedSite = site
-				}
-			case "key":
-				j.request.expectedSite = ""
-			case "click":
-				if !j.early {
-					j.request.expectedSite = ""
-				}
-			}
+			j.request.updateFocus(a, origin)
+			j.request.updateBrowserFocus(a, origin)
 			j.batch.visualAt = started
+		}
+	}
+	if j.early && !j.complete {
+		if t.Err != nil {
+			j.request.failures++
+		} else if !j.terminal {
+			j.request.lastInstruction = j.instruction
+			j.request.progress = append(j.request.progress, a)
 		}
 	}
 	t.Executed = time.Now()
@@ -612,7 +668,7 @@ func (r *streamRun) perform(j *streamJob) {
 	}
 	if j.ctx.Err() == nil && t.Err == nil && r.Hands.Pointer != nil {
 		switch a.Op {
-		case "key", "launch", "omarchy", "open_url", "browser_navigate", "shell":
+		case "key", "launch", "omarchy", "open_url", "browser_navigate", "browser_new_window", "shell":
 			r.Hands.Rebaseline()
 		}
 	}
@@ -632,22 +688,22 @@ func (r *streamRun) respond(ctx context.Context) error {
 			return ctx.Err()
 		case j := <-r.results:
 			if j.ctx.Err() != nil {
-				r.finished <- j.timing.ID
+				r.finished <- j
 				continue
 			}
-			silent := explicit || j.visual || j.terminal || j.more
+			silent := explicit || j.early || j.visual || j.terminal || j.more
 			if err := r.Session.SendToolResult(ctx, j.timing.ID, j.timing.Name, j.result, silent); err != nil {
 				return err
 			}
 			if wait != nil {
-				r.finished <- wait.timing.ID
+				r.finished <- wait
 				wait, fallback, cancelled = nil, nil, nil
 			}
-			if !explicit || j.terminal || j.more {
-				if j.complete && j.ctx.Err() == nil {
+			if (!explicit && !j.early) || j.terminal || j.more {
+				if !j.early && j.complete && j.ctx.Err() == nil {
 					r.emit(Event{Kind: "done"})
 				}
-				r.finished <- j.timing.ID
+				r.finished <- j
 				continue
 			}
 			wait = j
@@ -664,12 +720,12 @@ func (r *streamRun) respond(ctx context.Context) error {
 		case <-fallback:
 		case <-cancelled:
 		}
-		if wait.ctx.Err() == nil {
+		if !wait.early && wait.ctx.Err() == nil {
 			if err := cont.Continue(ctx); err != nil {
 				return err
 			}
 		}
-		r.finished <- wait.timing.ID
+		r.finished <- wait
 		wait, fallback, cancelled = nil, nil, nil
 	}
 }

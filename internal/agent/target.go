@@ -11,9 +11,9 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"math"
+	"net/url"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/ribeck18/omadive/internal/accessibility"
 	"github.com/ribeck18/omadive/internal/cdp"
@@ -24,79 +24,88 @@ import (
 	"github.com/ribeck18/omadive/internal/stream"
 )
 
-// Per user request, never per response. A new call ID does not mean a new
-// instruction. No retry with a different mechanism after a possible press.
+// A failed focus change must not silently redirect subsequent keystrokes.
+// Distinguish a read-only miss from an activation with an uncertain outcome.
 type clickHistory struct {
-	last    string
-	icon    bool
-	blocked error
+	last      string
+	blocked   error
+	uncertain bool
 }
 
 var errTargetChanged = errors.New("the window or target changed before the click")
+
+func navigationAction(a Action) bool {
+	switch a.Op {
+	case "open_url", "browser_navigate", "browser_new_window", "launch":
+		return true
+	}
+	return false
+}
+
+func (d *desktopRequest) canRecoverFocus(a Action) bool {
+	return navigationAction(a) || switchesWindow(a) || a.Op == "browser_elements" || a.Op == "click" && a.Label != "" && !d.clicks.uncertain
+}
+
+// Track the most recent navigation, including a change of destination in
+// the same window. Never anchor all future clicks to the first application.
+func (d *desktopRequest) updateFocus(a Action, origin *hypr.Window) {
+	if navigationAction(a) {
+		d.navigation, d.origin, d.expectedSite = a, origin, ""
+		d.clicks = clickHistory{}
+		if target, err := normalizeURL(a.URL); err == nil {
+			if u, err := url.Parse(target); err == nil {
+				d.expectedSite = strings.ToLower(u.Hostname())
+			}
+		}
+	} else if a.Op == "key" || a.Op == "click" || a.Op == "omarchy" {
+		d.navigation, d.origin, d.expectedSite = Action{}, nil, ""
+		if a.Op != "click" {
+			d.clicks = clickHistory{}
+		}
+	}
+}
+
+func (d *desktopRequest) stillOnPreviousScreen(w *hypr.Window) bool {
+	prev := d.origin
+	if prev == nil || w.Address != prev.Address || w.PID != prev.PID || w.Class != prev.Class || w.Title != prev.Title {
+		return false
+	}
+	if d.navigation.Op == "launch" {
+		return !strings.Contains(normalize(w.Class+" "+w.Title), normalize(d.navigation.App))
+	}
+	return d.expectedSite == "" || !strings.Contains(strings.ToLower(w.Title), d.expectedSite)
+}
 
 func (r *streamRun) groundedClick(j *streamJob) (out string, err error) {
 	a, h := j.action, &j.request.clicks
 	key := actionIdentity(a)
 	defer func() {
 		if err == nil {
-			h.last = key
-			h.icon = h.icon || a.Icon != ""
+			*h = clickHistory{last: key}
 			return
 		}
-		// A corrected request can supersede a read-only preliminary lookup.
-		// An uncertain activation must never permit a second attempt.
-		if j.early && (errors.Is(err, grounding.ErrNotFound) || errors.Is(err, cdp.ErrLabelNotFound) ||
-			j.ctx.Err() != nil && !j.pressPossible) {
-			return
-		}
-		h.blocked = fmt.Errorf("click stopped: %w. Ask the user for clarification", err)
+		h.uncertain = j.pressPossible
+		h.blocked = fmt.Errorf("focus unverified after click: %w. Check the screen before continuing", err)
 	}()
 	if a.Label == "" && a.Icon == "" {
 		return "", errors.New("click requires a verified label, never guess coordinates")
 	}
-	if key != "" && key == h.last || a.Icon != "" && h.icon {
+	if key != "" && key == h.last {
 		return "", errors.New("target already clicked for this request")
 	}
-	// A new window can take a moment to appear. Retry only read-only
-	// lookups that definitively found no control, and never after input.
+	// Retry read-only lookups only while waiting for a recent UI change.
 	for {
 		out, err = r.clickOnce(j)
 		deadline := j.request.lastVisual.Add(2200 * time.Millisecond)
-		// A cold browser launch can take longer than a UI transition.
-		// Only spend that extra time while the user is still talking.
-		if j.early && len(j.request.progress) == 1 && j.request.hasLaunch() && !j.request.handoffPending.Load() {
+		if j.early && navigationAction(j.request.navigation) && !j.request.handoffPending.Load() {
 			deadline = j.request.lastVisual.Add(5 * time.Second)
 		}
 		if !(errors.Is(err, grounding.ErrNotFound) || errors.Is(err, cdp.ErrLabelNotFound)) ||
-			time.Now().After(deadline) || j.ctx.Err() != nil {
+			time.Now().After(deadline) || j.ctx.Err() != nil || j.pressPossible {
 			return out, err
 		}
 		sleepCtx(j.ctx, 90*time.Millisecond)
 	}
-}
-
-func (d *desktopRequest) hasLaunch() bool {
-	return len(d.progress) != 0 && (d.progress[0].Op == "open_url" || d.progress[0].Op == "launch")
-}
-
-// Normal windows lack CDP's URL check. Before provisional input, require
-// evidence the requested app or site has focus. If the title does not
-// identify it, leave the next decision to the full audio turn.
-func showsLaunch(w *hypr.Window, launch Action) bool {
-	name := launch.App
-	if launch.Op == "open_url" {
-		name, _, _ = strings.Cut(strings.TrimPrefix(launch.URL, "www."), ".")
-		if launch.URL == "mail.google.com" {
-			name = "gmail"
-		}
-	}
-	words := func(text string) string {
-		return strings.Join(strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-		}), " ")
-	}
-	key := words(name)
-	return key != "" && strings.Contains(" "+words(w.Class+" "+w.Title)+" ", " "+key+" ")
 }
 
 func browserWindow(w *hypr.Window) bool {
@@ -134,32 +143,30 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 	}
 	w, err := r.window()
 	if err != nil {
-		if j.early && j.request.hasLaunch() {
+		if navigationAction(j.request.navigation) {
 			return "", grounding.ErrNotFound
 		}
 		return "", err
 	}
-	// Avoid activating a similarly named control on the previous screen
-	// while a launch is still in progress.
-	if w != nil {
-		switch {
-		case j.early && j.request.hasLaunch():
-			if !showsLaunch(w, j.request.progress[0]) {
-				return "", grounding.ErrNotFound
-			}
-		case j.request.expectedSite == "mail.google.com":
-			if !showsLaunch(w, Action{Op: "open_url", URL: j.request.expectedSite}) {
-				return "", grounding.ErrNotFound
-			}
-		}
+	if err := j.request.verifyBrowserWindow(w); err != nil {
+		return "", err
 	}
-	if a.Label != "" && a.Count == 1 && a.Button == input.Left {
-		if b := r.Hands.Browser; b != nil && browserWindow(w) && b.Available(ctx) {
+	single := a.Label != "" && a.Count == 1 && a.Button == input.Left
+	b := r.Hands.Browser
+	useCDP := single && b != nil && browserWindow(w) && b.Available(ctx)
+	// CDP can verify the actual destination even when a title is unchanged.
+	if w != nil && (!useCDP || j.request.expectedSite == "") && j.request.stillOnPreviousScreen(w) {
+		return "", grounding.ErrNotFound
+	}
+	if single {
+		if useCDP {
 			j.timing.Targeting = "cdp"
 			check, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			j.pressPossible = true
 			if err := b.ClickLabelOnHost(check, a.Label, j.request.expectedSite); err != nil {
+				j.pressPossible = !errors.Is(err, cdp.ErrLabelNotFound) && !errors.Is(err, cdp.ErrLabelAmbiguous) &&
+					!errors.Is(err, cdp.ErrLabelBlocked) && !errors.Is(err, cdp.ErrLabelChanged)
 				return "", err
 			}
 			return "clicked exact control in focused tab", nil
@@ -251,7 +258,6 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		return nil
 	}
 	a.X, a.Y, a.Normalized = &x, &y, true
-	a.unmodified = j.early
 	if _, err := r.Hands.exec(ctx, a, before, checkHover); err != nil {
 		return "", err
 	}

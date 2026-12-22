@@ -479,6 +479,16 @@ func (p *liveTestProvider) Connect(ctx context.Context, cfg stream.SessionConfig
 	return liveTestSession{s.(*testSession), p}, nil
 }
 
+func (s liveTestSession) RespondLive(_ context.Context, req stream.LiveRequest) error {
+	e := stream.Event{Kind: stream.EventToolCall, Live: req.Revision, ID: "yield", Name: "done", Args: []byte("{}")}
+	if req.Revision == 1 && req.Text == "My inbox, please" {
+		e.ID, e.Name, e.Args = "open", "open_url", []byte(`{"url":"mail.google.com"}`)
+	}
+	s.events <- e
+	s.events <- stream.Event{Kind: stream.EventTurnEnd, Live: req.Revision}
+	return nil
+}
+
 func (s liveTestSession) FinalizeSpeech(_ context.Context, id, progress string) error {
 	s.p.progress = id + " " + progress
 	return nil
@@ -501,9 +511,11 @@ func TestDirectOpenAIInterleavesInputUntilRelease(t *testing.T) {
 		if !s.cfg.LiveTranscription || !s.cfg.ManualPTT || !f.d.direct.current.loop.GroundClicks {
 			t.Fatal("OpenAI desktop capabilities missing")
 		}
-		s.events <- stream.Event{Kind: stream.EventLiveTranscript, Turn: 1, Text: "Open Gmail"}
+		s.events <- stream.Event{Kind: stream.EventLiveTranscript, Turn: 1, Text: "My inbox, please"}
 		synctest.Wait()
-		if !slices.Equal(launches, []string{"xdg-open https://mail.google.com"}) || f.d.snapshot().Transcript != "Open Gmail" || p.progress != "" {
+		time.Sleep(240 * time.Millisecond)
+		synctest.Wait()
+		if !slices.Equal(launches, []string{"xdg-open https://mail.google.com"}) || f.d.snapshot().Transcript != "My inbox, please" || p.progress != "" {
 			t.Fatalf("expected action and live caption before release, got %v, %q, %q", launches, f.d.snapshot().Transcript, p.progress)
 		}
 		f.m.feed("and tell me what is on screen")
@@ -511,7 +523,7 @@ func TestDirectOpenAIInterleavesInputUntilRelease(t *testing.T) {
 		s.events <- stream.Event{Kind: stream.EventSpeechEnd, ID: "a", Turn: 1}
 		time.Sleep(400 * time.Millisecond)
 		synctest.Wait()
-		if p.progress != "a mail.google.com" || !slices.Equal(s.audio, []string{"start", "pre-roll", "open", "and tell me what is on screen", "end"}) {
+		if !strings.HasPrefix(p.progress, "a 1 live actions succeeded, 0 failed.") || !slices.Equal(s.results, []string{"open"}) || !slices.Equal(s.audio, []string{"start", "pre-roll", "open", "and tell me what is on screen", "end"}) {
 			t.Fatal("missing audio or progress", s.audio, p.progress)
 		}
 		s.events <- stream.Event{Kind: stream.EventTurnEnd}

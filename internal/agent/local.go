@@ -32,6 +32,11 @@ const (
 	LocalAction
 )
 
+// IsStop is an exact local takeback, independent of any command routing.
+func IsStop(text string) bool {
+	return reStop.MatchString(strings.TrimSpace(text))
+}
+
 // MatchLocal returns an action for requests that need no model. Installed
 // apps win over website names ("open spotify" opens the app when installed).
 func MatchLocal(text string, apps []App) (LocalKind, Action) {

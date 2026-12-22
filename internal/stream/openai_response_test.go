@@ -20,7 +20,7 @@ func (p *openAIPeer) readLive(req LiveRequest) string {
 	}
 	r := p.read("response.create").Response
 	if r.Metadata["omadive_live"] != strconv.FormatUint(req.Revision, 10) ||
-		!slices.Equal(r.Modalities, []string{"text"}) || r.ToolChoice != "required" ||
+		!slices.Equal(r.Modalities, []string{"text"}) || r.ToolChoice != "auto" ||
 		r.Conversation != nil || r.Tools != nil || r.Input != nil || r.Instructions != nil {
 		p.t.Fatalf("live response must inherit the full primary conversation and tools: %+v", r)
 	}

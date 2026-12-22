@@ -66,8 +66,8 @@ func TestEarlyClickWaitsForLaunchedWindow(t *testing.T) {
 				request := newDesktopRequest(t.Context())
 				defer request.cancel()
 				request.lastVisual = start
-				request.expectedSite = tc.action.URL
-				request.progress = []Action{tc.action}
+				origin, _ := r.s.FocusedWindow()
+				request.updateFocus(tc.action, origin)
 				run := streamRun{StreamSession: &r.s}
 				job := &streamJob{ctx: request.ctx, request: request, early: true, action: Action{Op: "click", Label: tc.label, Count: 1}}
 				if _, err := run.groundedClick(job); !errors.Is(err, lookup) {
@@ -78,7 +78,7 @@ func TestEarlyClickWaitsForLaunchedWindow(t *testing.T) {
 				request.handoffPending.Store(true)
 				request.lastVisual = time.Now().Add(-3 * time.Second)
 				r.s.FocusedWindow = func() (*hypr.Window, error) {
-					return &hypr.Window{Address: "old", Title: "Wrong page", Size: [2]int{500, 500}}, nil
+					return origin, nil
 				}
 				start = time.Now()
 				if _, err := run.groundedClick(job); !errors.Is(err, grounding.ErrNotFound) || time.Since(start) > 0 {
@@ -98,7 +98,7 @@ func TestMissPreventsFurtherInputAcrossBatches(t *testing.T) {
 	r.expect(t, "wrong false ERROR")
 	r.events <- call("again", "click_icon", `{"target":"pen","x":300,"y":400}`)
 	r.events <- call("type", "type", `{"text":"private"}`)
-	r.expect(t, "again true ERROR", "type true ERROR")
+	r.expect(t, "again false ERROR", "type false ERROR")
 	if len(r.keys.log) > 0 {
 		t.Fatal(r.keys.log)
 	}
