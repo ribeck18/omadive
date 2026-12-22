@@ -76,8 +76,12 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 type openAISession struct {
 	*socket
 	previewState
-	voice    bool
-	playback openAIPlayback // owned by the reader
+	voice bool
+
+	// Reader only. IDs from either conversation stay retired for the
+	// lifetime of this connection, including late untagged output deltas.
+	playback openAIPlayback
+	retired  map[string]bool
 
 	frameMu sync.Mutex
 	frame   uint64
@@ -92,12 +96,15 @@ type openAISession struct {
 
 	// Only one response can write to the conversation at a time. Mark it
 	// active at request time, before the server's response.created arrives.
-	mu          sync.Mutex
-	active      bool
-	interrupted bool
-	queued      bool            // new input waiting for a cancelled response to finish
-	pending     map[string]bool // non-nil until the last tool result is consumed
-	lastID      string
+	mu           sync.Mutex
+	active       bool
+	interrupted  bool
+	queued       bool            // new input waiting for a cancelled response to finish
+	pending      map[string]bool // non-nil until the last tool result is consumed
+	responseID   string          // bound by response.created
+	liveRevision uint64          // active response, zero for normal generations
+	liveItem     string          // replaceable transcript, separate from permanent tool results
+	liveSerial   uint64
 }
 
 func openAITurnDetection(manual, live bool) any {
@@ -345,11 +352,13 @@ func (s *openAISession) SendFrame(ctx context.Context, jpeg []byte) error {
 // until the server has sent response.done for the previous one.
 func (s *openAISession) interrupt(ctx context.Context) error {
 	s.pending, s.queued = nil, false
-	if !s.active || s.interrupted {
-		return nil
+	if s.active && !s.interrupted {
+		s.interrupted = true
+		if err := s.send(ctx, map[string]string{"type": "response.cancel"}); err != nil {
+			return err
+		}
 	}
-	s.interrupted = true
-	return s.send(ctx, map[string]string{"type": "response.cancel"})
+	return s.clearLiveItem(ctx)
 }
 
 func (s *openAISession) request(ctx context.Context) error {
@@ -398,6 +407,12 @@ func (s *openAISession) SendToolResult(ctx context.Context, id, _, result string
 		return err
 	}
 	delete(s.pending, id)
+	if s.liveItem != "" && len(s.pending) == 0 {
+		// A live batch is continued by RespondLive or FinalizeSpeech, with
+		// the newest speech and screen. Never auto-start a spoken reply.
+		s.pending = nil
+		return nil
+	}
 	if !silent && len(s.pending) == 0 {
 		return s.request(ctx)
 	}
@@ -448,6 +463,7 @@ func (p *openAIPlayback) interrupt(now time.Time) (string, int64) {
 
 type openAIError struct {
 	Code, Message string
+	EventID       string `json:"event_id"`
 }
 
 func (e openAIError) Error() string {
@@ -457,11 +473,16 @@ func (e openAIError) Error() string {
 type openAIEvent struct {
 	Type, Delta, Transcript string
 	ItemID                  string `json:"item_id"`
+	ResponseID              string `json:"response_id"`
 	AudioStartMS            *int64 `json:"audio_start_ms"`
 	Error                   openAIError
 	Response                struct {
 		ID, Status string
-		Details    struct {
+		Metadata   struct {
+			Live  string `json:"omadive_live"`
+			Check string `json:"omadive_check"`
+		}
+		Details struct {
 			Error  openAIError
 			Reason string
 		} `json:"status_details"`
@@ -472,16 +493,36 @@ type openAIEvent struct {
 	}
 }
 
+func (s *openAISession) retireResponse(id string) {
+	if id == "" {
+		return
+	}
+	if s.retired == nil {
+		s.retired = make(map[string]bool)
+	}
+	s.retired[id] = true
+}
+
 func (s *openAISession) handle(b []byte) error {
 	var e openAIEvent
 	if err := json.Unmarshal(b, &e); err != nil {
 		return err
 	}
-	if s.handlePreview(b) {
+	if s.retired[e.ResponseID] || s.retired[e.Response.ID] {
+		return nil
+	}
+	if e.Type == "response.done" {
+		s.retireResponse(e.Response.ID)
+	}
+	if s.handlePreview(&e) {
 		return nil
 	}
 	switch e.Type {
-	case "error", "conversation.item.input_audio_transcription.failed":
+	case "conversation.item.input_audio_transcription.failed":
+		// Captions are independent of the audio already in the conversation.
+		// This may even refer to an earlier, superseded instruction.
+		return nil
+	case "error":
 		// A cancel can cross response.done on the wire.
 		if e.Error.Code != "response_cancel_not_active" {
 			return e.Error
@@ -493,7 +534,11 @@ func (s *openAISession) handle(b []byte) error {
 		s.mu.Lock()
 		s.interrupted = s.active // server VAD cancels generation
 		s.pending, s.queued = nil, false
+		err := s.clearLiveItem(s.ctx)
 		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
 		item, played := s.playback.interrupt(time.Now())
 		s.emit(Event{Kind: EventSpeechStart, ID: e.ItemID})
 		if s.live {
@@ -527,13 +572,20 @@ func (s *openAISession) handle(b []byte) error {
 		s.emit(Event{Kind: EventTranscript, ID: e.ItemID, Text: e.Transcript, Final: true})
 	case "response.created":
 		s.mu.Lock()
-		s.active = true
+		if s.matchesResponse(&e) {
+			s.active, s.responseID = true, e.Response.ID
+		} else if e.Response.Metadata.Live != "" {
+			// A tagged stale generation's subsequent deltas carry only
+			// its response ID, even when a normal reply is starting.
+			s.retireResponse(e.Response.ID)
+		}
 		s.mu.Unlock()
 	case "response.output_audio.delta", "response.output_audio_transcript.delta", "response.output_text.delta":
 		s.mu.Lock()
-		interrupted := s.interrupted
+		suppress := s.interrupted || s.liveRevision != 0 ||
+			(s.live && !s.active) || (e.ResponseID != "" && s.responseID != "" && e.ResponseID != s.responseID)
 		s.mu.Unlock()
-		if interrupted {
+		if suppress {
 			return nil
 		}
 		if e.Type != "response.output_audio.delta" {
@@ -560,6 +612,20 @@ func (s *openAISession) handle(b []byte) error {
 	return nil
 }
 
+// Under mu. With live transcription, Realtime's automatic responses are
+// disabled. A live response must identify the requested revision at least
+// once. Once bound, the server's ID alone suffices for response.done.
+func (s *openAISession) matchesResponse(e *openAIEvent) bool {
+	r := &e.Response
+	if (s.live && !s.active) || (s.responseID != "" && s.responseID != r.ID) {
+		return false
+	}
+	if rev := r.Metadata.Live; rev != "" {
+		return s.liveRevision != 0 && rev == strconv.FormatUint(s.liveRevision, 10)
+	}
+	return s.liveRevision == 0 || s.responseID != ""
+}
+
 // Even response.function_call_arguments.done and response.output_item.done
 // are sent on cancellation. Only a completed response authorizes its tools.
 // Register the full batch before exposing any call to the fast executor.
@@ -567,10 +633,11 @@ func (s *openAISession) finish(e *openAIEvent) ([]Event, error) {
 	r := &e.Response
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r.ID != "" && s.lastID == r.ID {
+	if !s.matchesResponse(e) {
 		return nil, nil
 	}
-	s.lastID, s.active = r.ID, false
+	live := s.liveRevision
+	s.responseID, s.liveRevision, s.active = "", 0, false
 	if s.interrupted || s.queued {
 		s.interrupted = false
 		if s.queued {
@@ -593,17 +660,17 @@ func (s *openAISession) finish(e *openAIEvent) ([]Event, error) {
 				s.pending = make(map[string]bool)
 			}
 			s.pending[item.CallID] = true
-			events = append(events, Event{Kind: EventToolCall, ID: item.CallID, Name: item.Name, Args: json.RawMessage(item.Arguments)})
+			events = append(events, Event{Kind: EventToolCall, ID: item.CallID, Name: item.Name, Args: json.RawMessage(item.Arguments), Live: live})
 		}
 		for i := range events {
 			events[i].MoreInBatch = i+1 < len(events)
 		}
 	case "cancelled":
-		events = append(events, Event{Kind: EventToolCancel})
+		events = append(events, Event{Kind: EventToolCancel, Live: live})
 	case "failed":
 		return nil, r.Details.Error
 	default:
 		return nil, fmt.Errorf("OpenAI response %s: %s", r.Status, r.Details.Reason)
 	}
-	return append(events, Event{Kind: EventTurnEnd}), nil
+	return append(events, Event{Kind: EventTurnEnd, Live: live}), nil
 }

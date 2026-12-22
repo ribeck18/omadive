@@ -51,6 +51,13 @@ type openAIRequest struct {
 	ItemID       string `json:"item_id"`
 	AudioEnd     *int64 `json:"audio_end_ms"`
 	ContentIndex *int   `json:"content_index"`
+	Response     struct {
+		Metadata            map[string]string
+		Modalities          []string `json:"output_modalities"`
+		ToolChoice          string   `json:"tool_choice"`
+		Conversation, Input json.RawMessage
+		Tools, Instructions json.RawMessage
+	}
 }
 
 type openAIPeer struct {

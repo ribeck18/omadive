@@ -1,12 +1,10 @@
 package stream
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,11 +29,8 @@ type previewState struct {
 	seq  atomic.Uint64
 	mu   sync.Mutex
 	wait map[string]chan previewResult
-	// Only the socket reader touches ids. Keep filtering late responses
-	// after the caller has stopped waiting, including after a new utterance.
-	ids    map[string]string
-	recent [64]string
-	next   int
+	// Reader-only. The session retires completed response IDs on both paths.
+	ids map[string]string
 }
 
 type previewResult struct {
@@ -50,8 +45,7 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Only small crops and short speech prefixes belong on the preview
-	// path, which shares the microphone's WebSocket.
+	// Keep verification crops small on the microphone's WebSocket.
 	if len(req.JPEG) > 160<<10 || len(req.Text) > 4096 {
 		return nil, errors.New("preview exceeds input limit")
 	}
@@ -119,30 +113,9 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 // Realtime interleaves default and out-of-band response events. Match the
 // server's response ID after response.created. Only completed responses
 // with exactly one matching call may supply a provisional answer.
-func (s *openAISession) handlePreview(b []byte) bool {
+func (s *openAISession) handlePreview(e *openAIEvent) bool {
 	p := &s.previewState
-	if p.seq.Load() == 0 || (len(p.ids) == 0 && !bytes.Contains(b, []byte(previewPrefix)) && !bytes.Contains(b, []byte("response.done"))) {
-		return false
-	}
-	var e struct {
-		Type       string
-		ResponseID string `json:"response_id"`
-		Error      struct {
-			EventID string `json:"event_id"`
-			Code    string
-		}
-		Response struct {
-			ID, Status string
-			Metadata   struct {
-				Check string `json:"omadive_check"`
-			}
-			Output []struct{ Type, Status, Name, Arguments string }
-		}
-	}
-	if json.Unmarshal(b, &e) != nil {
-		return false
-	}
-	r := e.Response
+	r := &e.Response
 	id := r.Metadata.Check
 	var result previewResult
 	switch e.Type {
@@ -162,9 +135,6 @@ func (s *openAISession) handlePreview(b []byte) bool {
 		p.ids[r.ID] = id
 		return true
 	case "response.done":
-		if r.ID != "" && slices.Contains(p.recent[:], r.ID) {
-			return true
-		}
 		if known := p.ids[r.ID]; known != "" {
 			id = known
 			delete(p.ids, r.ID)
@@ -172,8 +142,6 @@ func (s *openAISession) handlePreview(b []byte) bool {
 		if !strings.HasPrefix(id, previewPrefix) {
 			return false
 		}
-		p.recent[p.next] = r.ID
-		p.next = (p.next + 1) % len(p.recent)
 		if r.Status == "completed" && len(r.Output) == 1 {
 			out := r.Output[0]
 			if out.Type == "function_call" && (out.Status == "completed" || out.Status == "") {

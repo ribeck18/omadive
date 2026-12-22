@@ -5,6 +5,7 @@ package stream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -49,6 +50,7 @@ type Event struct {
 	Kind         EventKind
 	ID, Name     string          // tool call ID and function name
 	Turn         uint64          // manual speech generation, 1-based per session, 0 when unreported
+	Live         uint64          // live response revision, zero for ordinary responses
 	Args         json.RawMessage // complete arguments for one call
 	MoreInBatch  bool            // more tool calls follow in the same provider response
 	IDs          []string        // cancelled calls, empty cancels all pending calls
@@ -85,8 +87,26 @@ type Continuer interface {
 	Continue(ctx context.Context) error
 }
 
-// SpeechFinalizer waits for the executor's account of work already done
-// during this utterance before asking the model to act on its full audio.
+// LiveRequest updates the current conversation during an utterance. ID is
+// the server VAD item, or Turn identifies a manual push-to-talk request.
+type LiveRequest struct {
+	Revision, Turn  uint64
+	ID, Text, Focus string
+}
+
+var (
+	ErrLiveBusy  = errors.New("stream: previous response still draining")
+	ErrLiveStale = errors.New("stream: speech already ended or superseded")
+)
+
+// LiveResponder runs the regular desktop tools against the evolving user
+// request. Its calls and turn end carry the same revision as the request.
+type LiveResponder interface {
+	RespondLive(context.Context, LiveRequest) error
+}
+
+// SpeechFinalizer continues the same conversation with the full audio
+// once all preceding tool outputs have been delivered.
 type SpeechFinalizer interface {
 	FinalizeSpeech(ctx context.Context, id, progress string) error
 }
