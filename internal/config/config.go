@@ -29,6 +29,7 @@ type Config struct {
 	StreamFPSIdle   float64 `toml:"stream_fps_idle"`
 	FastCursor      bool    `toml:"fast_cursor"`
 	VoiceReply      bool    `toml:"voice_reply"`
+	DesktopContext  string  `toml:"desktop_context"`
 
 	// OpenRouter
 	APIKey       string `toml:"api_key"`    // prefer OPENROUTER_API_KEY or the keyring

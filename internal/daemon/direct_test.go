@@ -530,3 +530,29 @@ func TestDirectOpenAIInterleavesInputUntilRelease(t *testing.T) {
 		f.checkStopped(t)
 	})
 }
+
+func TestOpenAIUsesDesktopContextForTypedAndLiveInstructions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupDirect(t, 0)
+		f.d.hands.Apps = []agent.App{{Name: "Mail", ID: "mail.desktop"}}
+		f.d.hands.Catalog = &agent.Catalog{}
+		f.d.agent = &agent.Agent{}
+		f.d.cfg.DesktopContext = "Mail lives in my work browser profile."
+		f.d.setPrompts("SUPER+SHIFT+B — Browser")
+		f.command(t, "ask", "open Mail")
+		if len(f.p.sessions) != 1 || f.p.sessions[0].text != "open Mail" {
+			t.Fatal("typed command bypassed the model")
+		}
+		s := f.p.sessions[0]
+		if !strings.Contains(s.cfg.SystemPrompt, f.d.cfg.DesktopContext) || !strings.Contains(s.cfg.SystemPrompt, "SUPER+SHIFT+B") {
+			t.Fatal("missing settings at session creation")
+		}
+		f.d.setPrompts("SUPER+B — Browser")
+		synctest.Wait()
+		if !strings.Contains(s.prompt, "SUPER+B") || strings.Contains(s.prompt, "SUPER+SHIFT+B") || !strings.Contains(s.prompt, f.d.cfg.DesktopContext) {
+			t.Fatal("context lost when bindings refreshed")
+		}
+		s.events <- stream.Event{Kind: stream.EventToolCall, Name: "done", ID: "finish", Args: []byte("{}")}
+		f.checkStopped(t)
+	})
+}

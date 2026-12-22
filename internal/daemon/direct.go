@@ -63,7 +63,10 @@ func (d *Daemon) setPrompts(cheats string) {
 	catalog := d.hands.Catalog.Prompt()
 	d.agent.SetPrompts(cheats, catalog)
 	if c := d.direct; c != nil {
-		c.update(stream.SystemPrompt(cheats, catalog))
+		d.mu.Lock()
+		preferences := d.cfg.DesktopContext
+		d.mu.Unlock()
+		c.update(stream.DesktopPrompt(cheats, catalog, preferences))
 	}
 }
 
@@ -157,8 +160,7 @@ func (c *directController) begin(source, text string) ipc.Reply {
 	if c.ctx.Err() != nil {
 		return ipc.Reply{Error: "daemon shutting down"}
 	}
-	kind, act := agent.MatchLocal(text, d.hands.Apps)
-	if kind == agent.LocalStop {
+	if agent.IsStop(text) {
 		c.always = false
 		c.stop()
 		c.idle()
@@ -166,6 +168,13 @@ func (c *directController) begin(source, text string) ipc.Reply {
 	}
 	if source == "wake" && (!d.snapshot().Wake || c.current != nil) {
 		return ipc.Reply{OK: true} // ignore a queued detection after a trigger
+	}
+	// OpenAI always gets the full instruction in its desktop conversation.
+	// A fuzzy installed-app match can otherwise discard a navigation clause.
+	var kind agent.LocalKind
+	var act agent.Action
+	if d.cfg.Provider != "openai" && source == "typed" {
+		kind, act = agent.MatchLocal(text, d.hands.Apps)
 	}
 	if kind != agent.LocalAction {
 		hint := d.setupHint()
@@ -557,7 +566,9 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 				transcript = ""
 			}
 		case stream.EventTurnEnd:
-			transcript = ""
+			if e.Live == 0 {
+				transcript = ""
+			}
 		}
 	}
 	completed := atomic.Bool{}

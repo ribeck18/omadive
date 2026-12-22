@@ -49,6 +49,7 @@ var settings = []setting{
 	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30). Gemini Live caps video at 1 FPS."},
 	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},
 	{"fast_cursor", "Direct streaming", "Move and click immediately while the companion animates independently."},
+	{"desktop_context", "Direct streaming", "Optional preferences sent to the model, such as your usual webmail service or editor. Omit credentials."},
 	{"voice_reply", "Direct streaming", "Play spoken model responses. With playback off, Gemini still generates audio and Omadive uses its transcript."},
 
 	{"api_key", "OpenRouter", "OpenRouter API key. Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},

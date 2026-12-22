@@ -377,6 +377,7 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.cfg.GateModel, d.cfg.GateThreshold = cfg.GateModel, cfg.GateThreshold
 			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
 			d.cfg.WindowWorkspace = cfg.WindowWorkspace
+			d.cfg.DesktopContext = cfg.DesktopContext
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
 		}

@@ -48,6 +48,7 @@ stream_fps_idle = 0.5
 follow_up_seconds = 0
 always_live = true
 voice_reply = true
+desktop_context = "Use the office profile for mail."
 fast_cursor = false
 `)
 	if err != nil {
@@ -55,7 +56,7 @@ fast_cursor = false
 	}
 	if !c.Direct() || c.Provider != "openai" || c.ProviderModel() != "gpt-realtime" ||
 		c.StreamFPSMax != 8 || c.StreamFPSIdle != 0.5 || c.FollowUpSeconds != 0 ||
-		!c.AlwaysLive || !c.VoiceReply || c.FastCursor || c.AlwaysOn {
+		!c.AlwaysLive || !c.VoiceReply || c.FastCursor || c.AlwaysOn || c.DesktopContext != "Use the office profile for mail." {
 		t.Fatal("streaming settings were not applied")
 	}
 	for _, invalid := range []string{
