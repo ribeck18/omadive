@@ -79,15 +79,22 @@ type Action struct {
 
 	// Only direct provider tools use the normalized coordinate space.
 	// Classic actions keep their original image-pixel and wheel semantics.
-	Normalized bool         `json:"-"`
-	Button     input.Button `json:"-"`
-	Count      int          `json:"-"`
-	DX, DY     int          `json:"-"`
+	Normalized  bool   `json:"-"`
+	Label       string `json:"-"` // exact control name, resolved on the live desktop
+	Icon        string `json:"-"` // visual description for a separate close-up check
+	focusedOnly bool
+	Button      input.Button `json:"-"`
+	Count       int          `json:"-"`
+	DX, DY      int          `json:"-"`
 }
 
 // Summary is a short human description for the UI.
 func (a Action) Summary() string {
 	switch a.Op {
+	case "click":
+		if name := firstNonEmpty(a.Label, a.Icon); name != "" {
+			return "click " + clip(name, 60)
+		}
 	case "type":
 		return "type " + clip(a.Text, 40)
 	case "key":
@@ -141,6 +148,10 @@ func settle(op string) time.Duration {
 // Exec runs one action against the current screenshot's coordinate space.
 // It returns a short result for the model.
 func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, error) {
+	return h.exec(ctx, a, shot, nil)
+}
+
+func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) (string, error) {
 	if err := context.Cause(ctx); err != nil {
 		return "", err
 	}
@@ -150,7 +161,7 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 	}
 	switch a.Op {
 	case "click", "double_click", "right_click", "middle_click", "move":
-		if err := h.moveTo(ctx, a, shot); err != nil {
+		if err := h.moveAndCheck(ctx, a, shot, afterHover); err != nil {
 			return "", err
 		}
 		if a.Op == "move" {
@@ -236,7 +247,7 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 		return h.launch(ctx, a.App)
 
 	case "open_url", "browser_navigate":
-		return h.openURL(ctx, a.URL, a.Op == "browser_navigate")
+		return h.openURL(ctx, a.URL, a.Op == "browser_navigate", a.focusedOnly)
 
 	case "omarchy":
 		if h.Catalog == nil {
@@ -339,6 +350,17 @@ func (a Action) global(shot *screen.Shot, x, y float64) (float64, float64) {
 }
 
 func (h *Hands) moveTo(ctx context.Context, a Action, shot *screen.Shot) error {
+	return h.moveAndCheck(ctx, a, shot, nil)
+}
+
+// The overlay draws a second cursor into screenshots. Keep that drawing
+// away from the label during the last on-screen check after a real warp.
+type deferredCursor interface {
+	MoveUnpublished(x, y float64) error
+	ShowPosition(x, y float64)
+}
+
+func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) error {
 	if a.X == nil || a.Y == nil {
 		return fmt.Errorf("needs x and y")
 	}
@@ -346,21 +368,49 @@ func (h *Hands) moveTo(ctx context.Context, a Action, shot *screen.Shot) error {
 		return fmt.Errorf("no screenshot to map coordinates")
 	}
 	gx, gy := a.global(shot, *a.X, *a.Y)
-	if err := h.setCursor(gx, gy); err != nil {
+	move := h.Pointer.MoveCursor
+	quiet, ok := h.Pointer.(deferredCursor)
+	if ok && afterHover != nil {
+		move = quiet.MoveUnpublished
+	}
+	if err := h.trackCursor(gx, gy, move); err != nil {
 		return err
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if afterHover != nil {
+		if err := afterHover(); err != nil {
+			return err
+		}
+	}
+	if a.Label != "" || a.Icon != "" {
+		// Hyprland and uinput use different queues. Read the compositor's
+		// actual logical position after the warp and before any press.
+		x, y, err := h.Pointer.CursorPos()
+		if err != nil || !(math.Abs(x-gx) <= 1 && math.Abs(y-gy) <= 1) {
+			return fmt.Errorf("cursor did not reach the verified target")
+		}
+	}
+	if ok && afterHover != nil {
+		quiet.ShowPosition(gx, gy)
 	}
 	// A user can take the pointer back while a move is in flight.
 	return context.Cause(ctx)
 }
 
 func (h *Hands) setCursor(x, y float64) error {
+	return h.trackCursor(x, y, h.Pointer.MoveCursor)
+}
+
+func (h *Hands) trackCursor(x, y float64, move func(float64, float64) error) error {
 	h.mu.Lock()
 	h.expected = [2]float64{x, y}
 	h.haveExp = true
 	h.moving++
 	h.moves++
 	h.mu.Unlock()
-	err := h.Pointer.MoveCursor(x, y)
+	err := move(x, y)
 	h.mu.Lock()
 	h.moving--
 	h.mu.Unlock()
@@ -487,7 +537,7 @@ func normalizeURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, error) {
+func (h *Hands) openURL(ctx context.Context, raw string, sameTab, focusedOnly bool) (string, error) {
 	target, err := normalizeURL(raw)
 	if err != nil {
 		return "", err
@@ -498,6 +548,13 @@ func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, 
 		defer cancel()
 		if h.Browser.Available(bctx) {
 			if sameTab {
+				if focusedOnly {
+					t, err := h.Browser.FocusedTab(bctx)
+					if err != nil {
+						return "", err
+					}
+					return "navigated", h.Browser.Navigate(bctx, t.ID, target)
+				}
 				if t, err := h.Browser.ActiveTab(bctx); err == nil && t != nil {
 					h.tabID = t.ID
 					return "navigated", h.Browser.Navigate(bctx, t.ID, target)
@@ -540,9 +597,16 @@ func (h *Hands) focusBrowserWindow(ctx context.Context) error {
 	return nil
 }
 
-func (h *Hands) activeTab(ctx context.Context) (string, error) {
+func (h *Hands) activeTab(ctx context.Context, focusedOnly bool) (string, error) {
 	if h.Browser == nil || !h.Browser.Available(ctx) {
 		return "", fmt.Errorf("browser control unavailable (start Chromium with --remote-debugging-port)")
+	}
+	if focusedOnly {
+		t, err := h.Browser.FocusedTab(ctx)
+		if err != nil {
+			return "", err
+		}
+		return t.ID, nil
 	}
 	if t, err := h.Browser.ActiveTab(ctx); err == nil && t != nil {
 		h.tabID = t.ID
@@ -557,7 +621,7 @@ func (h *Hands) activeTab(ctx context.Context) (string, error) {
 func (h *Hands) browser(ctx context.Context, a Action) (string, error) {
 	bctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	tab, err := h.activeTab(bctx)
+	tab, err := h.activeTab(bctx, a.focusedOnly)
 	if err != nil {
 		return "", err
 	}

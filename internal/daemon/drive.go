@@ -23,6 +23,17 @@ type glidePointer struct {
 
 func (g *glidePointer) CursorPos() (float64, float64, error) { return g.h.CursorPos() }
 
+// A verified click needs to inspect the actual hovered control before the
+// companion is drawn over it. grim excludes the real hardware pointer.
+func (g *glidePointer) MoveUnpublished(x, y float64) error {
+	g.d.beginDrive()
+	return g.h.MoveCursor(x, y)
+}
+
+func (g *glidePointer) ShowPosition(x, y float64) {
+	g.d.publishCursor(x, y, 60)
+}
+
 func (g *glidePointer) MoveCursor(x, y float64) error {
 	g.d.beginDrive()
 	g.d.mu.Lock()
