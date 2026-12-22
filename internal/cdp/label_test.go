@@ -46,6 +46,15 @@ func TestClickLabelChromium(t *testing.T) {
 	  document.onmousedown = document.onclick = e =>
 	    events.push([e.type, e.target.closest('[id]')?.id, e.isTrusted]);
 	`)
+	t.Run("wrong site after launch", func(t *testing.T) {
+		eval(t, `document.body.innerHTML = '<button>Compose</button>'`)
+		if err := c.ClickLabelOnHost(ctx, "Compose", "mail.google.com"); !errors.Is(err, ErrLabelNotFound) {
+			t.Fatal(err)
+		}
+		if got := eval(t, "events"); got != "[]" {
+			t.Fatal(got)
+		}
+	})
 	for _, tc := range []struct {
 		name, html, label string
 		want              error

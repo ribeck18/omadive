@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"net/url"
 	"strings"
 )
 
@@ -20,12 +21,24 @@ var (
 // page. It ignores case and whitespace differences. No background tabs,
 // scrolling, partial matches or guessed coordinates are used.
 func (c *Client) ClickLabel(ctx context.Context, label string) error {
+	return c.ClickLabelOnHost(ctx, label, "")
+}
+
+// ClickLabelOnHost also verifies the destination of a preceding launch.
+// A tab opening in the background cannot redirect a click to another site.
+func (c *Client) ClickLabelOnHost(ctx context.Context, label, host string) error {
 	if strings.TrimSpace(label) == "" {
 		return ErrLabelNotFound
 	}
 	tab, err := c.FocusedTab(ctx)
 	if err != nil {
 		return err
+	}
+	if host != "" {
+		u, err := url.Parse(tab.URL)
+		if err != nil || normalizeHost(u.Hostname()) != normalizeHost(host) {
+			return ErrLabelNotFound
+		}
 	}
 	target, err := json.Marshal(map[string]string{"url": tab.URL, "label": label})
 	if err != nil {
