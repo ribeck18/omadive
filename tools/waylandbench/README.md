@@ -36,3 +36,18 @@ These measurements isolate local overhead. The simulated services both accept 5 
 `TestWaylandInbox` needs `grim`, `tesseract` and English language data. It renders an [offline inbox](testdata/inbox.html) on a 5120 × 2880 display at 2× scale. The harness intercepts the Gmail launch and reveals that page. Omadive uses screen pixels and a virtual pointer. The mock provider checks for the fixture's blue button in the verification crop and makes no speech action proposals. DevTools observes the page's trusted click log and draft visibility.
 
 The held push-to-talk case feeds cumulative transcript updates. It requires a visible draft after exactly one correct click before allowing key release. The typed case supplies a labeled tool call with no coordinates. Two adversarial cases require an error with zero clicks. One shows two identical Compose controls and the other covers Compose with a Delete button after capture. Timings start at transcript or typed input delivery and exclude microphone recognition, cloud inference and Gmail network latency.
+
+## Optional live OpenAI inbox trial
+
+`TestOpenAIInbox` is a **billable** test. It skips unless `OMADIVE_OPENAI_INBOX` explicitly selects one mode. It uses the configured OpenAI key and Realtime model, a fresh private display and the synthetic inbox above. Voice modes need FFmpeg to decode the [AI-generated speech recording](testdata/command.opus) made with OpenAI's Marin voice. The normal offline benchmark flag alone never enables this test.
+
+```sh
+# Choose one. Each invocation opens a separate provider session.
+OMADIVE_OPENAI_INBOX=ptt go test -count=1 -v -run '^TestOpenAIInbox$' ./tools/waylandbench
+OMADIVE_OPENAI_INBOX=vad go test -count=1 -v -run '^TestOpenAIInbox$' ./tools/waylandbench
+OMADIVE_OPENAI_INBOX=typed go test -count=1 -v -run '^TestOpenAIInbox$' ./tools/waylandbench
+```
+
+The recording asks for Gmail, a new email to John Doe, the subject “Hello World”, a Python script and finally a send. The test intercepts the URL launch and allows only a single left click on Compose. It cancels at the main response's first proposed tool, before entering a recipient, typing or sending. The typed trial starts with the inbox visible and requests just the Compose click. No real microphone, personal shortcuts, physical input devices, accounts or desktop frames enter the experiment.
+
+The voice clock starts at the first of 150 ms of leading silence. Push-to-talk (`ptt`) includes connection setup while audio buffers. Hands-free (`vad`) starts with the main socket connected and waits for server speech detection. Both must produce live transcript updates, a trusted Compose click and a visible draft **before playback ends**, followed by an audio commit. This measures the speech and visual verification path including network delays. Gmail's actual page load time and physical Hyprland input remain outside this test.
