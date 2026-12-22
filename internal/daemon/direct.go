@@ -385,6 +385,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.DesktopTools(cfg.Provider),
 		VoiceReply: cfg.Provider == "gemini" && cfg.VoiceReply, ResumeHandle: *resume,
 		LiveTranscription: cfg.Provider == "openai" && r.continuous,
+		OpenAIFastMode:    cfg.Provider == "openai" && cfg.OpenAIFastMode,
 	})
 	if err != nil {
 		// A rejected handle must not strand an always-live listener.
@@ -512,6 +513,10 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 				transcript = ""
 			}
 		case stream.EventTurnEnd:
+			if m := e.Decision; m.Transport != "" {
+				log.Printf("stream %s revision=%d transport=%s decision=%s depth=%d steered=%t tier=%s planning=%s",
+					cfg.Provider, e.Live, m.Transport, m.Elapsed.Round(time.Millisecond), m.Depth, m.Steered, m.ServiceTier, m.Planning)
+			}
 			if e.Live == 0 {
 				transcript = ""
 			}
@@ -551,9 +556,13 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		if !t.FrameSent.IsZero() {
 			capture, inference = t.FrameSent.Sub(t.FrameStarted), t.Received.Sub(t.FrameSent)
 		}
-		log.Printf("stream %s tool=%q op=%s args=%q capture-to-send=%s frame-to-call=%s exec=%s success=%t early=%t method=%s failure=%s duplicate=%t",
+		var speech string
+		if t.SpeechToAction > 0 {
+			speech = fmt.Sprintf(" speech-to-action=%s during-speech=%t", t.SpeechToAction.Round(time.Millisecond), t.DuringSpeech)
+		}
+		log.Printf("stream %s tool=%q op=%s args=%q capture-to-send=%s frame-to-call=%s exec=%s success=%t early=%t method=%s failure=%s duplicate=%t%s",
 			cfg.Provider, t.Name, t.Operation, t.Arguments, capture.Round(time.Millisecond), inference.Round(time.Millisecond),
-			t.Executed.Sub(t.Received).Round(time.Microsecond), t.Err == nil, t.Early, t.Targeting, t.Failure, t.Replayed)
+			t.Executed.Sub(t.Received).Round(time.Microsecond), t.Err == nil, t.Early, t.Targeting, t.Failure, t.Replayed, speech)
 	}
 	err = loop.Run(ctx)
 	if completed.Load() {

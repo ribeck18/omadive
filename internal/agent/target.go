@@ -66,14 +66,20 @@ func (d *desktopRequest) stillOnPreviousScreen(w *hypr.Window) bool {
 // Never keep the action queue busy polling for a control on the wrong tab.
 func (r *streamRun) groundedClick(j *streamJob) (string, error) {
 	if j.superseded() {
-		return "", errors.New("instruction changed during target lookup")
+		return "", errSpeechChanged
 	}
 	out, err := r.clickOnce(j)
-	if err == nil || j.ctx.Err() != nil {
+	if err == nil {
 		return out, err
 	}
 	if j.pressPossible && !errors.Is(err, errCursorMiss) {
 		return "", fmt.Errorf("%w. The click may have taken effect. Inspect the screen before repeating it", err)
+	}
+	if j.superseded() {
+		return "", errSpeechChanged
+	}
+	if j.ctx.Err() != nil {
+		return out, err
 	}
 	return "", fmt.Errorf("%w. Check the active tab or window and switch if needed. Try a keyboard shortcut, Tab between fields, browser elements or the exact control label", err)
 }
@@ -132,6 +138,11 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		return "", fmt.Errorf("previous window still visible after navigation: %w", grounding.ErrNotFound)
 	}
 	if single {
+		// Window lookup and CDP discovery may have waited on IPC. Both
+		// exact-label backends can activate the control on their first call.
+		if j.superseded() {
+			return "", errSpeechChanged
+		}
 		if useCDP {
 			j.timing.Targeting = "cdp"
 			check, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -191,22 +202,25 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 			return "", err
 		}
 	}
-	current := func() bool {
-		if j.superseded() {
-			return false
-		}
+	current := func() error {
 		if w != nil {
 			now, err := r.window()
 			if err != nil || now.Address != w.Address || now.PID != w.PID || now.At != w.At || now.Size != w.Size ||
 				now.Class != w.Class || now.Title != w.Title {
-				return false
+				return errTargetChanged
 			}
 		}
 		latest := r.Screen.Latest()
-		return latest != nil && latest.Monitor == shot.Monitor
+		if latest == nil || latest.Monitor != shot.Monitor {
+			return errTargetChanged
+		}
+		if j.superseded() {
+			return errSpeechChanged
+		}
+		return nil
 	}
-	if !current() {
-		return "", errTargetChanged
+	if err := current(); err != nil {
+		return "", err
 	}
 	// Hover can open a popover or change the layout. Capture the actual
 	// hover state before pressing, while the companion is still out of
@@ -231,8 +245,8 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 				return errTargetChanged
 			}
 		}
-		if !current() {
-			return errTargetChanged
+		if err := current(); err != nil {
+			return err
 		}
 		j.pressPossible = true
 		return nil

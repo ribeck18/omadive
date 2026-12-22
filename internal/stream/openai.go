@@ -17,7 +17,7 @@ import (
 // independent of the microphone and works without a WebSocket for typed tasks.
 type OpenAI struct {
 	URL          string // transcription endpoint override for tests
-	ResponsesURL string // Responses endpoint override for tests
+	ResponsesURL string // ws(s) enables live Responses, http(s) uses POST only
 }
 
 func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error) {
@@ -28,7 +28,11 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	client := newResponsesClient(p.ResponsesURL, cfg)
+	responsesEndpoint := p.ResponsesURL
+	if strings.HasPrefix(responsesEndpoint, "ws") {
+		responsesEndpoint = "http" + strings.TrimPrefix(responsesEndpoint, "ws")
+	}
+	client := newResponsesClient(responsesEndpoint, cfg)
 	var asr *socket
 	var endpoint string
 	if cfg.LiveTranscription {
@@ -60,6 +64,14 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 		asr: asr, speech: openAISpeech{endpoint: endpoint},
 		client: client, prompt: cfg.SystemPrompt, tools: cfg.Tools,
 	}
+	if asr != nil && (p.ResponsesURL == "" || strings.HasPrefix(p.ResponsesURL, "ws")) {
+		ready := make(chan struct{})
+		s.live = &liveResponses{ctx: lifetime, key: cfg.APIKey, url: strings.Replace(client.endpoint, "http", "ws", 1), ready: ready}
+		s.workers.Go(func() {
+			defer close(ready)
+			s.live.warm()
+		})
+	}
 	go s.run()
 	return s, nil
 }
@@ -70,6 +82,7 @@ type openAISession struct {
 	events chan Event
 	asr    *socket
 	client responsesClient
+	live   *liveResponses
 	tools  []ToolDecl
 
 	// Audio never waits on HTTP. If both locks are needed, take audioMu first.
@@ -77,11 +90,12 @@ type openAISession struct {
 	pcm     pcm24
 	speech  openAISpeech
 
-	mu            sync.Mutex
-	workers       sync.WaitGroup
-	prompt, frame string
-	history       []exchange
-	turn          *desktopTurn
+	mu      sync.Mutex
+	workers sync.WaitGroup
+	prompt  string
+	frame   []byte
+	history []exchange
+	turn    *desktopTurn
 }
 
 func (s *openAISession) Events() <-chan Event { return s.events }
@@ -130,6 +144,9 @@ func (s *openAISession) run() {
 	}
 	s.mu.Unlock()
 	s.workers.Wait()
+	if s.live != nil {
+		s.live.close()
+	}
 }
 
 type openAIError struct{ Code, Message string }

@@ -44,6 +44,7 @@ var settings = []setting{
 	{"openai_api_key", "Direct streaming", "Prefer OPENAI_API_KEY or the keyring via omadive setup."},
 	{"gemini_model", "Direct streaming", "Gemini Live model ID."},
 	{"openai_model", "Direct streaming", "OpenAI Responses model for desktop actions. Audio goes to transcription only."},
+	{"openai_fast_mode", "Direct streaming", "Set true to request OpenAI Fast processing for desktop decisions at higher rates.\nFalse keeps the OpenAI project's default tier."},
 	{"always_live", "Direct streaming", "Start listening at startup. Gemini streams screen changes. OpenAI sends the latest frame with decisions.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
 	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30). Gemini Live caps video at 1 FPS."},
 	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},

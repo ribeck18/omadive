@@ -254,6 +254,23 @@ func TestUpdateRespectsTOMLScopeAndRefusesInvalidFiles(t *testing.T) {
 	}
 }
 
+func TestOpenAIFastModeOptIn(t *testing.T) {
+	c, err := decode(`provider = "openai"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.OpenAIFastMode || !strings.Contains(Template(c), "# openai_fast_mode = false\n") {
+		t.Fatal("OpenAI Fast mode must be disabled by default")
+	}
+	for _, enabled := range []bool{true, false} {
+		c.OpenAIFastMode = enabled
+		got, err := decode(Template(c))
+		if err != nil || got.OpenAIFastMode != enabled {
+			t.Fatalf("openai_fast_mode = %v failed round-trip: %v", enabled, err)
+		}
+	}
+}
+
 func TestOpenAIUsesResponsesModel(t *testing.T) {
 	for _, model := range []string{"gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-2025-08-28", "gpt-6.1-terra", "gpt-6-luna"} {
 		cfg, err := decode("provider = \"openai\"\nopenai_model = \"" + model + "\"")

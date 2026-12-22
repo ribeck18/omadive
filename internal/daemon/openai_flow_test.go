@@ -173,6 +173,46 @@ type flowServer struct {
 	samples      int
 }
 
+func TestDirectOpenAIInFlightAtSpeechEnd(t *testing.T) {
+	f := setupDirect(t)
+	keys := &flowKeys{actions: make(chan string, 2)}
+	f.d.hands.Keys = keys
+	prompt := stream.SystemPrompt("", "")
+	f.d.direct.update(prompt)
+	p := startOpenAIFlow(t, f, prompt)
+	p.speak("Can you")
+	for f.d.snapshot().Transcript != "Can you" {
+		select {
+		case <-p.ctx.Done():
+			t.Fatal("the introductory words did not reach the UI")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	f.m.feed(strings.Repeat("aa", 1600))
+	p.speak(" press Tab")
+	const words = "Can you press Tab"
+	first := p.next(words, 1)
+	p.send(p.primary, `{"type":"input_audio_buffer.committed","item_id":"full"}`)
+	p.send(p.primary, `{"type":"conversation.item.input_audio_transcription.completed","item_id":"full","transcript":"Can you press Tab"}`)
+	for f.d.snapshot().State != "thinking" {
+		select {
+		case <-p.ctx.Done():
+			t.Fatal("missing speech end")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	first.respond <- `{"status":"completed","output":[{"type":"function_call","call_id":"tab","name":"key","arguments":"{\"combo\":\"Tab\"}"}]}`
+	p.results = append(p.results, "tab")
+	next := p.next(words, 2)
+	if len(keys.actions) != 1 || <-keys.actions != "key Tab" {
+		t.Fatal("expected exactly one Tab before the final continuation")
+	}
+	next.respond <- `{"status":"completed","output":[]}`
+	if reply := f.d.handle(ipc.Request{Cmd: "stop"}); !reply.OK {
+		t.Fatal(reply.Error)
+	}
+}
+
 func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -350,5 +390,72 @@ func (p *flowServer) call(id, name, args, speech string, wantFrame int) {
 	p.t.Helper()
 	r := p.next(speech, wantFrame)
 	p.results = append(p.results, id)
+	r.call(id, name, args)
+}
+
+func (r flowRequest) call(id, name, args string) {
 	r.respond <- fmt.Sprintf(`{"status":"completed","output":[{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}]}`, id, name, args)
+}
+
+// Hold the first desktop write open until the second decision has actually
+// reached the model. A loop that merely buffers audio until the write ends
+// cannot pass. No browser or mail-specific speech recognition is involved.
+func TestDirectOpenAIPlansWhileActing(t *testing.T) {
+	f := setupDirect(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	opened := make(chan string, 2)
+	f.d.hands.TypeText = func(ctx context.Context, text string) error {
+		if text != "Mercury" {
+			t.Errorf("unexpected typed text %q", text)
+		}
+		close(started)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return nil
+		}
+	}
+	f.d.hands.Start = func(name string, args ...string) error {
+		opened <- name + " " + strings.Join(args, " ")
+		return nil
+	}
+	prompt := stream.SystemPrompt("", "")
+	f.d.direct.update(prompt)
+	p := startOpenAIFlow(t, f, prompt)
+	const first = "Type Mercury"
+	const more = " and open https://project.example.org"
+	p.speak(first)
+	p.call("title", "type", `{"text":"Mercury"}`, first, 1)
+	select {
+	case <-started:
+	case <-p.ctx.Done():
+		t.Fatal("desktop write never started")
+	}
+	f.m.feed(strings.Repeat("aa", 1600))
+	p.audio()
+	p.speak(more)
+	// No orphaned call or imaginary success while typing is blocked.
+	p.results = nil
+	ahead := p.next(first+more, 1)
+	body, _ := json.Marshal(ahead.Input)
+	if !bytes.Contains(body, []byte("Action in progress")) || !bytes.Contains(body, []byte("Mercury")) {
+		t.Fatal("planner missed the ongoing action")
+	}
+	ahead.call("site", "open_url", `{"url":"https://project.example.org"}`)
+	select {
+	case <-opened:
+		t.Fatal("proposal overtook its dependency")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	p.results = []string{"title", "site"}
+	r := p.next(first+more, 3)
+	if len(opened) != 1 || <-opened != "xdg-open https://project.example.org" {
+		t.Fatal("did not use the prepared next action exactly once")
+	}
+	r.respond <- `{"status":"completed","output":[]}`
+	if reply := f.d.handle(ipc.Request{Cmd: "stop"}); !reply.OK {
+		t.Fatal(reply.Error)
+	}
 }

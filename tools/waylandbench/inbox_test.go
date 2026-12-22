@@ -116,7 +116,7 @@ func (*inboxSession) Close() error                                { return nil }
 
 func TestWaylandInbox(t *testing.T) {
 	benchmarkDuration(t)
-	for _, mode := range []string{"ContinuousSpeech", "TabRecovery", "RenameNotebook", "TypedLabel", "Ambiguous", "Obscured"} {
+	for _, mode := range []string{"ContinuousSpeech", "TabRecovery", "RenameNotebook", "InterleavedNotebook", "TypedLabel", "Ambiguous", "Obscured"} {
 		t.Run(mode, func(t *testing.T) { runInbox(t, mode) })
 	}
 }
@@ -152,17 +152,22 @@ func (s *liveScript) next() liveInput {
 	in := inboxEvent(s.t, s.ctx, s.live, "live response request")
 	if in.Revision <= s.revision || in.ID != "speech" || in.Text != s.words || in.lastCall != s.lastID ||
 		len(in.frame) == 0 || !strings.Contains(in.Focus, "chromium") {
-		s.t.Fatalf("unexpected live input %+v, last result %q (want %q, %q)", in.LiveRequest, in.lastCall, s.words, s.lastID)
+		s.t.Fatalf("unexpected live input %q rev %d %q, focus %q, frame %d bytes, last result %q (want %q, %q)",
+			in.ID, in.Revision, in.Text, in.Focus, len(in.frame), in.lastCall, s.words, s.lastID)
 	}
 	s.revision = in.Revision
 	return in
 }
 
-func (s *liveScript) try(name, args string) string {
-	s.t.Helper()
+func (s *liveScript) propose(name, args string) {
 	s.lastID = fmt.Sprintf("live-%d", s.revision)
 	s.events <- stream.Event{Kind: stream.EventToolCall, ID: s.lastID, Live: s.revision, Name: name, Args: []byte(args)}
 	s.events <- stream.Event{Kind: stream.EventTurnEnd, Live: s.revision}
+}
+
+func (s *liveScript) try(name, args string) string {
+	s.t.Helper()
+	s.propose(name, args)
 	return inboxEvent(s.t, s.ctx, s.result, name+" result")
 }
 
@@ -187,8 +192,73 @@ func (k tabKeyboard) Combo(key string) error {
 	return exec.CommandContext(k.ctx, "wtype", "-M", "ctrl", "-k", "Tab", "-m", "ctrl").Run()
 }
 
+// Keep the real pointer action in flight after writing it to the private
+// compositor. Chromium can paint the editor, but the executor cannot yet
+// report success or accept dependent input.
+type pendingClick struct {
+	agent.Keyboard
+	ctx              context.Context
+	written, release chan struct{}
+}
+
+func (k pendingClick) Click(button input.Button, count int) error {
+	if err := k.Keyboard.Click(button, count); err != nil {
+		return err
+	}
+	close(k.written)
+	select {
+	case <-k.release:
+		return nil
+	case <-k.ctx.Done():
+		return k.ctx.Err()
+	}
+}
+
+// Only the overlap case opts in to advisory updates. The original notebook
+// case still requires the post-action decision without further speech.
+type notebookPlanner struct {
+	*inboxSession
+	updates chan stream.LiveRequest
+}
+
+func (p notebookPlanner) UpdateLive(ctx context.Context, update stream.LiveRequest) {
+	select {
+	case p.updates <- update:
+	case <-ctx.Done():
+	}
+}
+
+func (s *liveScript) planRename(k pendingClick, updates <-chan stream.LiveRequest, audio chan<- agent.AudioChunk) string {
+	s.t.Helper()
+	const prefix = "Rename this notebook to "
+	s.say(strings.TrimSpace(prefix))
+	first := s.next()
+	s.propose("click", `{"label":"Rename"}`)
+	inboxEvent(s.t, s.ctx, k.written, "Rename input")
+	audio <- agent.AudioChunk{PCM: make([]byte, 800)}
+	inboxEvent(s.t, s.ctx, s.pcm, "microphone during Rename")
+	s.say(" Citrine")
+	for {
+		u := inboxEvent(s.t, s.ctx, updates, "new words and painted editor during Rename")
+		if u.Text != s.words || len(u.JPEG) == 0 || buttonPainted(u.JPEG) {
+			continue
+		}
+		if u.ID != first.ID || u.Revision != first.Revision || u.Superseded || !strings.Contains(u.Focus, "chromium") ||
+			s.lastCall.Load() != nil || len(s.live) != 0 {
+			s.t.Fatal("advisory update lost its revision or overtook the click")
+		}
+		args := fmt.Sprintf(`{"text":%q}`, strings.TrimPrefix(u.Text, prefix))
+		close(k.release)
+		if result := inboxEvent(s.t, s.ctx, s.result, "Rename result"); strings.HasPrefix(result, "ERROR") {
+			s.t.Fatal(result)
+		}
+		return args
+	}
+}
+
 func runInbox(t *testing.T, mode string) {
-	notebook := mode == "RenameNotebook"
+	overlap := mode == "InterleavedNotebook"
+	notebook := mode == "RenameNotebook" || overlap
 	recoverTab := mode == "TabRecovery"
 	speech := mode == "ContinuousSpeech" || notebook || recoverTab
 	path := "testdata/inbox.html"
@@ -204,7 +274,7 @@ func runInbox(t *testing.T, mode string) {
 		return err
 	}}
 	hands := fixture.hands()
-	if notebook || recoverTab {
+	if speech {
 		// Sway's headless seat has no keyboard. Keep an idle virtual keyboard
 		// on it so Chromium binds wl_keyboard before the first text input.
 		display := "WAYLAND_DISPLAY=" + os.Getenv("WAYLAND_DISPLAY")
@@ -212,6 +282,26 @@ func runInbox(t *testing.T, mode string) {
 	}
 	if notebook {
 		hands.TypeText = input.TypeText
+	}
+	if mode == "ContinuousSpeech" {
+		// The draft in this private page focuses the recipient just as a
+		// native editor would. Address-bar input remains simulated.
+		if _, err := browser.Eval(ctx, id, `
+			window.trustedRecipient = false;
+			const recipient = document.querySelector('#draft input');
+			document.getElementById('compose').addEventListener('click', () => {
+				queueMicrotask(() => requestAnimationFrame(() => recipient.focus()));
+			});
+			recipient.addEventListener('input', e => { if (e.isTrusted) trustedRecipient = true });
+			true`); err != nil {
+			t.Fatal(err)
+		}
+		hands.TypeText = func(ctx context.Context, text string) error {
+			if fixture.opened.Load() && text == "John" {
+				return input.TypeText(ctx, text)
+			}
+			return fixture.typeURL(ctx, text)
+		}
 	}
 	if !speech || recoverTab {
 		if err := fixture.open(); err != nil {
@@ -280,6 +370,14 @@ func runInbox(t *testing.T, mode string) {
 			}
 		},
 	}
+	var click pendingClick
+	var updates chan stream.LiveRequest
+	if overlap {
+		click = pendingClick{hands.Keys, ctx, make(chan struct{}), make(chan struct{})}
+		hands.Keys = click
+		updates = make(chan stream.LiveRequest, 8)
+		session.Session = notebookPlanner{s, updates}
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -306,13 +404,18 @@ func runInbox(t *testing.T, mode string) {
 		model := liveScript{inboxSession: s, t: t, ctx: ctx}
 		start = time.Now()
 		if notebook {
-			model.say("I'd like this notebook to be called Citrine")
-			model.next()
-			model.call("click", `{"label":"Rename"}`)
+			args := `{"text":"Citrine"}`
+			if overlap {
+				args = model.planRename(click, updates, audio)
+			} else {
+				model.say("I'd like this notebook to be called Citrine")
+				model.next()
+				model.call("click", `{"label":"Rename"}`)
+			}
 			if in := model.next(); buttonPainted(in.frame) {
 				t.Fatal("model was asked to continue before the title editor was visible")
 			}
-			model.call("type", `{"text":"Citrine"}`)
+			model.call("type", args)
 			check := func() bool {
 				got, err := browser.Eval(ctx, id, `[clicks, trustedInput > 0, editor === document.activeElement, editor.value]`)
 				return err == nil && got == `[[["rename",true]],true,true,"Citrine"]`
@@ -368,6 +471,19 @@ func runInbox(t *testing.T, mode string) {
 		model.call("click", `{"label":"Compose"}`)
 		model.next()
 		model.call("done", `{}`)
+		if mode == "ContinuousSpeech" {
+			model.say(" to John")
+			model.next()
+			model.say(" with the subject")
+			model.call("type", `{"text":"John"}`)
+			waitFor(t, "recipient input during speech", func() bool {
+				got, err := browser.Eval(ctx, id, `[trustedRecipient,document.activeElement.placeholder,document.activeElement.value]`)
+				return err == nil && got == `[true,"To","John"]`
+			})
+			t.Logf("Compose request to focused recipient and trusted text entry during speech %s", time.Since(start))
+			model.next()
+			model.call("done", `{}`)
+		}
 	} else {
 		start = time.Now()
 		text <- "Click the Compose button"

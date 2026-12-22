@@ -69,6 +69,11 @@ func (p *openAIPeer) next() postedRequest {
 
 func connectOpenAITest(t *testing.T, cfg SessionConfig, ack string) (*openAIPeer, error) {
 	t.Helper()
+	return connectOpenAITransport(t, cfg, ack, nil)
+}
+
+func connectOpenAITransport(t *testing.T, cfg SessionConfig, ack string, upgrade http.HandlerFunc) (*openAIPeer, error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 
 	cfg.APIKey = "test-key"
@@ -81,6 +86,10 @@ func connectOpenAITest(t *testing.T, cfg SessionConfig, ack string) (*openAIPeer
 			t.Error("missing authorization")
 		}
 		if r.URL.Path == "/v1/responses" {
+			if upgrade != nil && r.Method == http.MethodGet {
+				upgrade(w, r)
+				return
+			}
 			if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" {
 				t.Error("bad Responses headers")
 			}
@@ -124,7 +133,11 @@ func connectOpenAITest(t *testing.T, cfg SessionConfig, ack string) (*openAIPeer
 	}))
 	t.Cleanup(server.Close)
 	t.Cleanup(cancel)
-	session, err := (OpenAI{URL: server.URL, ResponsesURL: server.URL + "/v1/responses"}).Connect(ctx, cfg)
+	endpoint := server.URL + "/v1/responses"
+	if upgrade != nil {
+		endpoint = "ws" + strings.TrimPrefix(endpoint, "http")
+	}
+	session, err := (OpenAI{URL: server.URL, ResponsesURL: endpoint}).Connect(ctx, cfg)
 	peer := &openAIPeer{t: t, ctx: ctx, requests: requests}
 	if cfg.LiveTranscription {
 		select {

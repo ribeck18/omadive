@@ -17,6 +17,7 @@ const terraModel = "gpt-6.1-terra"
 
 type responsesClient struct {
 	endpoint, key, model string
+	fast                 bool
 }
 
 func newResponsesClient(endpoint string, cfg SessionConfig) responsesClient {
@@ -27,7 +28,7 @@ func newResponsesClient(endpoint string, cfg SessionConfig) responsesClient {
 	if model == "" || strings.HasPrefix(model, "gpt-realtime") {
 		model = terraModel
 	}
-	return responsesClient{endpoint: endpoint, key: cfg.APIKey, model: model}
+	return responsesClient{endpoint: endpoint, key: cfg.APIKey, model: model, fast: cfg.OpenAIFastMode}
 }
 
 // The same authenticated HTTP transport can serve independent preview and
@@ -46,6 +47,7 @@ type responseTool struct {
 
 type responseRequest struct {
 	Model        string            `json:"model"`
+	ServiceTier  string            `json:"service_tier,omitempty"`
 	Instructions string            `json:"instructions"`
 	Input        []any             `json:"input"`
 	Reasoning    map[string]string `json:"reasoning"`
@@ -57,6 +59,9 @@ type responseRequest struct {
 
 func (c responsesClient) request(prompt, effort string, tools []ToolDecl) responseRequest {
 	req := responseRequest{Model: c.model, Instructions: prompt, Reasoning: map[string]string{"effort": effort}}
+	if c.fast {
+		req.ServiceTier = "fast"
+	}
 	for _, tool := range tools {
 		req.Tools = append(req.Tools, responseTool{Type: "function", ToolDecl: tool})
 	}
@@ -82,9 +87,31 @@ func userMessage(text, frame string) any {
 }
 
 type responseOutput struct {
-	items []json.RawMessage
-	calls []Event
-	text  string
+	items   []json.RawMessage
+	calls   []Event
+	text    string
+	link    responseLink
+	timing  DecisionTiming
+	applied string // newer wording actually used by an automatic continuation
+}
+
+// A socket can continue from completed output without replaying the entire
+// desktop history. The stateless HTTP request is always self-contained.
+type responseLink struct {
+	id      string
+	depth   int
+	results []any
+	words   string
+	jpeg    []byte
+	final   bool // the final wording has already been confirmed on this chain
+}
+
+type responseData struct {
+	ID, Status  string
+	ServiceTier string `json:"service_tier"`
+	Error       struct{ Code, Type string }
+	Output      []json.RawMessage
+	Incomplete  struct{ Reason string } `json:"incomplete_details"`
 }
 
 func (c responsesClient) do(ctx context.Context, body responseRequest) (responseOutput, error) {
@@ -104,11 +131,7 @@ func (c responsesClient) do(ctx context.Context, body responseRequest) (response
 		return out, redactKey(err, c.key)
 	}
 	defer resp.Body.Close()
-	var data struct {
-		Status string
-		Error  struct{ Code, Type string }
-		Output []json.RawMessage
-	}
+	var data responseData
 	// Never send error bodies (which can quote user input) to the daemon log.
 	err = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data)
 	if resp.StatusCode != http.StatusOK || data.Error.Code != "" {
@@ -121,8 +144,20 @@ func (c responsesClient) do(ctx context.Context, body responseRequest) (response
 	if err != nil {
 		return out, fmt.Errorf("OpenAI Responses: %w", err)
 	}
-	if data.Status != "completed" {
+	return data.validated()
+}
+
+func (data responseData) validated() (responseOutput, error) {
+	var out responseOutput
+	if data.Status != "completed" || data.Error.Code != "" {
 		return out, fmt.Errorf("OpenAI Responses: response %q was not completed", data.Status)
+	}
+	// Only log known tier names. A Fast request can run at Standard rates.
+	switch data.ServiceTier {
+	case "default", "fast", "priority", "scale", "flex", "auto":
+		out.timing.ServiceTier = data.ServiceTier
+	default:
+		out.timing.ServiceTier = "unspecified"
 	}
 	// Validate the entire batch before any desktop action is exposed.
 	seen := make(map[string]bool)

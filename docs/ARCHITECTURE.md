@@ -39,7 +39,7 @@ for the old executor to finish before taking control.
 
 | Runtime state | What the direct provider receives |
 |---|---|
-| Listening enabled | Both providers receive microphone audio. Gemini receives screen changes even while idle. OpenAI receives the latest screen with each decision. Typed requests share the session. |
+| Listening enabled | Both providers receive microphone audio. Gemini receives screen changes even while idle. OpenAI receives screenshots during active requests, including updates during inference and execution. Typed requests share the session. |
 | Listening paused | No continuous stream. A typed request can open a session with text and screen images, leaving the microphone local. |
 | Daemon stopped | No capture or sharing. |
 
@@ -99,20 +99,56 @@ including buffered pre-roll. If this connection fails, final transcription
 still works. Neither socket receives images, tools or desktop instructions.
 
 The [speech scheduler](../internal/agent/speech.go) forwards the first
-partial immediately when a frame is available. It coalesces further
-words while a decision runs. The [turn manager](../internal/stream/openai_turn.go)
-sends the latest cumulative instruction, focused window title, current
-screen, preferences, shortcuts and recent tool exchanges to Terra.
-The first proposal can execute before speech ends. After a visual action
-the next decision waits for a new frame or the static-screen timeout.
-A live `done` yields until more words arrive.
+partial immediately when a frame is available. The [turn manager](../internal/stream/openai_turn.go)
+releases common introductory fragments such as “Open my” locally, so the
+next words can trigger a decision without waiting for a network round trip.
+The first decision uses the current words, focused window title, screen,
+preferences, shortcuts and recent tool exchanges. The scheduler keeps
+only the latest change per revision while a decision or tool is running.
+It never blocks the microphone on window lookup or inference.
 
-On speech commit, the driver cancels any outstanding provisional inference.
-It waits for the final transcript and any already dispatched tool results
-in either order before asking Terra to finish the task. The executor checks
+The [Responses socket](../internal/stream/responses_live.go) connects in
+parallel with capture. Speech detection can prefill the instruction and
+tool prefix with `generate: false` while transcription catches up. The
+first actionable words proceed even if that request is still pending.
+After `response.created`, updates coalesce over 200 ms into at most one
+[`response.steer`](https://developers.openai.com/api/docs/guides/steering)
+per decision. A steer can contain updated wording, changed pixels or both.
+The server can continue automatically or queue the update until its
+client tool receives results. The driver distinguishes an accepted update
+from one used by the current proposal. It never acts on argument deltas.
+
+The [planner](../internal/stream/openai_ahead.go) can start one independent
+HTTP decision while an action is still running. It waits 40 ms to skip
+quick operations and has a three-second limit. It sees the current action
+as provisional data. It cannot deliver events or access the desktop.
+The executor reports actual results before a prepared step can be used.
+The next decision never waits for an unfinished prediction. Changed words,
+failed or replayed actions, interruption and speech commit discard the plan.
+Only a single launch, URL, browser inspection or navigation, or verified
+label click can qualify. Screen-dependent targets require the same window,
+title and image. A literal app or URL supplied by the user can be independent
+of the pixels. The normal routing, validation and execution checks still apply.
+
+After a visual action, a fresh frame releases the next decision. If more
+speech arrives, the timeout can shorten to 50 ms after the next eligible
+sample. The usual timeout is at least 400 ms. A live `done` yields until
+new words arrive or the screen changes. Up to two
+screen-only rechecks after new words or a visual action cover delayed rendering. Identical
+JPEG heartbeats do not trigger decisions.
+
+On speech commit, the driver lets a pending decision continue. It holds
+any resulting action until the final transcript confirms the instruction.
+If the words changed, it drops the proposal and cancels any outstanding
+request. A matching action keeps the original revision and screen.
+The driver waits for the final transcript and all dispatched tool results
+before asking Terra to finish the task. The executor checks
 for repeated actions at this transition. A new request cancels the previous
-inference and invalidates its queued events. Corrections cannot undo
-previously dispatched desktop input.
+inference and invalidates its queued events. An ordered typed-request
+boundary keeps old calls from borrowing the new request's authorization.
+Corrections cancel pending input and lookups while preserving the original
+tool IDs for reporting. They cannot undo previously dispatched desktop input.
+See the [event sequence and live measurements](INTERLEAVING.md).
 
 ### Browser selection and recovery
 
@@ -182,12 +218,22 @@ When `voice_reply = false`, Omadive requests concise tool replies and
 discards returned audio. The API may still generate audio.
 
 **OpenAI** opens `/v1/realtime?intent=transcription` only for voice input.
-The [Responses client](../internal/stream/responses.go) sends independent
-`POST /v1/responses` requests with `store: false`. It carries encrypted
-reasoning items alongside their function calls and results in bounded
-in-memory history. The latest screenshot replaces prior frames. Only a
-completed response can dispatch a batch. Routine decisions use low
-reasoning effort. After a failed tool or three rounds of desktop actions, Terra uses medium effort.
+Spoken decisions use [Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
+on `/v1/responses` with `store: false`. A matching `previous_response_id`
+lets the next request send just the tool results, new words and changed
+images as input. The driver rebuilds after six linked responses, including
+warmup and automatic continuations. It rebuilds on retracted wording to
+avoid inheriting a queued update. A matching final transcript confirms
+the existing request once. The [HTTP client](../internal/stream/responses.go)
+handles typed input, independent work and transport fallback. Standalone
+requests include the current instruction, latest image and bounded history
+of complete tool exchanges with their encrypted reasoning items. Only a
+completed and validated response can dispatch a batch. For short initial navigation
+requests during speech, Terra uses reasoning effort `none` with the same
+tools and desktop context. Routine decisions use low reasoning effort.
+After a failed tool or three rounds of desktop actions, Terra uses medium effort.
+The optional `openai_fast_mode` setting requests the higher-priced
+`fast` service tier. By default the client omits `service_tier`.
 A click preview receives just its own crop, instructions and verification
 tool. Its result cannot dispatch a desktop action. The OpenAI driver
 never requests or plays spoken replies. Setup also checks model access
@@ -481,7 +527,10 @@ go test ./internal/agent ./internal/cdp ./internal/daemon ./internal/stream
 
 Focused regressions include [single-destination browser launches](../internal/agent/browser_routes_test.go),
 [tab switching after failed clicks](../internal/agent/target_test.go),
-[immediate partial transcripts and retries](../internal/agent/speech_test.go)
+[immediate partial transcripts and retries](../internal/agent/speech_test.go),
+[live steering and screen changes](../internal/agent/interleave_test.go),
+[Responses wire order](../internal/stream/responses_live_test.go),
+[planning during execution](../internal/daemon/openai_flow_test.go)
 and [continuous listening, reconnects and paused typing](../internal/daemon/direct_test.go).
 The historical [OpenAI report](OPENAI-VERIFICATION.md) covers an earlier build.
 

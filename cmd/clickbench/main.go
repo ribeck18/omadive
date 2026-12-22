@@ -135,6 +135,7 @@ func measure(ctx context.Context, name string, seed uint32, duration time.Durati
 			return empty, err
 		}
 		opts.APIKey, opts.Model = cfg.ResolveProviderKey(), cfg.ProviderModel()
+		opts.OpenAIFastMode = name == "openai" && cfg.OpenAIFastMode
 		if opts.APIKey == "" {
 			return empty, errors.New("no provider API key configured")
 		}

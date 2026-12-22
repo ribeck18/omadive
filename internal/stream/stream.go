@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 type SessionConfig struct {
@@ -18,6 +19,7 @@ type SessionConfig struct {
 	Thinking          string // Gemini only: "minimal" (default) or "low"
 	ResumeHandle      string // most recent resumable handle, if supported
 	LiveTranscription bool   // deliver provisional speech while audio is still arriving
+	OpenAIFastMode    bool   // opt in to higher-priced Responses processing
 }
 
 // ToolDecl describes a function whose arguments follow a JSON object schema.
@@ -43,6 +45,7 @@ const (
 	EventSpeechEnd       // server VAD detected the end of a user turn
 	EventLiveTranscript  // cumulative provisional text for the current utterance
 	EventLiveUnavailable // partials unavailable, final transcription remains active
+	EventTextStart       // ordered boundary after retiring the previous request
 )
 
 type Event struct {
@@ -50,6 +53,7 @@ type Event struct {
 	Obsolete     <-chan struct{} // closed when a newer request supersedes queued events
 	ID, Name     string          // tool call ID and function name, or speech item ID
 	Live         uint64          // live response revision, zero for ordinary responses
+	LiveText     string          // wording used by an automatic steering continuation
 	Args         json.RawMessage // complete arguments for one call
 	MoreInBatch  bool            // more tool calls follow in the same provider response
 	IDs          []string        // cancelled calls, empty cancels all pending calls
@@ -58,6 +62,16 @@ type Event struct {
 	Audio        []byte          // 24 kHz mono signed PCM16 LE
 	ResumeHandle string          // EventResume or EventGoAway
 	Err          error           // EventError
+	Decision     DecisionTiming  // completed OpenAI decisions, excludes transcript and screen data
+}
+
+type DecisionTiming struct {
+	Transport   string
+	ServiceTier string // actual tier reported by OpenAI
+	Planning    string // whether a concurrent decision was used or discarded
+	Elapsed     time.Duration
+	Depth       int
+	Steered     bool
 }
 
 type Provider interface {
@@ -84,11 +98,27 @@ type Continuer interface {
 	Continue(ctx context.Context) error
 }
 
+// TextTurnSender places EventTextStart before the first output of a typed
+// request. The executor can interrupt immediately, then drain old events
+// without granting them the new request's permission to act.
+type TextTurnSender interface {
+	SendTextTurn(ctx context.Context, text string) error
+}
+
 // LiveRequest updates the current conversation during an utterance. ID is
 // the server VAD item for this utterance.
 type LiveRequest struct {
 	Revision        uint64
 	ID, Text, Focus string
+	Window          string // local identity for prepared actions, never sent to the provider
+	JPEG            []byte // immutable image paired with this revision
+	Superseded      bool   // the prior wording was corrected or withdrawn
+}
+
+// LiveUpdater receives coalesced speech and desktop changes even during
+// inference and tool execution. Updates cannot authorize a second batch.
+type LiveUpdater interface {
+	UpdateLive(context.Context, LiveRequest)
 }
 
 var (

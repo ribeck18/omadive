@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const emptyResponse = `{"status":"completed","output":[]}`
@@ -73,6 +74,43 @@ func TestOpenAIResponsesTypedAndRecovery(t *testing.T) {
 	p.event(EventTurnEnd)
 }
 
+func TestOpenAIFirstDestinationDoesNotQueueBehindPreamble(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.speechStart("a")
+	p.transcription(liveAck)
+	live := p.Session.(LiveResponder)
+	for i, words := range []string{"Open", "Open my"} {
+		rev := uint64(i + 1)
+		p.must(live.RespondLive(p.ctx, LiveRequest{ID: "a", Revision: rev, Text: words}))
+		if e := p.event(EventTurnEnd); e.Live != rev {
+			t.Fatal(e)
+		}
+	}
+	p.must(live.RespondLive(p.ctx, LiveRequest{ID: "a", Revision: 3, Text: "Open my calendar"}))
+	r := p.next()
+	if !strings.Contains(r.body, "Open my calendar") || !strings.Contains(r.body, `"effort":"none"`) {
+		t.Fatal(r.body)
+	}
+	r.respond <- completedCall("cal", "open_url", `{"url":"https://calendar.example.org"}`)
+	if e := p.event(EventToolCall); e.Live != 3 || e.ID != "cal" {
+		t.Fatal(e)
+	}
+	p.event(EventTurnEnd)
+}
+
+func TestOpenAISpeechLeadIn(t *testing.T) {
+	for _, s := range []string{"Can you", "Please open a new", "Okay, go to the", "I want you to click on", "Go ahead and launch"} {
+		if !speechLeadIn.MatchString(s) {
+			t.Errorf("would block the next words behind %q", s)
+		}
+	}
+	for _, s := range []string{"Undo", "Back", "Scroll", "Go back", "Go up", "New tab", "Open Gmail and", "Open a new browser window", "click Next", "Click OK"} {
+		if speechLeadIn.MatchString(s) {
+			t.Errorf("would suppress %q", s)
+		}
+	}
+}
+
 func TestOpenAICommitCancelsStaleProposal(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
 	p.speechStart("a")
@@ -85,6 +123,7 @@ func TestOpenAICommitCancelsStaleProposal(t *testing.T) {
 	}
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"a"}`)
 	p.event(EventSpeechEnd)
+	p.final("a", "Open Firefox instead")
 	if e := p.event(EventTurnEnd); e.Live != 1 {
 		t.Fatal(e)
 	}
@@ -93,7 +132,6 @@ func TestOpenAICommitCancelsStaleProposal(t *testing.T) {
 	case <-p.ctx.Done():
 		t.Fatal("late proposal still running")
 	}
-	p.final("a", "Open Firefox instead")
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
 	r := p.next()
 	if strings.Contains(r.body, "Chrome") || !strings.Contains(r.body, "Firefox") {
@@ -103,6 +141,91 @@ func TestOpenAICommitCancelsStaleProposal(t *testing.T) {
 	if e := p.event(EventToolCall); e.Live != 0 || e.ID != "f" {
 		t.Fatal(e)
 	}
+	p.event(EventTurnEnd)
+}
+
+func TestOpenAIProposalAcrossSpeechEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, final string
+		held, reuse bool
+	}{
+		{"transcript first", "Open Chrome", false, true},
+		{"proposal first", "Open Chrome", true, true},
+		{"ASR punctuation", "open Chrome.", true, true},
+		{"correction", "Open Firefox instead", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+			p.speechStart("a")
+			p.transcription(liveAck)
+			p.must(p.Session.(LiveResponder).RespondLive(p.ctx, LiveRequest{ID: "a", Revision: 1, Text: "Open Chrome"}))
+			r := p.next()
+			p.send(`{"type":"input_audio_buffer.committed","item_id":"a"}`)
+			p.event(EventSpeechEnd)
+			proposal := completedCall("chrome", "launch", `{"app":"Chrome"}`)
+			if tc.held {
+				r.respond <- proposal
+				// Ensure the HTTP worker finished before sending the transcript.
+				s := p.Session.(*openAISession)
+				for {
+					s.mu.Lock()
+					held := s.turn.held != nil
+					s.mu.Unlock()
+					if held {
+						break
+					}
+					select {
+					case e := <-p.Events():
+						t.Fatalf("premature event %+v", e)
+					case <-p.ctx.Done():
+						t.Fatal("response was lost")
+					case <-time.After(time.Millisecond):
+					}
+				}
+			}
+			p.final("a", tc.final)
+			if !tc.held {
+				r.respond <- proposal
+			}
+			if tc.reuse {
+				if e := p.event(EventToolCall); e.Live != 1 || e.ID != "chrome" {
+					t.Fatal(e)
+				}
+				p.must(p.SendToolResult(p.ctx, "chrome", "launch", "ok", true))
+			}
+			if e := p.event(EventTurnEnd); e.Live != 1 {
+				t.Fatal(e)
+			}
+			p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
+			next := p.next()
+			if !strings.Contains(next.body, tc.final) || strings.Contains(next.body, "function_call_output") != tc.reuse {
+				t.Fatal(next.body)
+			}
+			next.respond <- emptyResponse
+			p.event(EventTurnEnd)
+		})
+	}
+}
+
+func TestOpenAILateYieldDoesNotFinishRequest(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.speechStart("a")
+	p.transcription(liveAck)
+	p.must(p.Session.(LiveResponder).RespondLive(p.ctx, LiveRequest{ID: "a", Revision: 1, Text: "My calendar"}))
+	r := p.next()
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"a"}`)
+	p.event(EventSpeechEnd)
+	r.respond <- completedCall("yield", "done", `{}`)
+	if e := p.event(EventTurnEnd); e.Live != 1 {
+		t.Fatal(e)
+	}
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
+	p.final("a", "My calendar")
+	next := p.next()
+	if !strings.Contains(next.body, "Final spoken request") || strings.Contains(next.body, "yield") {
+		t.Fatal(next.body)
+	}
+	next.respond <- emptyResponse
 	p.event(EventTurnEnd)
 }
 

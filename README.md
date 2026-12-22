@@ -38,7 +38,7 @@ Choose a provider in setup. A new configuration defaults to Gemini. **Existing c
 | `openai` | [OpenAI Platform](https://platform.openai.com/api-keys) · `OPENAI_API_KEY` | `gpt-live-transcribe` supplies partial text, `gpt-transcribe` supplies final text and `gpt-6.1-terra` chooses actions from text, tool results and the latest screenshot. |
 | `openrouter` | [OpenRouter](https://openrouter.ai/keys) · `OPENROUTER_API_KEY` | Sends text and screenshots. Speech recognition uses local Parakeet or optional Deepgram cloud transcription. |
 
-With `provider = "openai"`, older `gpt-realtime` model settings automatically select [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra). Omadive uses the Responses API with low reasoning effort for routine work and medium effort after a failed tool or three rounds of desktop actions. OpenAI replies appear as text. A typed command while paused needs no audio connection.
+With `provider = "openai"`, older `gpt-realtime` model settings automatically select [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra). Omadive uses the Responses API. Terra uses reasoning effort `none` for a short initial navigation request during speech, `low` for routine work and `medium` after a failed tool or three rounds of desktop actions. OpenAI replies appear as text. A typed command while paused needs no audio connection.
 
 Setup checks the selected provider without sharing your microphone or screen. OpenAI setup checks the transcription connection and sends a short synthetic request with the desktop tool definitions, which can incur an API charge. A separate screen check captures a frame locally and discards it. Direct sessions need no local speech models. OpenRouter uses a local speech detector and, for local transcription, Parakeet.
 
@@ -48,7 +48,9 @@ If setup reports inaccessible `/dev/uinput` or physical pointers after package i
 
 ## Talking while Omadive works
 
-Try “Open a new browser window and go to Gmail and start composing an email.” With OpenAI, the first partial transcript becomes eligible for action as soon as a screen image is available. As you continue, the model sees the latest words, focused window, shortcuts, desktop images and results of earlier actions. Speech detection tells it when to finish the request. A short instruction, slow response or transcription outage can still delay the first action until after you finish speaking.
+Try “Open a new note and give it the title Copper Sky, then add a line for Tuesday.” With OpenAI, the agent can open the note while you are still describing it. A fragment like “Open my” waits for a target. The first clear instruction gets a decision using the latest screenshot and window title. More words and changed images can reach Terra while it is deciding. During a slow desktop action it can also prepare a next step. One executor checks the results and carries out the actions in order.
+
+See the [stream diagram and measured example](docs/INTERLEAVING.md). A short instruction, slow response or transcription outage can still delay the first action until after you finish speaking.
 
 **Actions can take effect without confirmation**, including typing, submitting forms, sending messages and running shell commands. A correction can change subsequent actions but cannot undo completed work. Use `omadive stop` for immediate cancellation and pause.
 
@@ -61,7 +63,7 @@ For a button or field, use its visible label. Omadive can look up controls throu
 ## What leaves your computer
 
 - **Gemini** receives continuous microphone audio and changes on the focused monitor while listening is enabled. A session can show **0 FPS** on a still desktop and still carry audio.
-- **OpenAI** receives continuous microphone audio for speech detection and final transcription. An audio-only [live transcription connection](https://developers.openai.com/api/docs/guides/realtime-transcription) also receives speech from its start. The two transcribers use English as a language hint. Terra receives the evolving text, focused window title, latest screenshot and recent action history when a decision is needed. Full-resolution images for local text recognition stay on the device. Unlabeled controls send a separate 384 × 224 close-up to Terra for verification.
+- **OpenAI** receives continuous microphone audio for speech detection and final transcription. An audio-only [live transcription connection](https://developers.openai.com/api/docs/guides/realtime-transcription) also receives speech from its start. The two transcribers use English as a language hint. Terra receives the evolving text, focused window title, screenshots and recent action history. During a request it can receive additional words and frames while deciding, and a separate planning request can include an action in progress. Full-resolution images for local text recognition stay on the device. Unlabeled controls send a separate 384 × 224 close-up to Terra for verification.
 - **OpenRouter** receives text and screenshots. Speech detection runs locally. With `stt_provider = "deepgram"`, speech audio also goes to Deepgram. There is no separate model filtering out background conversation.
 - **Typed requests** can send text and screen images even while listening is paused. Typing while paused leaves the microphone out of the request. Typing during a live session leaves sharing enabled.
 
@@ -97,6 +99,7 @@ Run `omadive config` to update the documented settings file and print its path. 
 provider = "gemini"
 gemini_model = "gemini-4-live"
 openai_model = "gpt-6.1-terra"
+openai_fast_mode = false
 always_live = true
 stream_fps_max = 5
 stream_fps_idle = 0
@@ -106,6 +109,7 @@ max_steps = 0
 stop_on_mouse_move = false
 ```
 
+- `openai_fast_mode = false` uses your project's existing service tier. Set it to `true` and restart to request [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) for desktop decisions, including visual checks and planning. [Terra Fast token rates](https://developers.openai.com/api/docs/models/gpt-6.1-terra) are twice Standard. Additional decisions, including discarded predictions, can also incur charges.
 - `stream_fps_max` limits changed frames. `stream_fps_idle = 0` suppresses repeat frames. Set it to `0.5` for a heartbeat every two seconds.
 - `fast_cursor` moves the real pointer immediately while the companion animates separately.
 - `voice_reply` applies only to Gemini. The OpenAI path has no voice playback. [Gemini Live uses an audio response modality](https://discuss.ai.google.dev/t/title-gemini-3-8-live-gemini-4-live-docs-say-output-text-and-audio-but-the-live-api-rejects-text-is-a-text-only-response-possible/212432) and Omadive displays text while discarding returned audio. Audio generation may still incur charges.
@@ -128,6 +132,10 @@ Run `omadive watch` for local status, transcripts, actions and replies. This str
 | `tool` and `op` | The original tool and the action Omadive selected. An Omarchy browser launch can become `open_url`. |
 | `args` | A summary such as `tab-switch`, a text length, or a fingerprint for a destination or label. Fingerprints change on daemon restart. |
 | `early=true` | The model requested this action from a partial transcript. It can finish executing after speech ends. |
+| `revision`, `transport`, `decision` | Live revision (zero for typed or final work), WebSocket, HTTP, fallback or prepared proposal, and decision duration. A prepared proposal can overlap execution. |
+| `depth`, `steered`, `tier` | Responses chain depth, whether OpenAI accepted an update during inference, and the actual service tier when reported. Acceptance can queue an update until the tool returns. |
+| `planning` | Whether a concurrent proposal was used, canceled, or missed the next decision. |
+| `speech-to-action` and `during-speech` | Time from speech detection to starting an action and whether execution began before the speech-end event. |
 | `method` | DevTools (`cdp`), accessibility (`atspi`), text recognition (`ocr`) or a checked visual target (`icon`). |
 | `failure` | A failure category such as `target-not-found`, `browser-focus` or `dependency-failed`. |
 | `duplicate=true` | Omadive recognized an earlier action and skipped repeating it. |

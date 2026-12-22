@@ -101,7 +101,8 @@ func TestOpenAIInbox(t *testing.T) {
 	prompt := stream.DesktopPrompt("SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor", "theme list — List installed themes", "My usual email service is Gmail.")
 	session, err := (stream.OpenAI{}).Connect(ctx, stream.SessionConfig{
 		APIKey: key, Model: cfg.OpenAIModel, LiveTranscription: voice,
-		SystemPrompt: prompt, Tools: stream.DesktopTools("openai"),
+		OpenAIFastMode: cfg.OpenAIFastMode,
+		SystemPrompt:   prompt, Tools: stream.DesktopTools("openai"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +110,10 @@ func TestOpenAIInbox(t *testing.T) {
 	defer session.Close()
 	loop := agent.StreamSession{
 		Session: session, Screen: capture, Hands: fixture.hands(), Audio: audio, Text: text, GroundClicks: true,
-		MaxSteps: 3, FocusedWindow: fixture.focus,
+		MaxSteps: 3, FocusedWindow: fixture.focus, FrameInterval: time.Second / 5,
+		OnFrame: func(*screen.Shot) {
+			t.Log(elapsed(), "frame available")
+		},
 		CaptureLabel: func(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
 			return screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
 		},
@@ -152,14 +156,16 @@ func TestOpenAIInbox(t *testing.T) {
 		},
 		OnStream: func(e stream.Event) {
 			switch e.Kind {
+			case stream.EventSpeechStart:
+				t.Log(elapsed(), "speech detected")
 			case stream.EventLiveTranscript:
-				if partials.Add(1) <= 12 {
-					t.Log(elapsed(), "synthetic transcript", e.Text)
-				}
+				partials.Add(1)
+				t.Log(elapsed(), "synthetic transcript", e.Text)
 			case stream.EventLiveUnavailable, stream.EventError:
 				t.Error(e.Err)
 				cancel()
 			case stream.EventSpeechEnd:
+				t.Log(elapsed(), "speech committed")
 				committed.Store(true)
 				cancel()
 			case stream.EventToolCall:
@@ -168,6 +174,9 @@ func TestOpenAIInbox(t *testing.T) {
 					cancel()
 				}
 			case stream.EventTurnEnd:
+				if m := e.Decision; m.Transport != "" {
+					t.Log(elapsed(), "decision", m.Transport, m.Elapsed.Round(time.Millisecond), "depth", m.Depth, "steered", m.Steered, "tier", m.ServiceTier)
+				}
 				// A live turn end precedes execution and the next partial.
 				// Bound spend even if the model repeatedly yields.
 				if voice && (e.Live == 0 || responses.Add(1) > 10) {

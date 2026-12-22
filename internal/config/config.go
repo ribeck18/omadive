@@ -22,6 +22,7 @@ type Config struct {
 	OpenAIAPIKey   string  `toml:"openai_api_key"`
 	GeminiModel    string  `toml:"gemini_model"`
 	OpenAIModel    string  `toml:"openai_model"`
+	OpenAIFastMode bool    `toml:"openai_fast_mode"`
 	AlwaysLive     bool    `toml:"always_live"`
 	StreamFPSMax   float64 `toml:"stream_fps_max"`
 	StreamFPSIdle  float64 `toml:"stream_fps_idle"`

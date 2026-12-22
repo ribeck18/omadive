@@ -26,6 +26,12 @@ type socket struct {
 }
 
 func dial(ctx context.Context, endpoint string, headers http.Header) (*socket, error) {
+	return dialWithLifetime(ctx, ctx, endpoint, headers)
+}
+
+// A turn can abandon the upgrade without shortening the lifetime of a
+// connection that succeeds and is shared by future turns.
+func dialWithLifetime(handshake, session context.Context, endpoint string, headers http.Header) (*socket, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, errors.New("invalid streaming endpoint")
@@ -37,7 +43,7 @@ func dial(ctx context.Context, endpoint string, headers http.Header) (*socket, e
 	if key == "" {
 		key = strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
 	}
-	dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
+	dialCtx, cancelDial := context.WithTimeout(handshake, 10*time.Second)
 	defer cancelDial()
 	conn, resp, err := websocket.Dial(dialCtx, endpoint, &websocket.DialOptions{
 		HTTPHeader: headers,
@@ -62,7 +68,7 @@ func dial(ctx context.Context, endpoint string, headers http.Header) (*socket, e
 		return nil, fmt.Errorf("stream handshake: %w", redactKey(err, key))
 	}
 	conn.SetReadLimit(8 << 20) // allow large audio chunks and tool arguments
-	lifetime, cancel := context.WithCancel(ctx)
+	lifetime, cancel := context.WithCancel(session)
 	return &socket{
 		ctx: lifetime, cancel: cancel, conn: conn, key: key,
 		events: make(chan Event, 32),

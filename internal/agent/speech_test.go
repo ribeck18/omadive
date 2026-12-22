@@ -92,6 +92,29 @@ func TestLiveSpeechDispatchesImmediatelyAndCoalescesOnlyWhileBusy(t *testing.T) 
 	})
 }
 
+func TestLiveActionTimingDistinguishesSpeechEnd(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			r := newSpeechRig()
+			timings := make(chan StreamTiming, 1)
+			r.s.OnTiming = func(m StreamTiming) { timings <- m }
+			r.run(t, false)
+			r.start("voice")
+			r.partial("Press Tab")
+			req := r.expectRequest(t, "Press Tab")
+			time.Sleep(125 * time.Millisecond)
+			if commit {
+				r.commit()
+			}
+			r.respond(req, call("tab", "key", `{"combo":"Tab"}`))
+			m := streamRead(t, timings)
+			if !m.Early || m.DuringSpeech == commit || m.SpeechToAction != 125*time.Millisecond {
+				t.Fatalf("commit=%v, timing %+v", commit, m)
+			}
+		})
+	}
+}
+
 func TestLiveStopPrefixCanGrowIntoACommand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newSpeechRig()

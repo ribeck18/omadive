@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/stream"
@@ -25,7 +28,9 @@ type desktopRequest struct {
 	lastInstruction    string
 	lastRevision       uint64
 	failures           int
+	speechStarted      time.Time // set once, before scheduling the first live revision
 	handoffPending     atomic.Bool
+	moreSpeech         atomic.Bool   // extra words arrived since the active decision
 	invalidLive        atomic.Uint64 // superseded through this revision
 	changedSinceSpeech bool
 	completed          bool
@@ -43,15 +48,56 @@ func newDesktopRequest(parent context.Context) *desktopRequest {
 	return &desktopRequest{ctx: ctx, cancel: cancel}
 }
 
-// Only dispatch mutates a speechTurn. At most one model response is in
-// flight. Microphone and frame writes continue throughout inference and
-// execution, with the latest cumulative caption replacing older captions.
+// Only dispatch mutates a speechTurn. There is one authorized revision
+// at a time. Later words and pictures can inform work ahead of it.
 type speechTurn struct {
 	id, text, sent, committed  string
 	revision                   uint64
 	dirty, follow, unavailable bool
 	ready                      <-chan time.Time // only back off if the provider explicitly reports busy
 	frame                      *sentFrame
+	updated                    *stream.LiveRequest
+	updates                    chan stream.LiveRequest
+	looks                      int // bounded screen-only retries after new words or a visual action
+	stopActions                []context.CancelFunc
+}
+
+// Interrupt preflight and any cancellable input already in progress. The
+// result channel must remain alive to acknowledge the original tool IDs.
+func (r *streamRun) invalidateSpeech() {
+	r.request.invalidLive.Store(r.revision)
+	for _, stop := range r.speech.stopActions {
+		stop()
+	}
+	r.speech.stopActions = nil
+}
+
+var correction = regexp.MustCompile(`(?i)\b(?:actually|scratch that|i meant|no instead|cancel that|never mind)\b`)
+
+func (t *speechTurn) corrected(text string) bool {
+	text = strings.TrimSpace(text)
+	if t.sent == "" {
+		return false
+	}
+	if !strings.HasPrefix(text, t.sent) {
+		return true
+	}
+	tail := text[len(t.sent):]
+	// A partial token can still change its meaning, e.g. F1 → F12 or
+	// 15 → 150. Don't let a proposal for the shorter token through.
+	if tail != "" {
+		first, n := utf8.DecodeRuneInString(tail)
+		if !unicode.IsSpace(first) && !strings.ContainsRune(",.!?—", first) {
+			return true
+		}
+		if first == '.' || first == ',' {
+			next, _ := utf8.DecodeRuneInString(tail[n:])
+			if unicode.IsDigit(next) || unicode.IsLetter(next) {
+				return true
+			}
+		}
+	}
+	return correction.MatchString(tail)
 }
 
 func (r *streamRun) beginSpeech(id string) {
@@ -82,8 +128,9 @@ func (t *speechTurn) partial(text string) {
 }
 
 type planRequest struct {
-	ctx  context.Context
-	live stream.LiveRequest
+	ctx     context.Context
+	live    stream.LiveRequest
+	updates <-chan stream.LiveRequest
 }
 
 type planFailure struct {
@@ -91,12 +138,39 @@ type planFailure struct {
 	err      error
 }
 
-// advanceSpeech runs before each dispatch select. After an action, keep
-// working from its result and updated pixels even with no new words. A
-// live done/reply yields until the instruction changes. Neither ends input.
+// Updates are advisory. Unlike an authorized revision, an update may be
+// replaced while a window lookup, model decision or action is still busy.
+func (r *streamRun) updateSpeech(t *speechTurn, frame *sentFrame, changed bool) {
+	if r.observed == nil || t.sent == "" || frame == nil || t.committed != "" {
+		return
+	}
+	invalid := r.revision <= r.request.invalidLive.Load()
+	if !invalid && !t.dirty && !changed {
+		return
+	}
+	req := stream.LiveRequest{ID: t.id, Revision: r.revision, Text: t.text, JPEG: frame.shot.JPEG, Superseded: invalid}
+	if u := t.updated; u != nil && u.Text == req.Text && u.Superseded == invalid && bytes.Equal(u.JPEG, req.JPEG) {
+		return
+	}
+	t.updated = &req
+	select {
+	case <-t.updates:
+	default:
+	}
+	t.updates <- req
+}
+
+// A live yield can wake on a changed page as well as new words. Ignore
+// heartbeat frames and cap retries so animation cannot keep a task alive.
 func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 	t := r.speech
-	if t == nil || pending != 0 || t.revision != 0 {
+	if t == nil {
+		return nil
+	}
+	frame := r.last.Load()
+	changed := frame != nil && t.frame != nil && frame != t.frame && !bytes.Equal(frame.shot.JPEG, t.frame.shot.JPEG)
+	if pending != 0 || t.revision != 0 {
+		r.updateSpeech(t, frame, changed)
 		return nil
 	}
 	if t.committed != "" {
@@ -110,45 +184,73 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		r.speech = nil
 		return nil
 	}
-	if t.unavailable || t.text == "" || (!t.dirty && !t.follow) || r.last.Load() == nil || (r.MaxSteps > 0 && r.steps >= r.MaxSteps) {
+	look := r.observed != nil && changed && t.looks > 0
+	if t.unavailable || t.text == "" || (!t.dirty && !t.follow && !look) || frame == nil || (r.MaxSteps > 0 && r.steps >= r.MaxSteps) {
 		return nil
 	}
 	if t.ready != nil {
 		return t.ready
 	}
+	if t.dirty {
+		// A first step can depend on an independently loading page. A
+		// silent yield must be able to see it arrive before any action.
+		t.looks = 2
+	} else if !t.follow {
+		t.looks--
+	}
 	r.revision++
-	t.revision, t.frame, t.sent = r.revision, r.last.Load(), t.text
+	t.stopActions = nil
+	t.revision, t.frame, t.sent, t.updated = r.revision, frame, t.text, nil
 	t.dirty, t.follow = false, false
-	req := stream.LiveRequest{Revision: t.revision, ID: t.id, Text: t.text}
+	r.request.moreSpeech.Store(false)
+	req := stream.LiveRequest{Revision: t.revision, ID: t.id, Text: t.text, JPEG: frame.shot.JPEG}
 	// Replace a queued write belonging to a superseded speech turn.
 	select {
 	case <-r.plans:
 	default:
 	}
-	r.plans <- planRequest{r.request.ctx, req}
+	if r.observed != nil {
+		t.updates = make(chan stream.LiveRequest, 1)
+	}
+	r.plans <- planRequest{r.request.ctx, req, t.updates}
 	return nil
 }
 
 // Focus lookup and writes must never block dispatch of a cancellation.
 // Events for an accepted request arrive on the ordinary session channel.
 func (r *streamRun) plan(ctx context.Context) error {
+	var p planRequest
 	for {
+		var req stream.LiveRequest
+		var update bool
+		// The update channel belongs to one revision and is invisible to
+		// this worker until its corresponding plan is received.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case p := <-r.plans:
-			if p.ctx.Err() != nil {
-				continue
-			}
+		case p = <-r.plans:
+			req = p.live
+		case req = <-p.updates:
+			update = true
+		}
+		if p.ctx.Err() != nil {
+			continue
+		}
+		if !req.Superseded {
 			if w, err := r.window(); err == nil && w != nil {
-				p.live.Focus = w.Class + " — " + clip(w.Title, 512)
+				req.Focus = w.Class + " — " + clip(w.Title, 512)
+				req.Window = fmt.Sprintf("%s/%d", w.Address, w.PID)
 			}
-			if err := r.Session.(stream.LiveResponder).RespondLive(p.ctx, p.live); err != nil {
-				select {
-				case r.failures <- planFailure{p.live.Revision, err}:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
+		}
+		if update {
+			r.Session.(stream.LiveUpdater).UpdateLive(p.ctx, req)
+			continue
+		}
+		if err := r.Session.(stream.LiveResponder).RespondLive(p.ctx, req); err != nil {
+			select {
+			case r.failures <- planFailure{req.Revision, err}:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
 	}

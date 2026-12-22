@@ -37,6 +37,14 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 	if err != nil {
 		return nil, err
 	}
+	// A completed HTTP response can win the race with transport shutdown.
+	// A cancelled verification must never confirm a queued click.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(out.calls) != 1 || out.calls[0].Name != req.Tool.Name {
 		return nil, errors.New("unexpected preview response")
 	}

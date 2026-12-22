@@ -13,6 +13,9 @@ OMADIVE_WAYLAND_BENCH=10s go test -v -count=1 -run TestWaylandClickSprint/OpenAI
 
 # Check speech and labeled clicks without running the grid.
 OMADIVE_WAYLAND_BENCH=1s go test -v -count=1 -run TestWaylandInbox ./tools/waylandbench
+
+# Check simultaneous speech, planning and desktop execution in isolation.
+OMADIVE_WAYLAND_BENCH=1s go test -v -count=1 -run '^TestWaylandInbox$/^InterleavedNotebook$' ./tools/waylandbench
 ```
 
 Set `OMADIVE_WAYLAND_CSV` to an existing absolute directory to save one uniquely named file per run with per-click timings. Without it, the test prints aggregate results only.
@@ -35,7 +38,16 @@ These measurements isolate local overhead. The simulated services both accept 5 
 
 `TestWaylandInbox` needs `grim`, `wtype`, `tesseract` and English language data. It renders an [offline inbox](testdata/inbox.html) or a [notebook](testdata/notebook.html) on a 5120 × 2880 display at 2× scale. A scripted provider responds to live inference requests. Each request must contain the latest words and window context, and previous tool results must have reached the provider. Omadive receives no click coordinates or DevTools access. The harness reads Chromium's trusted event log and checks the resulting page.
 
-The first speech case adds words during inference and simulates a new browser window and address-bar navigation. The provider must receive the painted inbox before proposing Compose. The tab recovery case opens a second, blank Chromium tab over the inbox. A Compose lookup must fail and a follow-up coordinate guess must leave the pointer unmoved. The scripted provider then uses Ctrl+Tab to return to the inbox, checks the updated screen and clicks Compose without opening another tab. The notebook case requires a fresh inference after clicking Rename, without another word from the user. It types the title into the focused notebook field via the private display. All three require exactly one trusted click and a visible result during speech. A typed case supplies a labeled tool call, and two adversarial cases require an error with zero clicks. One shows two identical Compose controls and the other covers Compose with a Delete button after capture. These tests measure local execution and exclude speech recognition, cloud inference and Gmail network latency.
+All four speech cases require exactly one trusted click and a visible result before speech ends.
+
+| Case | What the test verifies |
+| --- | --- |
+| `ContinuousSpeech` | The script adds words during inference. After a simulated window launch and address-bar navigation, the provider must see the painted inbox before proposing Compose. Chromium must receive trusted text input for John in the focused recipient field. |
+| `TabRecovery` | A Compose lookup in a competing blank tab fails. A coordinate guess leaves the pointer unmoved. The script uses Ctrl+Tab to return to the inbox, checks the screen and clicks Compose without opening another tab. |
+| `RenameNotebook` | The click on Rename prompts a fresh decision from the updated screen without another word from the user. The executor types the title in the focused editor. |
+| `InterleavedNotebook` | The private pointer sends the Rename click and holds its result. While it is pending, the microphone pump must deliver another audio packet and `LiveUpdater` must deliver the new title and a screenshot showing the editor. The script prepares the title during that interval. Only after the click succeeds and the next decision arrives can typing begin. |
+
+The typed case supplies a labeled tool call. Two adversarial cases require an error with zero clicks. One shows two identical Compose controls and the other covers Compose with a Delete button after capture. These tests measure local execution and exclude speech recognition, cloud inference and Gmail network latency.
 
 ## Optional live OpenAI inbox trial
 
