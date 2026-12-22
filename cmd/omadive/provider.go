@@ -219,7 +219,7 @@ func checkKey(cfg config.Config, key string, validate validateSession) error {
 	if cfg.Direct() {
 		err = validate(ctx, cfg.Provider, stream.SessionConfig{
 			APIKey: key, Model: cfg.ProviderModel(), VoiceReply: cfg.VoiceReply,
-			Thinking: "minimal", SystemPrompt: stream.SystemPrompt("", ""), Tools: stream.Tools(),
+			Thinking: "minimal", SystemPrompt: stream.SystemPrompt("", ""), Tools: stream.DesktopTools(cfg.Provider),
 		})
 	} else {
 		_, err = llm.New(cfg.BaseURL, key).Warm(ctx)

@@ -458,3 +458,63 @@ func TestDirectWebSocketResume(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the same capability check and explicit handoff as the real
+// OpenAI session, with the clock, microphone and desktop all private.
+type liveTestProvider struct {
+	*testProvider
+	progress string
+}
+
+type liveTestSession struct {
+	*testSession
+	p *liveTestProvider
+}
+
+func (p *liveTestProvider) Connect(ctx context.Context, cfg stream.SessionConfig) (stream.Session, error) {
+	s, err := p.testProvider.Connect(ctx, cfg)
+	if err != nil || !cfg.LiveTranscription {
+		return s, err
+	}
+	return liveTestSession{s.(*testSession), p}, nil
+}
+
+func (s liveTestSession) FinalizeSpeech(_ context.Context, id, progress string) error {
+	s.p.progress = id + " " + progress
+	return nil
+}
+
+func TestDirectOpenAIInterleavesInputUntilRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupDirect(t, 0)
+		p := &liveTestProvider{testProvider: &f.p}
+		f.d.direct.provider = p
+		var launches []string
+		f.d.hands.Start = func(name string, args ...string) error {
+			launches = append(launches, name+" "+strings.Join(args, " "))
+			return nil
+		}
+		f.command(t, "ptt_start", "")
+		f.m.feed("open")
+		synctest.Wait()
+		s := f.p.sessions[0]
+		if !s.cfg.LiveTranscription || !s.cfg.ManualPTT || !f.d.direct.current.loop.GroundClicks {
+			t.Fatal("OpenAI desktop capabilities missing")
+		}
+		s.events <- stream.Event{Kind: stream.EventLiveTranscript, Turn: 1, Text: "Open Gmail"}
+		synctest.Wait()
+		if !slices.Equal(launches, []string{"xdg-open https://mail.google.com"}) || f.d.snapshot().Transcript != "Open Gmail" || p.progress != "" {
+			t.Fatalf("expected action and live caption before release, got %v, %q, %q", launches, f.d.snapshot().Transcript, p.progress)
+		}
+		f.m.feed("and tell me what is on screen")
+		f.command(t, "ptt_stop", "")
+		s.events <- stream.Event{Kind: stream.EventSpeechEnd, ID: "a", Turn: 1}
+		time.Sleep(400 * time.Millisecond)
+		synctest.Wait()
+		if p.progress != "a mail.google.com" || !slices.Equal(s.audio, []string{"start", "pre-roll", "open", "and tell me what is on screen", "end"}) {
+			t.Fatal("missing audio or progress", s.audio, p.progress)
+		}
+		s.events <- stream.Event{Kind: stream.EventTurnEnd}
+		f.checkStopped(t)
+	})
+}

@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"log"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/ribeck18/omadive/internal/agent"
+	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/ipc"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
@@ -457,8 +459,9 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 	// must not put it back in manual mode without a new PTT start.
 	manual := r.source == "ptt" && (first && cfg.Provider == "openai" || !r.continuous && cfg.FollowUpSeconds == 0)
 	s, err := r.provider.Connect(ctx, stream.SessionConfig{
-		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.Tools(),
+		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.DesktopTools(cfg.Provider),
 		VoiceReply: cfg.VoiceReply, Thinking: "minimal", ManualPTT: manual, ResumeHandle: *resume,
+		LiveTranscription: cfg.Provider == "openai" && (r.source != "typed" || r.continuous),
 	})
 	if err != nil {
 		// A rejected handle must not strand an always-live listener.
@@ -482,6 +485,19 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 	loop.Session, loop.Screen, loop.Hands = s, capture, r.d.hands
 	loop.Audio, loop.Text, loop.Updates = r.audio, r.text, r.updates
 	loop.MaxSteps = cfg.MaxSteps
+	loop.GroundClicks = cfg.Provider == "openai"
+	if loop.GroundClicks && r.d.hypr != nil {
+		loop.FocusedWindow = r.d.hypr.ActiveWindow
+		loop.CaptureLabel = r.captureLabel
+		loop.IgnoreTarget = func(shot *screen.Shot, x, y float64) bool {
+			for _, box := range r.d.companionOn(shot.Monitor) {
+				if image.Pt(int(x), int(y)).In(box) {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	loop.FrameInterval = time.Duration(float64(time.Second) / stream.FrameRate(cfg.Provider, cfg.StreamFPSMax))
 	loop.OnFrame = func(*screen.Shot) { r.frames.Add(1) }
 	loop.OnStream = func(e stream.Event) {
@@ -518,6 +534,11 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 			r.lastActivity, r.speech = time.Now(), time.Time{}
 			r.mu.Unlock()
 			r.d.setState("thinking", nil)
+		case stream.EventLiveUnavailable:
+			log.Printf("stream %s live transcription unavailable, retaining final audio: %v", cfg.Provider, e.Err)
+		case stream.EventLiveTranscript:
+			r.d.server.Publish(ipc.Event{Type: "transcript", Text: e.Text})
+			r.d.setState("", func(st *ipc.Status) { st.Transcript = e.Text })
 		case stream.EventTranscript:
 			r.mu.Lock()
 			if !r.ready || e.ID == "" && !e.Final {
@@ -568,9 +589,9 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 		if t.FrameSent.IsZero() {
 			return
 		}
-		log.Printf("stream %s %s capture-to-send=%s frame-to-call=%s exec=%s success=%t",
+		log.Printf("stream %s %s capture-to-send=%s frame-to-call=%s exec=%s success=%t early=%t method=%s",
 			cfg.Provider, t.Name, t.FrameSent.Sub(t.FrameStarted).Round(time.Millisecond),
-			t.Received.Sub(t.FrameSent).Round(time.Millisecond), t.Executed.Sub(t.Received).Round(time.Microsecond), t.Err == nil)
+			t.Received.Sub(t.FrameSent).Round(time.Millisecond), t.Executed.Sub(t.Received).Round(time.Microsecond), t.Err == nil, t.Early, t.Targeting)
 	}
 	err = loop.Run(ctx)
 	if completed.Load() {
@@ -582,6 +603,16 @@ func (r *directRun) connect(resume *string, first bool) (rotated bool, err error
 		return false, nil
 	}
 	return rotated, err
+}
+
+// Keep the regular video stream compact. Small text on HiDPI monitors
+// needs extra detail only during a local lookup and its pre-press check.
+func (r *directRun) captureLabel(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
+	current, err := r.d.hypr.FocusedMonitor()
+	if err != nil || current != mon {
+		return nil, errors.New("focused output changed during lookup")
+	}
+	return screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
 }
 
 func (r *directRun) connected(on bool) {
