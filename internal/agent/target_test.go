@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/screen"
@@ -142,4 +143,41 @@ func TestDifferentPageIsNotDuplicateLaunch(t *testing.T) {
 	if d.alreadyPerformed(Action{Op: "open_url", URL: "https://mail.google.com/mail/u/2/#inbox/messageID"}) {
 		t.Fatal("suppressed deep link")
 	}
+}
+
+type explicitClickRig struct{ iconCheckRig }
+
+func (r explicitClickRig) Continue(context.Context) error { return r.write("continue") }
+
+func TestOpenAIDefersKeystrokesPlannedBeforeClick(t *testing.T) {
+	r := newStreamRig()
+	r.s.GroundClicks = true
+	r.s.Session = explicitClickRig{iconCheckRig{r, `{"match":true}`}}
+	r.s.Hands.TypeText = func(_ context.Context, text string) error {
+		return r.write("typed " + text)
+	}
+	shot := *r.Latest()
+	shot.Width, shot.Height = 320, 180
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, image.NewGray(image.Rect(0, 0, shot.Width, shot.Height)), nil); err != nil {
+		t.Fatal(err)
+	}
+	shot.JPEG = b.Bytes()
+	r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return &shot, nil }
+	r.run(t, true)
+	first := call("edit", "click_icon", `{"target":"pencil","x":500,"y":500}`)
+	first.MoreInBatch = true
+	r.events <- first
+	r.events <- call("stale", "type", `{"text":"wrong focus"}`)
+	if result := streamRead(t, r.writes); !strings.Contains(result, "verified click dispatched") {
+		t.Fatal(result)
+	}
+	r.expect(t, "stale true ERROR")
+	fresh := *r.Latest()
+	fresh.TakenAt, fresh.JPEG = time.Now(), []byte("B")
+	r.frames <- &fresh
+	r.expect(t, "frame B", "continue")
+	// The next response, made with the updated screen, can still type.
+	r.events <- call("fresh", "type", `{"text":"correct focus"}`)
+	r.expect(t, "typed correct focus", "fresh true ok")
 }

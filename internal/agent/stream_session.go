@@ -68,10 +68,11 @@ type sentFrame struct {
 	at   time.Time
 }
 
-// Only the ordered executor touches failed. A failed focus operation must
-// never turn the next type or Return into input for the wrong application.
+// Only the ordered executor touches this state. A failed focus operation
+// must never turn the next type or Return into input for the wrong app.
 type streamBatch struct {
 	failed   bool
+	clicked  bool
 	visualAt time.Time
 }
 
@@ -503,6 +504,11 @@ func (r *streamRun) execute(ctx context.Context) error {
 				if j.batch.failed && j.timing.Err == nil {
 					j.timing.Err = errors.New("skipped after earlier action failed or was cancelled")
 				}
+				if j.batch.clicked && !j.complete && j.timing.Err == nil {
+					// A model can request click and type in a single response.
+					// Both were decided before the new focus was visible.
+					j.timing.Err = errors.New("skipped follow-up to click. Check the new screen and focus before proceeding")
+				}
 				r.perform(j)
 			}
 			if j.timing.Err != nil || j.ctx.Err() != nil {
@@ -573,6 +579,7 @@ func (r *streamRun) perform(j *streamJob) {
 				// OCR and close-up verification may span several frames.
 				// A frame received during lookup cannot show this click.
 				started = time.Now()
+				j.batch.clicked = !j.early
 			}
 			j.request.lastVisual = started
 			switch a.Op {
