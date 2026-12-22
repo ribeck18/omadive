@@ -105,8 +105,17 @@ func (s *socket) read(ctx context.Context) ([]byte, error) {
 
 // run takes over reading after the provider has validated its setup reply.
 func (s *socket) run(handle func([]byte) error) {
+	s.runWithCleanup(handle, nil)
+}
+
+// A session with secondary event producers must stop them after cancellation
+// and before closing the shared event stream.
+func (s *socket) runWithCleanup(handle func([]byte) error, cleanup func()) {
 	go func() {
 		defer close(s.events)
+		if cleanup != nil {
+			defer cleanup()
+		}
 		defer s.Close()
 		for s.ctx.Err() == nil {
 			b, err := s.read(s.ctx)

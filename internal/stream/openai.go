@@ -43,19 +43,39 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	if err != nil {
 		return nil, err
 	}
-	s := &openAISession{socket: conn, manual: cfg.ManualPTT, voice: cfg.VoiceReply}
+	s := &openAISession{socket: conn, manual: cfg.ManualPTT, voice: cfg.VoiceReply, live: cfg.LiveTranscription}
+	if s.live {
+		q.Del("model")
+		q.Set("intent", "transcription")
+		u.RawQuery = q.Encode()
+		s.speech.endpoint = u.String()
+		if s.manual {
+			// A PTT session is already recording during the primary handshake.
+			// Overlap ASR setup with the primary configuration round trip.
+			s.audioMu.Lock()
+			s.speech.warm = true
+			s.beginSpeech("", nil)
+			s.audioMu.Unlock()
+		}
+	}
 	setup, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := s.configure(setup, cfg); err != nil {
 		s.Close()
+		s.closeSpeech()
 		return nil, redactKey(err, cfg.APIKey)
 	}
-	s.run(s.handle)
+	if s.live {
+		s.runWithCleanup(s.handle, s.closeSpeech)
+	} else {
+		s.run(s.handle)
+	}
 	return s, nil
 }
 
 type openAISession struct {
 	*socket
+	previewState
 	voice    bool
 	playback openAIPlayback // owned by the reader
 
@@ -67,6 +87,8 @@ type openAISession struct {
 	manual  bool
 	pcm     pcm24
 	buffer  int // uncommitted PTT bytes at 24 kHz
+	live    bool
+	speech  openAISpeech
 
 	// Only one response can write to the conversation at a time. Mark it
 	// active at request time, before the server's response.created arrives.
@@ -78,12 +100,12 @@ type openAISession struct {
 	lastID      string
 }
 
-func openAITurnDetection(manual bool) any {
+func openAITurnDetection(manual, live bool) any {
 	if manual {
 		return nil
 	}
 	return map[string]any{
-		"type": "server_vad", "create_response": true,
+		"type": "server_vad", "create_response": !live,
 		"interrupt_response": true, "silence_duration_ms": 300,
 	}
 }
@@ -100,7 +122,7 @@ func (s *openAISession) configure(ctx context.Context, cfg SessionConfig) error 
 	format := map[string]any{"type": "audio/pcm", "rate": 24000}
 	audio := map[string]any{
 		"input": map[string]any{
-			"format": format, "turn_detection": openAITurnDetection(cfg.ManualPTT),
+			"format": format, "turn_detection": openAITurnDetection(cfg.ManualPTT, s.live),
 			"transcription": map[string]string{"model": "gpt-transcribe"},
 		},
 	}
@@ -122,6 +144,10 @@ func (s *openAISession) configure(ctx context.Context, cfg SessionConfig) error 
 		}
 		session["reasoning"] = map[string]string{"effort": cfg.Thinking}
 	}
+	return configureOpenAI(ctx, s.socket, session)
+}
+
+func configureOpenAI(ctx context.Context, s *socket, session map[string]any) error {
 	if err := s.send(ctx, map[string]any{"type": "session.update", "session": session}); err != nil {
 		return err
 	}
@@ -159,7 +185,7 @@ func (s *openAISession) setManual(ctx context.Context, manual bool) error {
 		"type": "session.update",
 		"session": map[string]any{
 			"type":  "realtime",
-			"audio": map[string]any{"input": map[string]any{"turn_detection": openAITurnDetection(manual)}},
+			"audio": map[string]any{"input": map[string]any{"turn_detection": openAITurnDetection(manual, s.live)}},
 		},
 	})
 	if err == nil {
@@ -180,6 +206,13 @@ func (s *openAISession) StartTurn(ctx context.Context) error {
 		return err
 	}
 	s.pcm, s.buffer = pcm24{}, 0
+	if s.live {
+		if !s.speech.warm {
+			s.speech.reset()
+			s.beginSpeech("", nil)
+		}
+		s.speech.warm = false
+	}
 	return s.send(ctx, map[string]string{"type": "input_audio_buffer.clear"})
 }
 
@@ -188,6 +221,9 @@ func (s *openAISession) EndTurn(ctx context.Context) error {
 	defer s.audioMu.Unlock()
 	if !s.manual {
 		return nil
+	}
+	if s.live {
+		s.speech.stop()
 	}
 	// A very short tap can end before Realtime has its minimum 100 ms.
 	if s.buffer > 0 {
@@ -199,11 +235,17 @@ func (s *openAISession) EndTurn(ctx context.Context) error {
 		if err := s.send(ctx, map[string]string{"type": "input_audio_buffer.commit"}); err != nil {
 			return err
 		}
-		s.mu.Lock()
-		err := s.request(ctx)
-		s.mu.Unlock()
-		if err != nil {
-			return err
+		if s.live {
+			// Wait for the item ID and executor handoff even for manual PTT.
+			s.speech.manualCommits++
+			s.speech.awaitingManual = true
+		} else {
+			s.mu.Lock()
+			err := s.request(ctx)
+			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
 		}
 	}
 	// Hands-free follow-ups use server VAD until the next press.
@@ -227,6 +269,9 @@ func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 }
 
 func (s *openAISession) appendPCM(ctx context.Context, data []byte) error {
+	if s.live {
+		s.feedSpeech(data)
+	}
 	// encoding/json encodes []byte as base64 directly.
 	return s.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": data})
 }
@@ -309,6 +354,11 @@ func (s *openAISession) request(ctx context.Context) error {
 }
 
 func (s *openAISession) SendText(ctx context.Context, text string) error {
+	if s.live {
+		s.audioMu.Lock()
+		defer s.audioMu.Unlock()
+		s.speech.reset()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.interrupt(ctx); err != nil {
@@ -394,6 +444,7 @@ func (e openAIError) Error() string {
 type openAIEvent struct {
 	Type, Delta, Transcript string
 	ItemID                  string `json:"item_id"`
+	AudioStartMS            *int64 `json:"audio_start_ms"`
 	Error                   openAIError
 	Response                struct {
 		ID, Status string
@@ -413,6 +464,9 @@ func (s *openAISession) handle(b []byte) error {
 	if err := json.Unmarshal(b, &e); err != nil {
 		return err
 	}
+	if s.handlePreview(b) {
+		return nil
+	}
 	switch e.Type {
 	case "error", "conversation.item.input_audio_transcription.failed":
 		// A cancel can cross response.done on the wire.
@@ -420,6 +474,9 @@ func (s *openAISession) handle(b []byte) error {
 			return e.Error
 		}
 	case "input_audio_buffer.speech_started":
+		if s.live && !s.beginVAD(e.ItemID, e.AudioStartMS) {
+			return nil
+		}
 		s.mu.Lock()
 		s.interrupted = s.active // server VAD cancels generation
 		s.pending, s.queued = nil, false
@@ -433,6 +490,9 @@ func (s *openAISession) handle(b []byte) error {
 			})
 		}
 	case "input_audio_buffer.committed":
+		if s.live && !s.commitSpeech(e.ItemID) {
+			return nil
+		}
 		// Both server VAD and manual PTT commit an item before generation.
 		// Its transcript is asynchronous and may arrive after the tool calls.
 		s.emit(Event{Kind: EventSpeechEnd, ID: e.ItemID})

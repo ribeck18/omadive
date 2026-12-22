@@ -9,14 +9,15 @@ import (
 )
 
 type SessionConfig struct {
-	APIKey       string
-	Model        string
-	SystemPrompt string
-	Tools        []ToolDecl
-	VoiceReply   bool   // request spoken output instead of text
-	Thinking     string // "minimal" (default) or "low"
-	ResumeHandle string // most recent resumable handle, if supported
-	ManualPTT    bool   // explicitly bracket audio instead of using server VAD
+	APIKey            string
+	Model             string
+	SystemPrompt      string
+	Tools             []ToolDecl
+	VoiceReply        bool   // request spoken output instead of text
+	Thinking          string // "minimal" (default) or "low"
+	ResumeHandle      string // most recent resumable handle, if supported
+	ManualPTT         bool   // explicitly bracket audio instead of using server VAD
+	LiveTranscription bool   // deliver provisional speech while audio is still arriving
 }
 
 // ToolDecl describes a function whose arguments follow a JSON object schema.
@@ -38,8 +39,10 @@ const (
 	EventError
 	EventResume
 	EventTurnEnd
-	EventSpeechStart // server VAD detected user speech, interrupt previous work
-	EventSpeechEnd   // server VAD detected the end of a user turn
+	EventSpeechStart     // server VAD detected user speech, interrupt previous work
+	EventSpeechEnd       // server VAD detected the end of a user turn
+	EventLiveTranscript  // cumulative provisional text for the current utterance
+	EventLiveUnavailable // partials unavailable, final audio remains intact
 )
 
 type Event struct {
@@ -79,6 +82,12 @@ type Session interface {
 // request after a tool result and the new screen have both been sent.
 type Continuer interface {
 	Continue(ctx context.Context) error
+}
+
+// SpeechFinalizer waits for the executor's account of work already done
+// during this utterance before asking the model to act on its full audio.
+type SpeechFinalizer interface {
+	FinalizeSpeech(ctx context.Context, id, progress string) error
 }
 
 func NewProvider(name string) (Provider, error) {

@@ -29,7 +29,7 @@ type openAIRequest struct {
 					Rate int
 				}
 				VAD           json.RawMessage `json:"turn_detection"`
-				Transcription struct{ Model string }
+				Transcription struct{ Model, Delay string }
 			}
 			Output struct{ Format struct{ Rate int } }
 		}
@@ -59,6 +59,7 @@ type openAIPeer struct {
 	conn *websocket.Conn
 	Session
 	setup openAIRequest
+	live  <-chan *openAIPeer
 }
 
 func connectOpenAITest(t *testing.T, cfg SessionConfig, ack string) (*openAIPeer, error) {
@@ -71,8 +72,14 @@ func connectOpenAITest(t *testing.T, cfg SessionConfig, ack string) (*openAIPeer
 		model = "gpt-realtime"
 	}
 	ready := make(chan *openAIPeer, 1)
+	live := make(chan *openAIPeer, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer test-key" || r.URL.Query().Get("model") != model || r.Header.Get("OpenAI-Beta") != "" {
+		transcription := r.URL.Query().Get("intent") == "transcription"
+		validModel := r.URL.Query().Get("model") == model
+		if transcription {
+			validModel = cfg.LiveTranscription && !r.URL.Query().Has("model")
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" || !validModel || r.Header.Get("OpenAI-Beta") != "" {
 			t.Error("incorrect WebSocket headers or model")
 		}
 		conn, err := websocket.Accept(w, r, nil)
@@ -80,7 +87,11 @@ func connectOpenAITest(t *testing.T, cfg SessionConfig, ack string) (*openAIPeer
 			t.Error(err)
 			return
 		}
-		p := &openAIPeer{t: t, ctx: ctx, conn: conn}
+		p := &openAIPeer{t: t, ctx: ctx, conn: conn, live: live}
+		if transcription {
+			live <- p
+			return
+		}
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.created"}`)); err != nil {
 			t.Error(err)
 		}
