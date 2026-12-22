@@ -227,6 +227,11 @@ func (s *openAISession) EndTurn(ctx context.Context) error {
 	}
 	if s.live {
 		s.speech.stop()
+		if s.buffer == 0 {
+			// No audio was appended, so there can be no commit event.
+			// End the local turn without asking the model to infer a task.
+			s.publishLive(Event{Kind: EventSpeechEnd})
+		}
 	}
 	// A very short tap can end before Realtime has its minimum 100 ms.
 	if s.buffer > 0 {

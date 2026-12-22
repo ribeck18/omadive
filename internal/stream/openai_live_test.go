@@ -226,6 +226,7 @@ func TestOpenAILiveSupersededSpeech(t *testing.T) {
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"old-vad","audio_start_ms":0}`)
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"old-vad"}`)
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"old"}`)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"old"}`)
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"new"}`)
 	if e := p.event(EventSpeechEnd); e.ID != "new" || e.Turn != 2 {
 		t.Fatalf("superseded turn authorized work %+v", e)
@@ -236,6 +237,28 @@ func TestOpenAILiveSupersededSpeech(t *testing.T) {
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "new", "stale record"))
 	p.must(p.UpdateContext(p.ctx, "interrupt"))
 	p.read("session.update")
+}
+
+func TestOpenAILiveEmptyPTTThenVoice(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true, ManualPTT: true})
+	p.must(p.StartTurn(p.ctx))
+	p.read("input_audio_buffer.clear")
+	p.transcription(liveAck)
+	p.must(p.EndTurn(p.ctx))
+	if e := p.event(EventSpeechEnd); e.ID != "" || e.Turn != 1 {
+		t.Fatal(e)
+	}
+	p.read("session.update")
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"one"}`)
+	p.event(EventSpeechStart)
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"one"}`)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"one"}`)
+	p.event(EventSpeechEnd)
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"one"}`)
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"two"}`)
+	if e := p.event(EventSpeechStart); e.ID != "two" {
+		t.Fatal(e)
+	}
 }
 
 func TestOpenAILiveCloseDuringSetup(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,8 @@ type openAISpeech struct {
 	manualCommits        int // manual commit acknowledgements arrive in order
 	awaitingManual       bool
 	finalID              string // consumable once by FinalizeSpeech
+	committed            [64]string
+	nextCommit           int
 }
 
 type openAILiveTurn struct {
@@ -78,9 +81,12 @@ func (s *openAISession) beginVAD(id string, startMS *int64) bool {
 	defer s.audioMu.Unlock()
 	l := &s.speech
 	const bytesPerMS = 24000 * 2 / 1000
+	if id == "" || id == l.vadID || id == l.supersededVAD || slices.Contains(l.committed[:], id) {
+		return false
+	}
 	// A VAD notification sent before the press can arrive after release.
 	// Do not let it invalidate the pending manual commit.
-	if id == "" || s.manual || l.awaitingManual || startMS != nil && *startMS < l.vadSince/bytesPerMS {
+	if s.manual || l.awaitingManual || startMS != nil && *startMS < l.vadSince/bytesPerMS {
 		l.supersededVAD = id
 		return false
 	}
@@ -165,7 +171,7 @@ func (s *openAISession) publishLive(e Event) {
 	select {
 	case s.events <- e:
 	default:
-		if e.Kind == EventLiveUnavailable {
+		if e.Kind == EventLiveUnavailable || e.Kind == EventSpeechEnd {
 			// Primary events filled the channel. Deliver the tagged failure
 			// without holding up the microphone, even if the turn has ended.
 			l.workers.Go(func() { s.emit(e) })
@@ -203,10 +209,13 @@ func (s *openAISession) commitSpeech(id string) (uint64, bool) {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	l := &s.speech
+	if id == "" || slices.Contains(l.committed[:], id) {
+		return 0, false
+	}
+	l.committed[l.nextCommit] = id
+	l.nextCommit = (l.nextCommit + 1) % len(l.committed)
 	var turn uint64
 	switch {
-	case id == "":
-		return 0, false
 	case id == l.vadID:
 		l.stop()
 		l.vadID = ""
@@ -226,6 +235,10 @@ func (s *openAISession) commitSpeech(id string) (uint64, bool) {
 	l.finalID, l.lastCommit = id, l.written
 	return turn, true
 }
+
+// LiveTranscription reports whether this connection requires an explicit
+// executor handoff for spoken input.
+func (s *openAISession) LiveTranscription() bool { return s.live }
 
 // FinalizeSpeech is the explicit response barrier in live mode. The executor
 // drains work started from provisional text before passing its action record.
