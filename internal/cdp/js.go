@@ -1,12 +1,8 @@
 package cdp
 
-// elementsJS collects visible interactive elements. __LIMIT__ is replaced
-// with the cap. The result is an array of plain objects; each returned element
-// gets data-omadive-idx equal to its position in the array.
-const elementsJS = `(() => {
-  const LIMIT = __LIMIT__;
+// Share label and visibility rules. Only the Elements listing truncates names.
+const elementHelpersJS = `
   const SEL = 'a[href], button, input, textarea, select, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=textbox], [contenteditable=true], [onclick], summary';
-  for (const old of document.querySelectorAll('[data-omadive-idx]')) old.removeAttribute('data-omadive-idx');
   const vw = window.innerWidth, vh = window.innerHeight;
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const shown = (el) => {
@@ -54,17 +50,26 @@ const elementsJS = `(() => {
       const o = el.options && el.options[el.selectedIndex];
       n = clean(o ? o.text : '');
     } else if (!n && t !== 'input' && t !== 'textarea') {
-      n = clean(el.innerText || el.textContent);
+      n = clean(el.innerText ?? el.textContent);
     }
     if (!n) n = clean(el.getAttribute('placeholder'));
     if (!n) n = clean(el.getAttribute('title'));
+    if (!n) n = clean(el.getAttribute('data-tooltip'));
     if (!n) {
       const img = el.matches('img') ? el : el.querySelector('img[alt]');
       if (img) n = clean(img.getAttribute('alt'));
     }
     if (!n && t === 'input' && el.type === 'image') n = clean(el.alt);
-    return Array.from(n).slice(0, 80).join('');
+    return n;
   };
+`
+
+// elementsJS collects visible interactive elements. __LIMIT__ is replaced
+// with the cap. The result is an array of plain objects; each returned element
+// gets data-omadive-idx equal to its position in the array.
+const elementsJS = `(() => {` + elementHelpersJS + `
+  const LIMIT = __LIMIT__;
+  for (const old of document.querySelectorAll('[data-omadive-idx]')) old.removeAttribute('data-omadive-idx');
   const found = [];
   for (const el of document.querySelectorAll(SEL)) {
     if (el.tagName === 'INPUT' && el.type === 'hidden') continue;
@@ -84,12 +89,40 @@ const elementsJS = `(() => {
       index: i,
       role: roleOf(o.el),
       tag: o.el.tagName.toLowerCase(),
-      name: nameOf(o.el),
+      name: Array.from(nameOf(o.el)).slice(0, 80).join(''),
       href: o.el.tagName === 'A' ? (o.el.href || '') : '',
       x: round(o.r.left), y: round(o.r.top), w: round(o.r.width), h: round(o.r.height)
     });
   }
   return out;
+})()`
+
+// Resolve a unique, actionable control in the current viewport. Never scroll
+// the page or change its DOM. A different interactive descendant at the
+// centre also counts as an obstruction.
+const findLabelJS = `(() => {
+  const target = __TARGET__;
+  if (document.visibilityState !== 'visible' || !document.hasFocus()) return {error: 'focus'};
+  if (location.href !== target.url) return {error: 'changed'};
+` + elementHelpersJS + `
+  const wanted = clean(target.label).toLowerCase();
+  if (!wanted) return {error: 'missing'};
+  let match;
+  for (const el of document.querySelectorAll(SEL)) {
+    if (!shown(el) || el.matches(':disabled') ||
+        el.closest('[aria-disabled="true" i], [aria-hidden="true" i], [inert]')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1 || r.bottom <= 0 || r.right <= 0 ||
+        r.top >= vh || r.left >= vw) continue;
+    if (nameOf(el).toLowerCase() !== wanted) continue;
+    if (match) return {error: 'ambiguous'};
+    match = {el, x: Math.floor(r.left + r.width / 2), y: Math.floor(r.top + r.height / 2)};
+  }
+  if (!match) return {error: 'missing'};
+  const {el, x, y} = match;
+  const hit = document.elementFromPoint(x, y);
+  if (!hit || hit.closest(SEL) !== el) return {error: 'blocked'};
+  return {x, y};
 })()`
 
 // prepClickJS scrolls the element to the viewport centre and reports its box.
