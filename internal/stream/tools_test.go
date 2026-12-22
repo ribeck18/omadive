@@ -2,6 +2,7 @@ package stream
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -63,14 +64,16 @@ func TestOpenAIDesktopClickSchema(t *testing.T) {
 		}
 		_, icons := set["click_icon"]
 		props := set["click"].Parameters["properties"].(map[string]any)
+		browser := set["browser"].Parameters["properties"].(map[string]any)
+		ops := browser["op"].(map[string]any)["enum"].([]string)
 		if p == "openai" {
 			if !icons || props["x"] != nil || props["y"] != nil || props["label"] == nil {
 				t.Fatal(props)
 			}
-			if fields := set["browser"].Parameters["properties"].(map[string]any); fields["element"] != nil || fields["js"] != nil {
-				t.Fatal(fields)
+			if len(browser) != 2 || browser["url"] == nil || !slices.Equal(ops, []string{"new_window", "navigate", "elements"}) {
+				t.Fatal(browser)
 			}
-		} else if icons || props["label"] != nil || props["x"] == nil {
+		} else if icons || props["label"] != nil || props["x"] == nil || slices.Contains(ops, "new_window") {
 			t.Fatal(props)
 		}
 	}

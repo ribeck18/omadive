@@ -117,8 +117,7 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 		if p.Text == "" {
 			return Action{}, fmt.Errorf("type needs text")
 		}
-		// Use wtype's existing newline handling, also recognized by
-		// heldWhileSpeaking as a potentially committing action.
+		// Use wtype's existing newline handling.
 		a.Text = strings.ReplaceAll(strings.ReplaceAll(p.Text, "\r\n", "\n"), "\r", "\n")
 		if p.Submit && !strings.HasSuffix(a.Text, "\n") {
 			a.Text += "\n"
@@ -171,11 +170,14 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 				}
 				a.Text, a.Submit = *p.Text, p.Submit
 			}
-		case "navigate":
-			if strings.TrimSpace(p.URL) == "" {
+		case "new_window", "navigate":
+			if p.Op == "navigate" && strings.TrimSpace(p.URL) == "" {
 				return Action{}, fmt.Errorf("browser navigate needs a URL")
 			}
-			a.URL = p.URL
+			if p.Element != nil || p.Text != nil || p.JS != "" || p.Submit {
+				return Action{}, fmt.Errorf("browser %s only accepts a URL", p.Op)
+			}
+			a.URL = strings.TrimSpace(p.URL)
 		case "eval":
 			if strings.TrimSpace(p.JS) == "" {
 				return Action{}, fmt.Errorf("browser eval needs js")

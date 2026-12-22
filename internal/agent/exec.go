@@ -37,14 +37,16 @@ type Runner func(ctx context.Context, name string, args ...string) (string, erro
 
 // Hands executes actions on the desktop.
 type Hands struct {
-	FastMode bool // direct stream: skip pointer and virtual input delays
-	Pointer  Pointer
-	Keys     Keyboard
-	TypeText func(ctx context.Context, text string) error
-	Browser  *cdp.Client
-	Catalog  *Catalog
-	Apps     []App
-	Run      Runner
+	FastMode      bool // direct stream: skip pointer and virtual input delays
+	Pointer       Pointer
+	Keys          Keyboard
+	TypeText      func(ctx context.Context, text string) error
+	Browser       *cdp.Client
+	Windows       func() ([]hypr.Window, error) // snapshot before requesting a new browser window
+	FocusedWindow func() (*hypr.Window, error)  // checked between native browser navigation steps
+	Catalog       *Catalog
+	Apps          []App
+	Run           Runner
 	// Start launches a detached program (apps keep running after Omadive).
 	Start func(name string, args ...string) error
 	// NewWindowWorkspace reports whether new windows should use an empty workspace.
@@ -79,14 +81,15 @@ type Action struct {
 
 	// Only direct provider tools use the normalized coordinate space.
 	// Classic actions keep their original image-pixel and wheel semantics.
-	Normalized  bool   `json:"-"`
-	Label       string `json:"-"` // exact control name, resolved on the live desktop
-	Icon        string `json:"-"` // visual description for a separate close-up check
-	focusedOnly bool
-	unmodified  bool         // early voice click while the push-to-talk keys may be down
-	Button      input.Button `json:"-"`
-	Count       int          `json:"-"`
-	DX, DY      int          `json:"-"`
+	Normalized    bool   `json:"-"`
+	Label         string `json:"-"` // exact control name, resolved on the live desktop
+	Icon          string `json:"-"` // visual description for a separate close-up check
+	focusedOnly   bool
+	browserWindow *hypr.Window // previously confirmed browser for this request
+	unmodified    bool         // early voice action while the push-to-talk keys may be down
+	Button        input.Button `json:"-"`
+	Count         int          `json:"-"`
+	DX, DY        int          `json:"-"`
 }
 
 // Summary is a short human description for the UI.
@@ -102,6 +105,11 @@ func (a Action) Summary() string {
 		return a.Keys
 	case "launch":
 		return "open " + a.App
+	case "browser_new_window":
+		if a.URL == "" {
+			return "new browser window"
+		}
+		return "new browser window at " + a.URL
 	case "open_url", "browser_navigate":
 		return a.URL
 	case "omarchy", "shell":
@@ -130,7 +138,7 @@ func settle(op string) time.Duration {
 	switch op {
 	case "launch":
 		return 900 * time.Millisecond
-	case "open_url", "browser_navigate":
+	case "open_url", "browser_navigate", "browser_new_window":
 		return 1000 * time.Millisecond
 	case "omarchy":
 		return 500 * time.Millisecond
@@ -159,6 +167,10 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 	keys := h.Keys
 	if dev, ok := keys.(*input.Device); ok {
 		keys = dev.Commands(ctx, h.FastMode)
+	}
+	typeText := h.TypeText
+	if a.unmodified {
+		keys, typeText = h.heldInput(ctx, keys, typeText, a.Op == "browser_navigate")
 	}
 	switch a.Op {
 	case "click", "double_click", "right_click", "middle_click", "move":
@@ -228,7 +240,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 		if a.Text == "" {
 			return "ok", nil
 		}
-		return "ok", h.TypeText(ctx, a.Text)
+		return "ok", typeText(ctx, a.Text)
 
 	case "key":
 		combo := strings.TrimSpace(a.Keys)
@@ -252,10 +264,16 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 		return "ok", context.Cause(ctx)
 
 	case "launch":
-		return h.launch(ctx, a.App)
+		return h.launch(ctx, a.App, a.focusedOnly)
+
+	case "browser_new_window":
+		return h.newBrowserWindow(ctx, a)
 
 	case "open_url", "browser_navigate":
-		return h.openURL(ctx, a.URL, a.Op == "browser_navigate", a.focusedOnly)
+		if a.Op == "browser_navigate" && a.focusedOnly {
+			return h.navigateFocused(ctx, a, keys, typeText)
+		}
+		return h.openURL(ctx, a.URL, a.Op == "browser_navigate")
 
 	case "omarchy":
 		if h.Catalog == nil {
@@ -482,12 +500,20 @@ func clampF(v float64, max int) float64 {
 	return v
 }
 
-func (h *Hands) launch(ctx context.Context, name string) (string, error) {
+func (h *Hands) launch(ctx context.Context, name string, exact bool) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", fmt.Errorf("launch needs app")
 	}
 	app, score := FindApp(h.Apps, name)
+	if exact && score < 0.95 {
+		// Do not silently turn a service or generic category into an
+		// unrelated application whose desktop keywords happen to match.
+		if score > 0 {
+			return "", fmt.Errorf("no exact desktop app %q. A possible match is %q. Use its name only if intended, or use browser for web services", name, app.Name)
+		}
+		return "", fmt.Errorf("no installed desktop app named %q. For web services use browser or open_url", name)
+	}
 	if score < 0.6 {
 		return "", fmt.Errorf("no installed app matches %q", name)
 	}
@@ -545,7 +571,7 @@ func normalizeURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-func (h *Hands) openURL(ctx context.Context, raw string, sameTab, focusedOnly bool) (string, error) {
+func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, error) {
 	target, err := normalizeURL(raw)
 	if err != nil {
 		return "", err
@@ -556,13 +582,6 @@ func (h *Hands) openURL(ctx context.Context, raw string, sameTab, focusedOnly bo
 		defer cancel()
 		if h.Browser.Available(bctx) {
 			if sameTab {
-				if focusedOnly {
-					t, err := h.Browser.FocusedTab(bctx)
-					if err != nil {
-						return "", err
-					}
-					return "navigated", h.Browser.Navigate(bctx, t.ID, target)
-				}
 				if t, err := h.Browser.ActiveTab(bctx); err == nil && t != nil {
 					h.tabID = t.ID
 					return "navigated", h.Browser.Navigate(bctx, t.ID, target)

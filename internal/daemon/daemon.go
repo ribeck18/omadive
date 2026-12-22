@@ -141,15 +141,17 @@ func Run(ctx context.Context) error {
 	log.Printf("hands ready in %s (%d omarchy commands, %d apps)", time.Since(t0).Round(time.Millisecond), catalog.Len(), len(apps))
 
 	d.hands = &agent.Hands{
-		Pointer:  d.glide,
-		FastMode: cfg.Direct() && cfg.FastCursor,
-		Keys:     deviceOrNil(d.dev),
-		TypeText: input.TypeText,
-		Browser:  d.cdp,
-		Catalog:  catalog,
-		Apps:     apps,
-		Run:      agent.RunCommand,
-		Start:    startDetached,
+		Pointer:       d.glide,
+		FocusedWindow: d.hypr.ActiveWindow,
+		Windows:       d.hypr.Clients,
+		FastMode:      cfg.Direct() && cfg.FastCursor,
+		Keys:          deviceOrNil(d.dev),
+		TypeText:      input.TypeText,
+		Browser:       d.cdp,
+		Catalog:       catalog,
+		Apps:          apps,
+		Run:           agent.RunCommand,
+		Start:         startDetached,
 		NewWindowWorkspace: func() bool {
 			d.mu.Lock()
 			defer d.mu.Unlock()
