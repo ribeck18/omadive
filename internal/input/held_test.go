@@ -131,3 +131,16 @@ func TestHeldTextRequiresItsVirtualKeymap(t *testing.T) {
 		t.Fatal(err, c.commands)
 	}
 }
+
+func TestOmarchySpecialShortcutKeys(t *testing.T) {
+	for name, want := range map[string]Shortcut{
+		"ALT+Alt_R":      {8, keyRightAlt},
+		"XF86Calculator": {0, 140}, "XF86Display": {0, 227}, "XF86Eject": {0, 161},
+		"XF86KbdLightOnOff": {0, 228}, "XF86KbdBrightnessDown": {0, 229}, "XF86KbdBrightnessUp": {0, 230},
+		"XF86TouchpadToggle": {0, 0x212}, "XF86TouchpadOn": {0, 0x213}, "XF86TouchpadOff": {0, 0x214},
+	} {
+		if got, err := ParseShortcut(name); err != nil || got != want {
+			t.Errorf("%s = %+v, %v", name, got, err)
+		}
+	}
+}

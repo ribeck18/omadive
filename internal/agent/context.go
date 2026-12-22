@@ -21,12 +21,17 @@ func Cheatsheet(binds []hypr.Bind) string {
 		if b.Mouse || b.Release || strings.HasPrefix(b.Description, "Omadive") {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(b.Key), "mouse") {
+		key := strings.ToLower(b.Key)
+		if strings.HasPrefix(key, "mouse") || strings.HasPrefix(key, "switch:") {
+			continue
+		}
+		if b.Key == "" && b.Keycode == 0 {
 			continue
 		}
 		desc := strings.TrimSpace(b.Description)
 		if desc == "" {
-			continue
+			// Identify occupied chords without leaking executable arguments.
+			desc = "Reserved shortcut (no description)"
 		}
 		combo := b.Combo()
 		k := combo + "|" + desc

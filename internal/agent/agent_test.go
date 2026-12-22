@@ -261,3 +261,16 @@ func TestRunLoop(t *testing.T) {
 		t.Fatal("system first")
 	}
 }
+
+func TestCheatsheetIncludesPhysicalAndUndescribedKeysWithoutArguments(t *testing.T) {
+	got := Cheatsheet([]hypr.Bind{
+		{Keycode: 10, Modmask: 64, Description: "Workspace 1"},
+		{Key: "X", Modmask: 65, Arg: "do-not-send"},
+		{Key: "Y", Description: "Omadive stop"},
+		{Key: "Z", Release: true},
+		{Key: "switch:on:Lid Switch"},
+	})
+	if got != "SUPER+SHIFT+X — Reserved shortcut (no description)\nSUPER+code:10 — Workspace 1" {
+		t.Fatal(got)
+	}
+}

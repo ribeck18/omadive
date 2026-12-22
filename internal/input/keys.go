@@ -59,6 +59,9 @@ var keyNames = map[string]uint16{
 	"xf86audionext": 163, "xf86audioprev": 165,
 	"xf86monbrightnessup": 225, "xf86monbrightnessdown": 224,
 	"xf86poweroff": 116, "xf86sleep": 142,
+	"xf86calculator": 140, "xf86eject": 161, "xf86display": 227,
+	"xf86kbdlightonoff": 228, "xf86kbdbrightnessdown": 229, "xf86kbdbrightnessup": 230,
+	"xf86touchpadtoggle": 0x212, "xf86touchpadon": 0x213, "xf86touchpadoff": 0x214,
 }
 
 func init() {

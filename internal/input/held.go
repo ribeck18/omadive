@@ -131,6 +131,17 @@ func ParseShortcut(combo string) (Shortcut, error) {
 		return Shortcut{}, err
 	}
 	var s Shortcut
+	// A physical modifier can itself be a Hyprland target (ALT+Alt_R).
+	// An explicit side distinguishes this from an incomplete chord.
+	if i := strings.LastIndexByte(combo, '+'); i > 0 {
+		target := strings.ToLower(strings.TrimSpace(combo[i+1:]))
+		if strings.HasSuffix(target, "_r") || strings.HasSuffix(target, "_l") {
+			if code, err := KeyCode(target); err == nil && isModifier(code) && codes[len(codes)-1] == code {
+				s.key = code
+				codes = codes[:len(codes)-1]
+			}
+		}
+	}
 	for _, code := range codes {
 		switch code {
 		case keyLeftMeta, keyRightMeta:
