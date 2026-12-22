@@ -43,20 +43,12 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	if err != nil {
 		return nil, err
 	}
-	s := &openAISession{socket: conn, manual: cfg.ManualPTT, voice: cfg.VoiceReply, live: cfg.LiveTranscription}
+	s := &openAISession{socket: conn, voice: cfg.VoiceReply, live: cfg.LiveTranscription}
 	if s.live {
 		q.Del("model")
 		q.Set("intent", "transcription")
 		u.RawQuery = q.Encode()
 		s.speech.endpoint = u.String()
-		if s.manual {
-			// A PTT session is already recording during the primary handshake.
-			// Overlap ASR setup with the primary configuration round trip.
-			s.audioMu.Lock()
-			s.speech.warm = true
-			s.beginSpeech("", nil)
-			s.audioMu.Unlock()
-		}
 	}
 	setup, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -74,23 +66,23 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 }
 
 type openAISession struct {
-	*socket
 	previewState
+	*socket
 	voice bool
 
-	// Reader only. IDs from either conversation stay retired for the
-	// lifetime of this connection, including late untagged output deltas.
-	playback openAIPlayback
-	retired  map[string]bool
+	// Reader only. Keep a bounded history for late replies and repeated
+	// completions during long-running sessions.
+	playback        openAIPlayback
+	retired         map[string]bool
+	recentResponses [1024]string
+	nextResponse    int
 
 	frameMu sync.Mutex
 	frame   uint64
 
-	// Serialize PTT boundaries with the audio pump, independently of JPEGs.
+	// Serialize speech boundaries with the audio pump, independently of JPEGs.
 	audioMu sync.Mutex
-	manual  bool
 	pcm     pcm24
-	buffer  int // uncommitted PTT bytes at 24 kHz
 	live    bool
 	speech  openAISpeech
 
@@ -107,10 +99,7 @@ type openAISession struct {
 	liveSerial   uint64
 }
 
-func openAITurnDetection(manual, live bool) any {
-	if manual {
-		return nil
-	}
+func openAITurnDetection(live bool) map[string]any {
 	return map[string]any{
 		"type": "server_vad", "create_response": !live,
 		"interrupt_response": true, "silence_duration_ms": 300,
@@ -129,7 +118,7 @@ func (s *openAISession) configure(ctx context.Context, cfg SessionConfig) error 
 	format := map[string]any{"type": "audio/pcm", "rate": 24000}
 	audio := map[string]any{
 		"input": map[string]any{
-			"format": format, "turn_detection": openAITurnDetection(cfg.ManualPTT, s.live),
+			"format": format, "turn_detection": openAITurnDetection(s.live),
 			"transcription": map[string]string{"model": "gpt-transcribe"},
 		},
 	}
@@ -184,92 +173,6 @@ func (s *openAISession) UpdateContext(ctx context.Context, prompt string) error 
 	})
 }
 
-func (s *openAISession) setManual(ctx context.Context, manual bool) error {
-	if manual == s.manual {
-		return nil
-	}
-	err := s.send(ctx, map[string]any{
-		"type": "session.update",
-		"session": map[string]any{
-			"type":  "realtime",
-			"audio": map[string]any{"input": map[string]any{"turn_detection": openAITurnDetection(manual, s.live)}},
-		},
-	})
-	if err == nil {
-		s.manual = manual
-	}
-	return err
-}
-
-func (s *openAISession) StartTurn(ctx context.Context) error {
-	s.audioMu.Lock()
-	defer s.audioMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.interrupt(ctx); err != nil {
-		return err
-	}
-	if err := s.setManual(ctx, true); err != nil {
-		return err
-	}
-	s.pcm, s.buffer = pcm24{}, 0
-	if s.live {
-		s.speech.manualTurn++
-		s.speech.history.Reset()
-		if !s.speech.warm {
-			s.speech.reset()
-			s.beginSpeech("", nil)
-		}
-		s.speech.warm = false
-		s.speechReady()
-	}
-	return s.send(ctx, map[string]string{"type": "input_audio_buffer.clear"})
-}
-
-func (s *openAISession) EndTurn(ctx context.Context) error {
-	s.audioMu.Lock()
-	defer s.audioMu.Unlock()
-	if !s.manual {
-		return nil
-	}
-	if s.live {
-		s.speech.stop()
-		if s.buffer == 0 {
-			// No audio was appended, so there can be no commit event.
-			// End the local turn without asking the model to infer a task.
-			s.publishLive(Event{Kind: EventSpeechEnd})
-		}
-	}
-	// A very short tap can end before Realtime has its minimum 100 ms.
-	if s.buffer > 0 {
-		if pad := 2400*2 - s.buffer; pad > 0 {
-			if err := s.appendPCM(ctx, make([]byte, pad)); err != nil {
-				return err
-			}
-		}
-		if err := s.send(ctx, map[string]string{"type": "input_audio_buffer.commit"}); err != nil {
-			return err
-		}
-		if s.live {
-			// Wait for the item ID and executor handoff even for manual PTT.
-			s.speech.manualCommits++
-			s.speech.awaitingManual = true
-		} else {
-			s.mu.Lock()
-			err := s.request(ctx)
-			s.mu.Unlock()
-			if err != nil {
-				return err
-			}
-		}
-	}
-	// Hands-free follow-ups use server VAD until the next press.
-	if s.live {
-		s.speech.vadSince = s.speech.written
-	}
-	return s.setManual(ctx, false)
-}
-
 func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 	if len(pcm)%2 != 0 {
 		return errors.New("incomplete PCM16 sample")
@@ -280,13 +183,6 @@ func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	data := s.pcm.resample(pcm)
-	if s.manual {
-		s.buffer += len(data)
-	}
-	return s.appendPCM(ctx, data)
-}
-
-func (s *openAISession) appendPCM(ctx context.Context, data []byte) error {
 	if s.live {
 		s.feedSpeech(data)
 	}
@@ -462,8 +358,8 @@ func (p *openAIPlayback) interrupt(now time.Time) (string, int64) {
 }
 
 type openAIError struct {
-	Code, Message string
 	EventID       string `json:"event_id"`
+	Code, Message string
 }
 
 func (e openAIError) Error() string {
@@ -500,6 +396,9 @@ func (s *openAISession) retireResponse(id string) {
 	if s.retired == nil {
 		s.retired = make(map[string]bool)
 	}
+	delete(s.retired, s.recentResponses[s.nextResponse])
+	s.recentResponses[s.nextResponse] = id
+	s.nextResponse = (s.nextResponse + 1) % len(s.recentResponses)
 	s.retired[id] = true
 }
 
@@ -555,17 +454,10 @@ func (s *openAISession) handle(b []byte) error {
 			})
 		}
 	case "input_audio_buffer.committed":
-		end := Event{Kind: EventSpeechEnd, ID: e.ItemID}
-		if s.live {
-			var accepted bool
-			end.Turn, accepted = s.commitSpeech(e.ItemID)
-			if !accepted {
-				return nil
-			}
+		if s.live && !s.commitSpeech(e.ItemID) {
+			return nil
 		}
-		// Both server VAD and manual PTT commit an item before generation.
-		// Its transcript is asynchronous and may arrive after the tool calls.
-		s.emit(end)
+		s.emit(Event{Kind: EventSpeechEnd, ID: e.ItemID})
 	case "conversation.item.input_audio_transcription.delta":
 		s.emit(Event{Kind: EventTranscript, ID: e.ItemID, Text: e.Delta})
 	case "conversation.item.input_audio_transcription.completed":

@@ -4,7 +4,7 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Omadive in the bar: one glyph for what Omadive is doing, and a card with the last
-// transcript and reply, stream health, listening switches, Stop, and Start.
+// transcript and reply, stream health, listening control, Stop, and Start.
 BarWidget {
   id: root
   moduleName: "omadive.panel"
@@ -24,7 +24,17 @@ BarWidget {
   property real forceLevel: -1
 
   readonly property bool online: forceState !== "" ? forceState !== "offline" : omadive.connected
-  readonly property string liveState: forceState !== "" ? forceState : (omadive.connected ? omadive.state : "offline")
+  // An idle daemon can be listening for speech, reconnecting or paused.
+  // Leave the actual daemon state alone so the glow still follows speech.
+  readonly property string liveState: {
+    if (forceState !== "") return forceState
+    if (!omadive.connected) return "offline"
+    if (direct && omadive.listeningEnabled && !omadive.streamConnected
+        && (omadive.state === "idle" || omadive.state === "listening")) return "connecting"
+    if (omadive.state !== "idle" || !omadive.ready) return omadive.state
+    if (!omadive.listeningEnabled) return "paused"
+    return "listening"
+  }
   readonly property real micLevel: forceLevel >= 0 ? forceLevel : omadive.level
 
   readonly property color baseColor: root.bar ? root.bar.barForeground : Commons.Color.foreground
@@ -34,6 +44,7 @@ BarWidget {
   readonly property string glyph: {
     switch (liveState) {
     case "listening": return "\u{F036C}"      // md-microphone
+    case "paused": return "\u{F036D}"         // md-microphone_off
     case "transcribing": return "\u{F006A}"   // md-autorenew
     case "thinking": return "\u{F09D1}"       // md-brain
     case "acting": return "\u{F0CFD}"         // md-cursor_default_click
@@ -82,7 +93,7 @@ BarWidget {
     if (!direct) return providerName
     if (omadive.streamConnected)
       return strings.t("stream.connected").arg(providerName).arg(Commons.I18n.formatNumber(omadive.streamFPS, 1))
-    return strings.t(omadive.alwaysLive || liveState === "error" ? "stream.disconnected" : "stream.idle").arg(providerName)
+    return strings.t("stream.disconnected").arg(providerName)
   }
 
   property bool popupOpen: false
@@ -295,31 +306,12 @@ BarWidget {
 
           Toggle {
             width: parent.width
-            label: strings.t("popup.wake")
-            description: strings.t("popup.wake.description")
-            checked: root.omadive.wake
+            label: strings.t("popup.listen")
+            description: root.direct ? strings.t("popup.listen.direct").arg(root.providerName)
+              : strings.t("popup.listen.openrouter")
+            checked: root.omadive.listeningEnabled
             foreground: Commons.Color.popups.text
-            onClicked: root.omadive.setWake(!root.omadive.wake)
-          }
-
-          Toggle {
-            width: parent.width
-            visible: !root.direct
-            label: strings.t("popup.alwaysOn")
-            description: strings.t("popup.alwaysOn.description")
-            checked: root.omadive.alwaysOn
-            foreground: Commons.Color.popups.text
-            onClicked: root.omadive.setAlwaysOn(!root.omadive.alwaysOn)
-          }
-
-          Toggle {
-            width: parent.width
-            visible: root.direct
-            label: strings.t("popup.alwaysLive")
-            description: strings.t("popup.alwaysLive.description").arg(root.providerName)
-            checked: root.omadive.alwaysLive
-            foreground: Commons.Color.popups.text
-            onClicked: root.omadive.setLive(!root.omadive.alwaysLive)
+            onClicked: root.omadive.setLive(!root.omadive.listeningEnabled)
           }
 
           Row {

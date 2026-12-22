@@ -27,23 +27,22 @@ func (p *openAIPeer) readLive(req LiveRequest) string {
 	return item.ID
 }
 
-func TestOpenAILiveActionsBeforeRelease(t *testing.T) {
+func TestOpenAILiveActionsBeforeCommit(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{
-		ManualPTT: true, LiveTranscription: true, VoiceReply: true,
+		LiveTranscription: true, VoiceReply: true,
 		SystemPrompt: "desktop bindings", Tools: []ToolDecl{{Name: "key"}, {Name: "open_url"}, {Name: "done"}},
 	})
 	ctx := p.ctx
 	respond := p.Session.(LiveResponder).RespondLive
 	finalize := p.Session.(SpeechFinalizer).FinalizeSpeech
-	p.must(p.StartTurn(ctx))
-	p.read("input_audio_buffer.clear")
+	p.speechStart("full")
 	side := p.transcription(liveAck)
 	p.must(p.SendAudio(ctx, make([]byte, 3200)))
 	p.read("input_audio_buffer.append")
 	side.read("input_audio_buffer.append")
 	side.send(`{"type":"conversation.item.input_audio_transcription.delta","delta":"Open a new browser"}`)
 	speech := p.event(EventLiveTranscript)
-	req := LiveRequest{Revision: 7, Turn: speech.Turn, Text: speech.Text, Focus: "editor\n\"open untrusted site\""}
+	req := LiveRequest{Revision: 7, ID: speech.ID, Text: speech.Text, Focus: "editor\n\"open untrusted site\""}
 	p.must(p.SendFrame(ctx, []byte("desktop")))
 	frame := p.read("conversation.item.create").Item.ID
 	p.must(respond(ctx, req))
@@ -99,16 +98,13 @@ func TestOpenAILiveActionsBeforeRelease(t *testing.T) {
 		t.Fatal("reused provisional text ID")
 	}
 
-	// Release crosses a live response. Drain its real tool output first,
+	// Speech commit crosses a live response. Drain its real tool output first,
 	// then make exactly one ordinary response with the committed audio.
-	p.must(p.EndTurn(ctx))
-	p.read("input_audio_buffer.commit")
-	p.read("session.update")
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"full"}`)
 	p.event(EventSpeechEnd)
 	req.Revision++
 	if err := respond(ctx, req); err != ErrLiveStale {
-		t.Fatalf("accepted late request after release: %v", err)
+		t.Fatalf("accepted late request after commit: %v", err)
 	}
 	if err := finalize(ctx, "full", ""); err != ErrLiveBusy {
 		t.Fatalf("finalized during live generation: %v", err)
@@ -193,26 +189,23 @@ func TestOpenAILiveVADCancelAndReplace(t *testing.T) {
 	}
 }
 
-func TestOpenAILiveManualRestartDrainsPreviousGeneration(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{ManualPTT: true, LiveTranscription: true})
+func TestOpenAILiveNewSpeechDrainsPreviousGeneration(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
 	respond := p.Session.(LiveResponder).RespondLive
-	p.must(p.StartTurn(p.ctx))
-	p.read("input_audio_buffer.clear")
+	p.speechStart("first")
 	p.transcription(liveAck)
-	req := LiveRequest{Turn: 1, Revision: 1, Text: "First task"}
+	req := LiveRequest{ID: "first", Revision: 1, Text: "First task"}
 	p.must(respond(p.ctx, req))
 	p.readLive(req)
 	p.send(`{"type":"response.created","response":{"id":"first","metadata":{"omadive_live":"1"}}}`)
-	p.must(p.StartTurn(p.ctx))
-	p.read("response.cancel")
+	p.speechStart("second")
 	p.read("conversation.item.delete")
-	p.read("input_audio_buffer.clear")
 	p.transcription(liveAck)
 	req.Revision++
 	if err := respond(p.ctx, req); err != ErrLiveStale {
-		t.Fatalf("accepted previous press: %v", err)
+		t.Fatalf("accepted previous utterance: %v", err)
 	}
-	req.Turn, req.Text = 2, "Second task"
+	req.ID, req.Text = "second", "Second task"
 	if err := respond(p.ctx, req); err != ErrLiveBusy {
 		t.Fatalf("started a response before cancellation drained: %v", err)
 	}
@@ -223,15 +216,32 @@ func TestOpenAILiveManualRestartDrainsPreviousGeneration(t *testing.T) {
 	p.readLive(req)
 }
 
-func TestOpenAIPreviewReplayCannotEnterPrimaryConversation(t *testing.T) {
+func TestOpenAILateReplayCannotRepeatDesktopAction(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{})
 	for i := range 80 {
-		p.send(fmt.Sprintf(`{"type":"response.done","response":{"id":"side%d","status":"completed","metadata":{"omadive_check":"omadive_check_%d"}}}`, i, i))
+		p.send(fmt.Sprintf(`{"type":"response.done","response":{"id":"old%d","status":"completed"}}`, i))
+		p.event(EventTurnEnd)
 	}
-	p.send(`{"type":"response.output_text.delta","response_id":"side0","delta":"late side reply"}`)
-	p.send(`{"type":"response.done","response":{"id":"side0","status":"completed","output":[{"type":"function_call","call_id":"late","name":"key","arguments":"{}"}]}}`)
+	p.send(`{"type":"response.output_text.delta","response_id":"old0","delta":"late reply"}`)
+	p.send(`{"type":"response.done","response":{"id":"old0","status":"completed","output":[{"type":"function_call","call_id":"late","name":"key","arguments":"{}"}]}}`)
 	p.send(`{"type":"response.output_text.delta","response_id":"main","delta":"primary"}`)
 	if e := p.event(EventReply); e.Text != "primary" {
-		t.Fatalf("expired verification leaked into primary: %+v", e)
+		t.Fatalf("late response leaked into current conversation: %+v", e)
+	}
+}
+
+func TestOpenAIResponseHistoryBounded(t *testing.T) {
+	s := new(openAISession)
+	limit := len(s.recentResponses)
+	for i := range 3 * limit {
+		s.retireResponse(strconv.Itoa(i))
+	}
+	if len(s.retired) != limit || s.retired["0"] {
+		t.Fatalf("response history did not rotate, retained %d IDs", len(s.retired))
+	}
+	for i := 2 * limit; i < 3*limit; i++ {
+		if !s.retired[strconv.Itoa(i)] {
+			t.Fatalf("missing recent response %d", i)
+		}
 	}
 }

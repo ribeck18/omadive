@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/llm"
 	"github.com/ribeck18/omadive/internal/screen"
 )
@@ -20,7 +22,7 @@ type Settings struct {
 	DeepModel     string
 	Reasoning     string // none|low|medium|high for the fast model
 	DeepReasoning string
-	MaxSteps      int
+	MaxSteps      int // zero for unlimited
 	ProviderSort  string
 	ProviderOrder []string
 	MaxTokens     int
@@ -53,6 +55,7 @@ type Agent struct {
 	Shoot    func(ctx context.Context) (*screen.Shot, error)
 	Describe func(ctx context.Context) Env
 	OnEvent  func(Event)
+	OnTiming func(StreamTiming)
 	// Pins keeps each model on the first provider that served it, when
 	// Settings.ProviderOrder is empty. nil: pins live in memory only.
 	Pins *ProviderPins
@@ -106,6 +109,58 @@ type actArgs struct {
 	Escalate bool              `json:"escalate"`
 }
 
+// The OpenRouter tool and line protocols share the same destination and
+// action history as direct providers. A zero revision means final input.
+func (d *desktopRequest) execClassic(ctx context.Context, agent *Agent, a Action, shot *screen.Shot, heard string, revision uint64) (out string, err error) {
+	h := agent.Hands
+	timing := StreamTiming{Early: revision != 0, Received: time.Now()}
+	if agent.OnTiming != nil {
+		// The JSON protocol can supply arbitrary strings in "op".
+		// Keep those out of diagnostics, too.
+		defer func() {
+			timing.Executed, timing.Err = time.Now(), err
+			timing.Failure = failureReason(err)
+			timing.Operation = "invalid"
+			if slices.Contains(ops, a.Op) {
+				timing.Operation = a.Op
+				timing.Arguments = actionArguments(a)
+			}
+			agent.OnTiming(timing)
+		}()
+	}
+	a, err = canonicalBrowserAction(a)
+	if err != nil {
+		return "", err
+	}
+	a.focusedOnly = true
+	a, err = d.prepareBrowser(ctx, h, a)
+	if err != nil {
+		return "", err
+	}
+	if revision != 0 && d.repeatedLive(a, heard, revision) || revision == 0 && d.alreadyPerformed(a) {
+		timing.Replayed = true
+		return "Already performed. Continue from the current screen.", nil
+	}
+	var origin *hypr.Window
+	if navigationAction(a) && h.FocusedWindow != nil {
+		origin, _ = h.FocusedWindow()
+		if a.Op == "browser_navigate" && a.browserWindow == nil {
+			a.browserWindow = origin
+		}
+	}
+	if a.Op == "browser_new_window" {
+		out, err = d.execBrowser(ctx, h, a)
+	} else {
+		out, err = h.Exec(ctx, a, shot)
+	}
+	if err == nil && a.Op != "browser_elements" && a.Op != "browser_eval" && a.Op != "wait" {
+		d.lastInstruction, d.lastRevision = heard, revision
+		d.changedSinceSpeech = revision == 0
+		d.afterAction(ctx, h, a, origin)
+	}
+	return out, err
+}
+
 // Run drives the desktop until the task is done, MaxSteps is hit, or ctx ends.
 // first may be a screenshot taken while the user was still speaking.
 func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Result, error) {
@@ -115,9 +170,8 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 	a.mu.Unlock()
 
 	maxSteps := a.Settings.MaxSteps
-	if maxSteps <= 0 {
-		maxSteps = 25
-	}
+	desktop := newDesktopRequest(ctx)
+	defer desktop.cancel()
 	shot := first
 	if shot == nil || time.Since(shot.TakenAt) > 3*time.Second {
 		var err error
@@ -143,25 +197,30 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 		a.mu.Unlock()
 	}()
 
-	for step := 1; step <= maxSteps; step++ {
+	for step := 1; maxSteps == 0 || step <= maxSteps; step++ {
 		res.Steps = step
 		a.emit(Event{Kind: "step", Step: step, Model: model})
 		a.emit(Event{Kind: "state", State: "thinking", Step: step})
 
 		// Execute actions in order as they stream in.
-		queue := make(chan Action, 64)
+		queue := make(chan json.RawMessage, 64)
 		var results []string
 		var execErr error
-		var execMu sync.Mutex
 		var lastOp string
 		execDone := make(chan struct{})
 		curShot := shot
 		go func() {
 			defer close(execDone)
 			n := 0
-			for act := range queue {
+			for raw := range queue {
 				n++
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || execErr != nil {
+					continue
+				}
+				act, err := parseAction(raw)
+				if err != nil {
+					results = append(results, fmt.Sprintf("%d. ERROR decoding action: %v", n, err))
+					execErr = err
 					continue
 				}
 				if n == 1 {
@@ -172,24 +231,20 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 					ev.X, ev.Y = &gx, &gy
 				}
 				a.emit(ev)
-				out, err := a.Hands.Exec(ctx, act, curShot)
-				execMu.Lock()
+				out, err := desktop.execClassic(ctx, a, act, curShot, task, 0)
 				lastOp = act.Op
 				if err != nil {
 					results = append(results, fmt.Sprintf("%d. %s: ERROR %v", n, act.Op, err))
-					if execErr == nil {
-						execErr = err
-					}
+					execErr = err
 				} else {
 					results = append(results, fmt.Sprintf("%d. %s: %s", n, act.Op, out))
 				}
-				execMu.Unlock()
 				// Ops that can change focus or workspace may have the
 				// compositor warp the cursor. Warps that land later (the
 				// focus runs in the background) are told apart by the
 				// mouse watcher.
 				switch act.Op {
-				case "key", "launch", "omarchy", "open_url", "browser_navigate", "shell":
+				case "key", "launch", "omarchy", "open_url", "browser_navigate", "browser_new_window", "shell":
 					a.Hands.Rebaseline()
 				}
 			}
@@ -201,9 +256,7 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 				return
 			}
 			for _, raw := range streamer.Feed(frag) {
-				if act, err := parseAction(raw); err == nil {
-					queue <- act
-				}
+				queue <- raw
 			}
 		}}
 		out, err := a.complete(ctx, model, deep, msgs, []llm.Tool{ActTool()}, h, a.Settings.MaxTokens)
@@ -215,9 +268,7 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 		args, call := decodeAct(out)
 		// Run anything the streamer couldn't (e.g. non-streamed arguments).
 		for i := streamer.Emitted(); i < len(args.Actions); i++ {
-			if act, err := parseAction(args.Actions[i]); err == nil {
-				queue <- act
-			}
+			queue <- args.Actions[i]
 		}
 		close(queue)
 		<-execDone
@@ -232,7 +283,7 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 		if call == nil && say == "" {
 			say = strings.TrimSpace(out.Content)
 		}
-		if say != "" {
+		if say != "" && execErr == nil {
 			res.Say = say
 			a.emit(Event{Kind: "reply", Text: say})
 		}
@@ -247,11 +298,9 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 			content = out.Content
 		}
 		msgs = append(msgs, llm.Message{Role: "assistant", Content: content, ToolCalls: []llm.ToolCall{*call}, ReasoningDetails: out.ReasoningDetails})
-		execMu.Lock()
 		resultText := strings.Join(results, "\n")
 		failed := execErr != nil
 		op := lastOp
-		execMu.Unlock()
 		if resultText == "" {
 			resultText = "no actions"
 		}
@@ -270,12 +319,14 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 		}
 
 		// Let the screen settle, then look again.
-		sleepCtx(ctx, settle(op))
+		if !failed {
+			sleepCtx(ctx, settle(op))
+		}
 		next, err := a.Shoot(ctx)
 		if err != nil {
 			return res, fmt.Errorf("screenshot: %w", err)
 		}
-		if screen.Distance(next.Hash, shot.Hash) <= 1 && (op == "launch" || op == "open_url" || op == "omarchy") {
+		if !failed && screen.Distance(next.Hash, shot.Hash) <= 1 && (op == "launch" || op == "open_url" || op == "omarchy") {
 			sleepCtx(ctx, 400*time.Millisecond) // slow app start: give it one more beat
 			if n2, err := a.Shoot(ctx); err == nil {
 				next = n2
@@ -293,7 +344,7 @@ func (a *Agent) Run(ctx context.Context, task string, first *screen.Shot) (Resul
 		shot = next
 		note := ""
 		if failed {
-			note = " Some actions failed; adjust."
+			note = " The batch stopped at the first error. Inspect this screen and recover the remaining steps."
 		}
 		msgs = append(msgs, llm.Message{Role: "tool", ToolCallID: call.ID, Content: resultText})
 		msgs = append(msgs, a.userTurn(ctx, "Screen after your actions."+note, shot, step+1))

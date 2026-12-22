@@ -15,8 +15,8 @@ func TestDirectDefaultsAndMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !c.Direct() || c.Provider != "gemini" || c.ProviderModel() != "gemini-4-live" ||
-		c.StreamFPSMax != 5 || c.StreamFPSIdle != 0 || c.FollowUpSeconds != 20 ||
-		c.AlwaysLive || c.VoiceReply || !c.FastCursor {
+		c.StreamFPSMax != 5 || c.StreamFPSIdle != 0 || c.MaxSteps != 0 || c.StopOnMouseMove ||
+		!c.AlwaysLive || c.VoiceReply || !c.FastCursor {
 		t.Fatal("unexpected fresh-install defaults")
 	}
 	if _, err := Sync(); err != nil {
@@ -31,7 +31,7 @@ func TestDirectDefaultsAndMigration(t *testing.T) {
 		}
 		for range 2 {
 			got, err := Load()
-			if err != nil || got.Provider != "openrouter" || got.Direct() || got.AlwaysLive || got.ProviderModel() != got.Model {
+			if err != nil || got.Provider != "openrouter" || got.Direct() || !got.AlwaysOn || got.ProviderModel() != got.Model {
 				t.Fatalf("implicit provider change on %q: %v", initial, err)
 			}
 			if _, err := Sync(); err != nil {
@@ -41,11 +41,49 @@ func TestDirectDefaultsAndMigration(t *testing.T) {
 	}
 }
 
+func TestContinuousListeningWithOldSettings(t *testing.T) {
+	p := useDir(t)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, provider := range Providers {
+		legacy := `provider = "` + provider + `"
+wake_enabled = true
+wake_word = "old trigger"
+bind_push_to_talk = "SUPER + SHIFT + J"
+follow_up_seconds = 0
+gate_threshold = 1.0
+# always_live = false
+# always_on = false
+`
+		for _, paused := range []bool{false, true} {
+			text := legacy
+			if paused {
+				text += "always_live = false\nalways_on = false\n"
+			}
+			if err := os.WriteFile(p, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Sync(); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Load()
+			if err != nil || c.Provider != provider || c.AlwaysLive == paused || c.AlwaysOn == paused {
+				t.Fatalf("provider %s, paused %v: %v", provider, paused, err)
+			}
+			for _, removed := range []string{"wake_", "bind_push_to_talk", "follow_up_seconds", "gate_"} {
+				if strings.Contains(Template(c), removed) {
+					t.Errorf("obsolete setting %s appeared in template", removed)
+				}
+			}
+		}
+	}
+}
+
 func TestStreamingSettings(t *testing.T) {
 	c, err := decode(`provider = "  OpenAI "
 stream_fps_max = 8
 stream_fps_idle = 0.5
-follow_up_seconds = 0
 always_live = true
 voice_reply = true
 desktop_context = "Use the office profile for mail."
@@ -55,8 +93,8 @@ fast_cursor = false
 		t.Fatal(err)
 	}
 	if !c.Direct() || c.Provider != "openai" || c.ProviderModel() != "gpt-realtime" ||
-		c.StreamFPSMax != 8 || c.StreamFPSIdle != 0.5 || c.FollowUpSeconds != 0 ||
-		!c.AlwaysLive || !c.VoiceReply || c.FastCursor || c.AlwaysOn || c.DesktopContext != "Use the office profile for mail." {
+		c.StreamFPSMax != 8 || c.StreamFPSIdle != 0.5 ||
+		!c.AlwaysLive || !c.VoiceReply || c.FastCursor || c.DesktopContext != "Use the office profile for mail." {
 		t.Fatal("streaming settings were not applied")
 	}
 	for _, invalid := range []string{
@@ -66,7 +104,7 @@ fast_cursor = false
 		"stream_fps_max = 0", "stream_fps_max = -1", "stream_fps_max = 31",
 		"stream_fps_max = nan", "stream_fps_idle = nan", "stream_fps_idle = inf",
 		"stream_fps_idle = -0.1", "stream_fps_idle = 5.1",
-		"follow_up_seconds = -1", "follow_up_seconds = 999999999999",
+		"max_steps = -1",
 	} {
 		if _, err := decode(invalid); err == nil {
 			t.Errorf("accepted %q", invalid)

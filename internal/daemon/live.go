@@ -6,28 +6,24 @@ import (
 	"image"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ribeck18/omadive/internal/agent"
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/ipc"
-	"github.com/ribeck18/omadive/internal/screen"
 )
 
-// Live sessions: with live_loop on, a request starts the moment the user
-// starts talking (push-to-talk pressed, wake word heard, or an always-on
-// phrase judged a command from its first words). Live transcripts feed the
-// session as they come, so Omadive acts while the user is still talking.
-
+// Live sessions start with the first words or a typed command.
 type liveState struct {
 	s      *agent.Session
-	source string // ptt | wake | ambient | typed
+	source string // ambient | typed
 	id     int    // task id
 	arm    func() // starts the mouse watch (at the first action)
 }
 
 // startLive starts a session and makes it the current task.
-func (d *Daemon) startLive(source string, first *screen.Shot) *agent.Session {
+func (d *Daemon) startLive(source string) *agent.Session {
 	if d.agent == nil {
 		d.fail("still starting up")
 		return nil
@@ -36,38 +32,36 @@ func (d *Daemon) startLive(source string, first *screen.Shot) *agent.Session {
 		d.fail(hint)
 		return nil
 	}
-	d.stopTask(errors.New("replaced by a new request"))
-	ctx, cancel := context.WithCancelCause(context.Background())
 	d.mu.Lock()
+	if source == "ambient" && !d.status.AlwaysOn {
+		d.mu.Unlock()
+		return nil
+	}
+	if d.taskCancel != nil {
+		d.taskCancel(errors.New("replaced by a new request"))
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
 	d.taskID++
 	id := d.taskID
 	d.taskCancel = cancel
 	d.lastUse = time.Now()
 	d.mu.Unlock()
 
-	s := d.agent.StartLive(ctx, agent.LiveOptions{
-		First: first,
-		// Caching the first frame ahead only pays off when the session
-		// starts before the words do (key pressed, wake word heard). Typed
-		// and always-on sessions start with words already in hand, so the
-		// first real call would race the warmup and gain nothing.
-		Prewarm: source == "ptt" || source == "wake",
-		Ignore:  d.companionArea(),
-	})
-	armed := false
-	arm := func() {
+	s := d.agent.StartLive(ctx, agent.LiveOptions{Ignore: d.companionArea()})
+	arm := sync.OnceFunc(func() {
 		// Watching starts with the first action, not while the user is
 		// still talking: a hand resting on the mouse shouldn't cancel a
 		// request before Omadive has touched anything.
-		if armed || !d.cfg.StopOnMouseMove {
+		if !d.cfg.StopOnMouseMove || ctx.Err() != nil {
 			return
 		}
-		armed = true
 		d.hands.Rebaseline()
 		go d.watchMouse(ctx, cancel)
-	}
+	})
 	d.mu.Lock()
-	d.live = &liveState{s: s, source: source, id: id, arm: arm}
+	if d.taskID == id && ctx.Err() == nil {
+		d.live = &liveState{s: s, source: source, id: id, arm: arm}
+	}
 	d.mu.Unlock()
 	go d.finishLive(ctx, cancel, id, s, source)
 	return s
@@ -78,8 +72,9 @@ func (d *Daemon) startLive(source string, first *screen.Shot) *agent.Session {
 func (d *Daemon) currentLive(sources ...string) *agent.Session {
 	d.mu.Lock()
 	l := d.live
+	active := l != nil && l.id == d.taskID && d.taskCancel != nil
 	d.mu.Unlock()
-	if l == nil {
+	if !active {
 		return nil
 	}
 	select {
@@ -122,8 +117,7 @@ func (d *Daemon) hear(s *agent.Session, text string, final bool) {
 func (d *Daemon) finishLive(ctx context.Context, cancel context.CancelCauseFunc, id int, s *agent.Session, source string) {
 	defer cancel(nil)
 	res, err := s.Wait()
-	text, _ := s.Transcript()
-	log.Printf("live %s %q: %s, err=%v", source, clip(text, 60), s.Timing(), err)
+	log.Printf("live %s: %s, err=%v", source, s.Timing(), err)
 
 	d.mu.Lock()
 	current := d.taskID == id
@@ -199,131 +193,4 @@ func (d *Daemon) companionOn(m hypr.Monitor) []image.Rectangle {
 		x = m.X + int(lw) - bw
 	}
 	return []image.Rectangle{image.Rect(x, y, x+bw, y+bh)}
-}
-
-// ---- always-on with live transcripts ----
-
-// gateEvery is how many more words a live transcript needs before the gate
-// judges it again after a "not a command".
-const gateEvery = 3
-
-// ambientPartial handles a live transcript of an always-on phrase that no
-// session owns yet: addressed ("Omadive, ...") starts one at once; otherwise
-// the gate judges the first few words, and a command starts a session while
-// the user is still talking.
-func (d *Daemon) ambientPartial(text string, addressed bool) {
-	a := &d.amb
-	a.mu.Lock()
-	utter := a.utter
-	if a.finalized || a.liveUtter == utter && utter != 0 {
-		a.mu.Unlock()
-		return
-	}
-	a.latest = text
-	start := addressed
-	// The gate judges the first few words, and again every few more words
-	// while it says "not a command": "Hey, uh, can you" isn't one yet, but
-	// the rest of the sentence may make it one.
-	words := len(strings.Fields(text))
-	judge := !addressed && !a.gating && words >= 3 && (a.gatedAt == 0 || words >= a.gatedAt+gateEvery) && worthJudging(text)
-	if start {
-		a.liveUtter = utter
-	}
-	if judge {
-		a.gating = true
-	}
-	recent := a.contextLocked(time.Now())
-	a.mu.Unlock()
-
-	if start {
-		if s := d.startLive("ambient", nil); s != nil {
-			d.hear(s, text, false)
-		}
-		return
-	}
-	if !judge {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		res, err := d.llm.Decide(ctx, d.gateRequest(text, recent))
-		cancel()
-		p, ok := 0.0, false
-		if err == nil {
-			p, ok = res.Prob(gateQuestion)
-			log.Printf("gate (live) %.2f in %s: %q", p, res.Elapsed.Round(time.Millisecond), clip(text, 80))
-		} else {
-			log.Printf("gate (live) %s: %v", d.cfg.GateModel, err)
-		}
-		a.mu.Lock()
-		a.gating = false
-		if a.utter != utter || a.finalized {
-			a.mu.Unlock()
-			return // the phrase ended meanwhile; the final gate decides
-		}
-		if !ok || p < d.cfg.GateThreshold {
-			a.gatedAt = len(strings.Fields(text)) // not a command so far: judged again with more words
-			a.mu.Unlock()
-			return
-		}
-		a.liveUtter = utter
-		latest := a.latest
-		a.mu.Unlock()
-		if s := d.startLive("ambient", nil); s != nil {
-			d.hear(s, latest, false)
-		}
-	}()
-}
-
-// ambientStarted marks the start of a new always-on phrase.
-func (d *Daemon) ambientStarted() {
-	a := &d.amb
-	a.mu.Lock()
-	a.utter++
-	a.gating, a.gatedAt, a.finalized, a.latest = false, 0, false, ""
-	a.mu.Unlock()
-}
-
-// ambientFinal routes a finished always-on phrase to the session that owns
-// it. It reports false when no session does (the classic gate decides).
-func (d *Daemon) ambientFinal(text string) bool {
-	a := &d.amb
-	a.mu.Lock()
-	a.finalized = true
-	owned := a.liveUtter == a.utter && a.utter != 0
-	a.mu.Unlock()
-	if !owned {
-		return false
-	}
-	s := d.currentLive("ambient")
-	if s == nil {
-		return false
-	}
-	a.add(strings.TrimSpace(text), time.Now())
-	d.hear(s, text, true)
-	return true
-}
-
-// ambientOwned reports whether the current always-on phrase belongs to the
-// live session.
-func (d *Daemon) ambientOwned() bool {
-	d.amb.mu.Lock()
-	defer d.amb.mu.Unlock()
-	return d.amb.utter != 0 && d.amb.liveUtter == d.amb.utter && !d.amb.finalized
-}
-
-// ambientEnded finishes the live session of a phrase that ended without a
-// final transcript, with the newest live one.
-func (d *Daemon) ambientEnded() {
-	d.amb.mu.Lock()
-	d.amb.finalized = true
-	latest := d.amb.latest
-	d.amb.mu.Unlock()
-	if s := d.currentLive("ambient"); s != nil {
-		if latest == "" {
-			d.cancelLive("nothing heard", "ambient")
-			return
-		}
-		d.hear(s, latest, true)
-	}
 }

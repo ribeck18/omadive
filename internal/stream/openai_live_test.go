@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -47,11 +48,18 @@ func checkLiveVAD(t *testing.T, raw []byte) {
 	}
 }
 
-func TestOpenAILiveDuringPTT(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{ManualPTT: true, LiveTranscription: true})
+func (p *openAIPeer) speechStart(id string) {
+	p.t.Helper()
+	p.send(fmt.Sprintf(`{"type":"input_audio_buffer.speech_started","item_id":%q}`, id))
+	if e := p.event(EventSpeechStart); e.ID != id {
+		p.t.Fatalf("expected speech start %q, got %+v", id, e)
+	}
+}
+
+func TestOpenAILiveCumulativeTranscription(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
 	ctx := p.ctx
-	p.must(p.StartTurn(ctx))
-	p.read("input_audio_buffer.clear")
+	p.speechStart("first")
 	p.must(p.SendAudio(ctx, bytes.Repeat([]byte{0, 1}, 1600)))
 	main := p.read("input_audio_buffer.append").Audio
 	side := p.transcription(liveAck)
@@ -59,29 +67,26 @@ func TestOpenAILiveDuringPTT(t *testing.T) {
 		t.Fatal("transcription did not receive the original resampled packet")
 	}
 	side.send(`{"type":"conversation.item.input_audio_transcription.delta","item_id":"asr","delta":"Open"}`)
-	if e := p.event(EventLiveTranscript); e.ID != "" || e.Turn != 1 || e.Text != "Open" || e.Final {
-		t.Fatalf("unexpected PTT partial %+v", e)
+	if e := p.event(EventLiveTranscript); e.ID != "first" || e.Text != "Open" || e.Final {
+		t.Fatalf("unexpected live partial %+v", e)
 	}
 	side.send(`{"type":"conversation.item.input_audio_transcription.delta","item_id":"asr","delta":" Gmail"}`)
-	if e := p.event(EventLiveTranscript); e.ID != "" || e.Text != "Open Gmail" {
+	if e := p.event(EventLiveTranscript); e.ID != "first" || e.Text != "Open Gmail" {
 		t.Fatalf("non-cumulative partial %+v", e)
 	}
-	p.must(p.EndTurn(ctx))
-	p.read("input_audio_buffer.commit")
-	checkLiveVAD(t, p.read("session.update").Session.Audio.Input.VAD)
-	p.send(`{"type":"input_audio_buffer.committed","item_id":"ptt"}`)
-	if e := p.event(EventSpeechEnd); e.ID != "ptt" || e.Turn != 1 {
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"first"}`)
+	if e := p.event(EventSpeechEnd); e.ID != "first" {
 		t.Fatalf("unexpected speech boundary %+v", e)
 	}
 	final := p.Session.(SpeechFinalizer)
 	p.must(final.FinalizeSpeech(ctx, "stale", "wrong record"))
-	p.must(final.FinalizeSpeech(ctx, "ptt", "Opened Gmail; started draft"))
+	p.must(final.FinalizeSpeech(ctx, "first", "Opened Gmail; started draft"))
 	item := p.read("conversation.item.create").Item
 	if item.Type != "message" || len(item.Content) != 1 || !strings.Contains(item.Content[0].Text, "started draft") {
 		t.Fatalf("missing completed actions %+v", item)
 	}
 	p.read("response.create")
-	p.must(final.FinalizeSpeech(ctx, "ptt", "replay"))
+	p.must(final.FinalizeSpeech(ctx, "first", "replay"))
 	p.must(p.UpdateContext(ctx, "next"))
 	p.read("session.update") // duplicate finalization must be a no-op
 }
@@ -91,11 +96,13 @@ func TestOpenAILiveVADPreRollAndExplicitHandoff(t *testing.T) {
 	checkLiveVAD(t, p.setup.Session.Audio.Input.VAD)
 	p.must(p.SendAudio(p.ctx, make([]byte, 640))) // 20 ms before VAD's prefix
 	p.read("input_audio_buffer.append")
+	// The side socket must already be connecting during silence. The
+	// first packet it receives must still begin at the VAD boundary.
+	side := p.transcription(liveAck)
 	p.must(p.SendAudio(p.ctx, bytes.Repeat([]byte{7, 7}, 320)))
 	first := p.read("input_audio_buffer.append").Audio
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"a","audio_start_ms":20}`)
 	p.event(EventSpeechStart)
-	side := p.transcription(liveAck)
 	if got := side.read("input_audio_buffer.append").Audio; !bytes.Equal(got, first) {
 		t.Fatal("VAD pre-roll omitted the beginning of speech")
 	}
@@ -115,13 +122,19 @@ func TestOpenAILiveVADPreRollAndExplicitHandoff(t *testing.T) {
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
 	p.read("response.create")
 
+	p.must(p.SendAudio(p.ctx, bytes.Repeat([]byte{8, 8}, 320)))
+	second := p.read("input_audio_buffer.append").Audio
+	next := p.transcription(liveAck)
 	// The next utterance started at 40 ms, before the previous commit
-	// reached us at 60 ms. Reuse just the overlapping packet.
+	// reached us at 60 ms. Include that packet and the new one.
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"b","audio_start_ms":40}`)
 	p.event(EventSpeechStart)
-	next := p.transcription(liveAck)
-	if got := next.read("input_audio_buffer.append").Audio; !bytes.Equal(got, main) {
+	if got := next.read("input_audio_buffer.append").Audio; !bytes.Equal(got, append(main, second...)) {
 		t.Fatal("back-to-back VAD lost the next instruction or replayed the previous one")
+	}
+	next.send(`{"type":"conversation.item.input_audio_transcription.delta","delta":"go back"}`)
+	if e := p.event(EventLiveTranscript); e.ID != "b" || e.Text != "go back" {
+		t.Fatalf("transcript carried across VAD boundary %+v", e)
 	}
 }
 
@@ -139,15 +152,70 @@ func TestOpenAILiveWaitsForSpeechStart(t *testing.T) {
 		s.publishLive(Event{Kind: EventLiveTranscript, ID: "a", Text: "stop"})
 	}()
 	p.event(EventSpeechStart)
-	if e := p.event(EventLiveTranscript); e.Text != "stop" || e.Turn != 0 {
+	if e := p.event(EventLiveTranscript); e.Text != "stop" || e.ID != "a" {
 		t.Fatalf("lost early VAD partial %+v", e)
 	}
 }
 
+func TestOpenAILiveIdleTranscriberReplacedOnSpeech(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.must(p.SendAudio(p.ctx, make([]byte, 640)))
+	p.read("input_audio_buffer.append")
+	s := p.Session.(*openAISession)
+	s.audioMu.Lock()
+	idle := s.speech.standby
+	s.audioMu.Unlock()
+	if idle == nil {
+		t.Fatal("missing idle transcriber")
+	}
+	p.transcription(`{"type":"error","error":{"code":"timeout","message":"idle"}}`)
+	select {
+	case <-idle.ctx.Done():
+	case <-p.ctx.Done():
+		t.Fatal("idle failure did not release the transcriber")
+	}
+	p.must(p.SendAudio(p.ctx, bytes.Repeat([]byte{3, 3}, 320)))
+	main := p.read("input_audio_buffer.append").Audio
+	s.audioMu.Lock()
+	retried := s.speech.standby != nil
+	s.audioMu.Unlock()
+	if retried {
+		t.Fatal("retry storm during silence")
+	}
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"a","audio_start_ms":20}`)
+	p.event(EventSpeechStart)
+	next := p.transcription(liveAck)
+	if got := next.read("input_audio_buffer.append").Audio; !bytes.Equal(got, main) {
+		t.Fatal("replacement transcriber lost initial speech")
+	}
+}
+
+func TestOpenAILiveBackpressureKeepsLatestCorrection(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"a"}`)
+	p.event(EventSpeechStart)
+	p.transcription(liveAck)
+	s := p.Session.(*openAISession)
+	s.audioMu.Lock()
+	for range cap(s.events) {
+		s.publishLive(Event{Kind: EventLiveTranscript, ID: "a", Text: "open"})
+	}
+	s.publishLive(Event{Kind: EventLiveTranscript, ID: "a", Text: "open mail"})
+	s.publishLive(Event{Kind: EventLiveTranscript, ID: "a", Text: "open mail in the second tab"})
+	s.audioMu.Unlock()
+	for len(p.Events()) > 0 {
+		p.event(EventLiveTranscript)
+	}
+	p.must(p.SendAudio(p.ctx, make([]byte, 640)))
+	p.read("input_audio_buffer.append")
+	if e := p.event(EventLiveTranscript); e.ID != "a" || e.Text != "open mail in the second tab" {
+		t.Fatalf("lost last correction %+v", e)
+	}
+}
+
 func TestOpenAILiveAudioBackpressureReportsLoss(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true, ManualPTT: true})
-	p.must(p.StartTurn(p.ctx))
-	p.read("input_audio_buffer.clear")
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.speechStart("first")
 	p.transcription("") // intentionally block ASR while audio piles up
 	s := p.Session.(*openAISession)
 	s.audioMu.Lock()
@@ -159,7 +227,7 @@ func TestOpenAILiveAudioBackpressureReportsLoss(t *testing.T) {
 	}
 	s.audioMu.Unlock()
 	for len(p.Events()) > 0 {
-		if e := <-p.Events(); e.Kind == EventLiveUnavailable && e.Turn == 1 && e.Err != nil {
+		if e := <-p.Events(); e.Kind == EventLiveUnavailable && e.ID == "first" && e.Err != nil {
 			return
 		}
 	}
@@ -183,9 +251,8 @@ func TestOpenAILateVADDoesNotInterpretTruncatedAudio(t *testing.T) {
 }
 
 func TestOpenAILiveFailureStillUsesFullAudio(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{ManualPTT: true, LiveTranscription: true})
-	p.must(p.StartTurn(p.ctx))
-	p.read("input_audio_buffer.clear")
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.speechStart("full")
 	p.transcription(`{"type":"error","error":{"code":"model_not_found","message":"denied test-key"}}`)
 	e := p.event(EventLiveUnavailable)
 	if e.Err == nil || strings.Contains(e.Err.Error(), "test-key") || !strings.Contains(e.Err.Error(), "model_not_found") {
@@ -193,9 +260,6 @@ func TestOpenAILiveFailureStillUsesFullAudio(t *testing.T) {
 	}
 	p.must(p.SendAudio(p.ctx, make([]byte, 3200)))
 	p.read("input_audio_buffer.append")
-	p.must(p.EndTurn(p.ctx))
-	p.read("input_audio_buffer.commit")
-	p.read("session.update")
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"full"}`)
 	p.event(EventSpeechEnd)
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "full", ""))
@@ -207,28 +271,19 @@ func TestOpenAILiveFailureStillUsesFullAudio(t *testing.T) {
 }
 
 func TestOpenAILiveSupersededSpeech(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{ManualPTT: true, LiveTranscription: true})
-	for i := range 2 {
-		p.must(p.StartTurn(p.ctx))
-		if i > 0 {
-			p.read("session.update")
-		}
-		p.read("input_audio_buffer.clear")
-		p.transcription("") // even a stalled ASR handshake cannot stall release
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	for _, id := range []string{"old", "new"} {
+		p.speechStart(id)
+		p.transcription("") // even a stalled ASR handshake cannot stall speech
 		p.must(p.SendAudio(p.ctx, make([]byte, 3200)))
 		p.read("input_audio_buffer.append")
-		p.must(p.EndTurn(p.ctx))
-		p.read("input_audio_buffer.commit")
-		p.read("session.update")
 	}
-	// A stale VAD prefix from before the manual press can also arrive
-	// after its release. It must not clear the pending manual handoff.
-	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"old-vad","audio_start_ms":0}`)
-	p.send(`{"type":"input_audio_buffer.committed","item_id":"old-vad"}`)
+	// Ignore late and repeated boundaries from the superseded utterance.
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"old"}`)
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"old"}`)
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"old"}`)
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"new"}`)
-	if e := p.event(EventSpeechEnd); e.ID != "new" || e.Turn != 2 {
+	if e := p.event(EventSpeechEnd); e.ID != "new" {
 		t.Fatalf("superseded turn authorized work %+v", e)
 	}
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"interruption"}`)
@@ -239,16 +294,10 @@ func TestOpenAILiveSupersededSpeech(t *testing.T) {
 	p.read("session.update")
 }
 
-func TestOpenAILiveEmptyPTTThenVoice(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true, ManualPTT: true})
-	p.must(p.StartTurn(p.ctx))
-	p.read("input_audio_buffer.clear")
-	p.transcription(liveAck)
-	p.must(p.EndTurn(p.ctx))
-	if e := p.event(EventSpeechEnd); e.ID != "" || e.Turn != 1 {
-		t.Fatal(e)
-	}
-	p.read("session.update")
+func TestOpenAILiveEmptyAndDuplicateSpeechBoundaries(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":""}`)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":""}`)
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"one"}`)
 	p.event(EventSpeechStart)
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"one"}`)
@@ -261,10 +310,32 @@ func TestOpenAILiveEmptyPTTThenVoice(t *testing.T) {
 	}
 }
 
+func TestOpenAILiveTypedRequestSupersedesDelayedSpeech(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.must(p.SendAudio(p.ctx, make([]byte, 3200)))
+	p.read("input_audio_buffer.append")
+	side := p.transcription(liveAck)
+	p.must(p.SendText(p.ctx, "type this"))
+	p.read("conversation.item.create")
+	p.read("response.create")
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"late","audio_start_ms":0}`)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"late"}`)
+	p.send(`{"type":"response.done","response":{"id":"typed","status":"completed"}}`)
+	p.event(EventTurnEnd)
+	p.must(p.SendAudio(p.ctx, bytes.Repeat([]byte{7, 7}, 320)))
+	main := p.read("input_audio_buffer.append").Audio
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"next","audio_start_ms":100}`)
+	if e := p.event(EventSpeechStart); e.ID != "next" {
+		t.Fatal(e)
+	}
+	if got := side.read("input_audio_buffer.append").Audio; !bytes.Equal(got, main) {
+		t.Fatal("transcriber replayed audio from before the typed request")
+	}
+}
+
 func TestOpenAILiveCloseDuringSetup(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{ManualPTT: true, LiveTranscription: true})
-	p.must(p.StartTurn(p.ctx))
-	p.read("input_audio_buffer.clear")
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.speechStart("first")
 	p.transcription("")
 	p.must(p.Close())
 	select {

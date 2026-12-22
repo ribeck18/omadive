@@ -2,11 +2,11 @@ package voice
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -16,7 +16,7 @@ func directEngine(t testing.TB) *Engine {
 	e, err := New(Config{
 		ModelsDir: t.TempDir(), NoLocalASR: true,
 		// Neither a legacy STT choice nor its missing key should matter.
-		STTProvider: "deepgram", AlwaysOn: true, WakeEnabled: true,
+		STTProvider: "deepgram", AlwaysOn: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -25,12 +25,11 @@ func directEngine(t testing.TB) *Engine {
 	return e
 }
 
-func TestDirectAudioPreRoll(t *testing.T) {
+func TestDirectAudioStartsAtAttachment(t *testing.T) {
 	e := directEngine(t)
-	if e.asr != nil || e.WakeAvailable() || e.vad != nil || e.ambVAD != nil || e.gateVAD != nil || e.useDeepgram {
+	if e.asr != nil || e.ring != nil || e.ambVAD != nil || e.useDeepgram {
 		t.Fatal("unexpected recognizer in direct mode")
 	}
-	e.SetWake(true)
 	e.SetAlwaysOn(true)
 	samples := make([]float32, 14*liveSamples)
 	for i := range samples {
@@ -39,27 +38,23 @@ func TestDirectAudioPreRoll(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		e.feed(samples[i*liveSamples : (i+1)*liveSamples])
 	}
-	e.BeginPTT()
 	var got [][]byte
-	e.AudioTapWithPreRoll(func(pcm []byte) { got = append(got, pcm) })
-	if len(got) != 1 || len(got[0]) != 8000 {
-		t.Fatal("expected 250 ms of pre-roll at trigger time")
+	e.AudioTap(func(pcm []byte) { got = append(got, pcm) })
+	if len(got) != 0 {
+		t.Fatal("tap received samples from before attachment")
 	}
 	e.feed(samples[12*liveSamples : 13*liveSamples])
 	e.feed(samples[13*liveSamples:])
 	e.AudioTap(nil)
 	clear(samples)
 	e.feed(samples[:liveSamples])
-	if text, err := e.EndPTT(); text != "" || err != nil {
-		t.Fatalf("direct PTT transcribed %q, %v", text, err)
-	}
-	if len(got) != 3 || len(got[1]) != 800 || len(got[2]) != 800 {
-		t.Fatal("expected two 25 ms packets after pre-roll and none after detaching")
+	if len(got) != 2 || len(got[0]) != 800 || len(got[1]) != 800 {
+		t.Fatal("expected two 25 ms packets and none after detaching")
 	}
 	all := bytes.Join(got, nil)
 	for i := 0; i < len(all)/2; i++ {
-		if v := int(binary.LittleEndian.Uint16(all[2*i:])); v != 2*liveSamples+i {
-			t.Fatalf("pre-roll or live packet lost sample %d, got %d", 2*liveSamples+i, v)
+		if v := int(binary.LittleEndian.Uint16(all[2*i:])); v != 12*liveSamples+i {
+			t.Fatalf("live packet lost sample %d, got %d", 12*liveSamples+i, v)
 		}
 	}
 	if len(e.events) != 15 {
@@ -70,27 +65,32 @@ func TestDirectAudioPreRoll(t *testing.T) {
 			t.Fatalf("unexpected event %+v", event)
 		}
 	}
-	if e.partJob != nil || e.capturing.Load() {
+	if e.partJob != nil {
 		t.Fatal("direct mode started local transcription")
 	}
 }
 
 func TestDirectAudioTapHandoff(t *testing.T) {
 	e := directEngine(t)
-	e.feed([]float32{0})
-	// Race tap registration against the capture goroutine. All audio fits
-	// within pre-roll, so the output must contain every sample exactly once.
+	// Replace a running tap and verify samples are neither lost nor replayed.
+	var first, second []byte
+	e.AudioTap(func(pcm []byte) { first = append(first, pcm...) })
+	started := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 1; i < 4000; i++ {
+		for i := range 4000 {
 			e.record([]float32{float32(i) / 32767})
+			if i == 0 {
+				close(started)
+			}
 		}
 	}()
-	var got []byte
-	e.AudioTapWithPreRoll(func(pcm []byte) { got = append(got, pcm...) })
+	<-started
+	e.AudioTap(func(pcm []byte) { second = append(second, pcm...) })
 	<-done
 	e.AudioTap(nil)
+	got := append(first, second...)
 	if len(got) != 8000 {
 		t.Fatalf("got %d bytes, want 8000", len(got))
 	}
@@ -156,7 +156,7 @@ exec sleep 30
 		t.Fatal("no level from test recorder")
 	}
 	e.Close()
-	if e.tapped() {
+	if e.tap != nil {
 		t.Fatal("tap still active after close")
 	}
 	if err := e.Start(t.Context()); err == nil {
@@ -164,88 +164,35 @@ exec sleep 30
 	}
 }
 
-func TestDirectKeywords(t *testing.T) {
-	dir := modelsDir()
-	if !WakeModelPresent(dir) {
-		t.Skip("optional keyword model is absent")
-	}
-	e, err := New(Config{NoLocalASR: true, ModelsDir: dir, WakeEnabled: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	if !e.WakeAvailable() || !strings.Contains(e.kwsLine, "@STOP") || !strings.Contains(e.kwsLine, "@OMADIVE") ||
-		e.vad != nil || e.asr != nil || e.ambVAD != nil || e.gateVAD != nil {
-		t.Fatal("direct engine should load only a wake and stop spotter")
-	}
-	e.AudioTap(func([]byte) {})
-	e.SetWake(false)
-	events, _, _ := feedAll(e, silence(2))
-	if len(events) > 0 {
-		t.Fatalf("false detection on silence: %+v", events)
-	}
-}
-
-func TestDirectOptionalModel(t *testing.T) {
+func TestOnlySpeechModelsAreRequired(t *testing.T) {
 	dir := t.TempDir()
-	d := pathsFor(dir).KWSDir
-	if err := os.Mkdir(d, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, file := range []string{"encoder-" + kwsSuffix, "decoder-" + kwsSuffix, "joiner-" + kwsSuffix, "tokens.txt"} {
-		if err := os.WriteFile(filepath.Join(d, file), []byte("X 0\n"), 0600); err != nil {
+	paths := pathsFor(dir)
+	write := func(path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if !WakeModelPresent(dir) || CoreModelsPresent(dir) || ModelsPresent(dir) {
-		t.Fatal("wake-only model detection requires unrelated files")
+	write(paths.VAD)
+	if !CoreModelsPresent(dir) || ModelsPresent(dir) {
+		t.Fatal("cloud recognition only needs VAD")
 	}
-	if err := EnsureWakeModel(t.Context(), dir, nil); err != nil {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // no download may be needed with just the requisite models
+	if err := EnsureCoreModels(ctx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
-	// An incompatible vocabulary must not disable direct audio.
-	e, err := New(Config{NoLocalASR: true, ModelsDir: dir, WakeEnabled: true})
-	if err != nil {
+	if err := os.Mkdir(paths.ASRDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	defer e.Close()
-	if e.WakeAvailable() || len(e.events) == 0 || (<-e.events).Type != Error {
-		t.Fatal("unusable keyword model should be reported")
+	for _, name := range []string{"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"} {
+		write(filepath.Join(paths.ASRDir, name))
 	}
-	e.feed(make([]float32, liveSamples))
-}
-
-func TestDirectWakeAndStop(t *testing.T) {
-	dir := pathsFor(modelsDir()).KWSDir
-	wav := filepath.Join(dir, "test_wavs")
-	if !kwsPresent(dir) || !fileOK(filepath.Join(wav, "0.wav")) || !fileOK(filepath.Join(wav, "1.wav")) {
-		t.Skip("optional keyword test recordings are absent")
+	if !ModelsPresent(dir) {
+		t.Fatal("local recognition only needs VAD and ASR")
 	}
-	// The bundled recordings say “light up” and “lovely child”. Label
-	// those phrases as wake and stop to exercise native streaming KWS.
-	e := directEngine(t)
-	e.kws = newKWSWithKeywords(dir, "▁ L IGHT ▁UP @OMADIVE\n▁LOVE LY ▁CHI L D @STOP\n", 1, 0.25)
-	if e.kws == nil {
-		t.Fatal("failed to load keyword model")
-	}
-	e.proc.freshStream()
-	wake, _ := readWav(t, filepath.Join(wav, "0.wav"))
-	stop, _ := readWav(t, filepath.Join(wav, "1.wav"))
-	for _, tc := range []struct {
-		live bool
-		want EventType
-	}{
-		{false, WakeDetected},
-		{true, StopDetected},
-	} {
-		if tc.live {
-			e.SetWake(false)
-			e.AudioTap(func([]byte) {})
-		}
-		events, _, _ := feedAll(e, cat(wake, silence(1), stop, silence(1)))
-		if len(events) != 1 || events[0].Type != tc.want {
-			t.Fatalf("live=%t, events %+v, want %v", tc.live, events, tc.want)
-		}
+	if err := EnsureModels(ctx, dir, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 

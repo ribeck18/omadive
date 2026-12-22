@@ -73,10 +73,10 @@ type flowMessage struct {
 }
 
 // Drive the real daemon, audio pumps, two OpenAI sockets and desktop executor.
-// Only the devices and the remote model are simulated. PTT remains held until
+// Only the devices and the remote model are simulated. The VAD commits once
 // the model has seen the results of both parts of the evolving request.
 func TestDirectOpenAIFlowWhileSpeaking(t *testing.T) {
-	f := setupDirect(t, 0)
+	f := setupDirect(t)
 	keys := &flowKeys{actions: make(chan string, 8)}
 	f.d.hands.Keys = keys
 	f.d.hands.TypeText = func(_ context.Context, s string) error {
@@ -104,7 +104,6 @@ func TestDirectOpenAIFlowWhileSpeaking(t *testing.T) {
 	}
 	const first = "A scratch note titled Copper Sky please"
 	const more = " with a line for Tuesday and a newline"
-	feed()
 	p.speak(first)
 	p.call("1", "key", `{"combo":"SUPER+N"}`, first, 1)
 	// Audio must keep flowing while the model consumes the changed desktop.
@@ -126,13 +125,9 @@ func TestDirectOpenAIFlowWhileSpeaking(t *testing.T) {
 				t.Fatalf("desktop action %q, want %q", got, want)
 			}
 		default:
-			t.Fatalf("%q missing before release", want)
+			t.Fatalf("%q missing before speech end", want)
 		}
 	}
-	if reply := f.d.handle(ipc.Request{Cmd: "ptt_stop"}); !reply.OK {
-		t.Fatal(reply.Error)
-	}
-	p.until("input_audio_buffer.commit")
 	p.send(p.primary, `{"type":"input_audio_buffer.committed","item_id":"full"}`)
 	// The final model sees the full audio and mistakenly proposes repeating
 	// the title under a new call ID. A call-ID cache alone cannot prevent it.
@@ -142,13 +137,23 @@ func TestDirectOpenAIFlowWhileSpeaking(t *testing.T) {
 	}
 	p.send(p.primary, `{"type":"response.created","response":{"id":"final"}}`)
 	p.send(p.primary, `{"type":"response.done","response":{"id":"final","status":"completed","output":[]}}`)
+	for f.d.snapshot().State != "idle" {
+		select {
+		case <-p.ctx.Done():
+			t.Fatalf("session did not complete, status %+v", f.d.snapshot())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if got := f.d.snapshot(); got.Error != "" || !got.StreamConnected || !got.AlwaysLive {
+		t.Fatalf("session failed to return to listening: %+v", got)
+	}
+	if reply := f.d.handle(ipc.Request{Cmd: "stop"}); !reply.OK {
+		t.Fatal(reply.Error)
+	}
 	select {
 	case <-run.finished:
 	case <-p.ctx.Done():
-		t.Fatalf("session did not finish, status %+v", f.d.snapshot())
-	}
-	if got := f.d.snapshot(); got.State != "idle" || got.Error != "" || got.StreamConnected {
-		t.Fatalf("session failed to return control: %+v", got)
+		t.Fatal("stop failed to end session")
 	}
 	if len(keys.actions) != 0 {
 		t.Fatalf("repeated action %q", <-keys.actions)
@@ -228,10 +233,16 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 			return nil
 		}
 	}
-	if reply := f.d.handle(ipc.Request{Cmd: "ptt_start"}); !reply.OK {
+	if reply := f.d.handle(ipc.Request{Cmd: "live"}); !reply.OK {
 		t.Fatal(reply.Error)
 	}
-	p.primary, p.asr = connect(main), connect(side)
+	p.primary = connect(main)
+	f.d.direct.mu.Lock()
+	f.m.feed(strings.Repeat("aa", 1600))
+	f.d.direct.mu.Unlock()
+	p.until("input_audio_buffer.append")
+	p.send(p.primary, `{"type":"input_audio_buffer.speech_started","item_id":"full","audio_start_ms":0}`)
+	p.asr = connect(side)
 	return p
 }
 
@@ -270,6 +281,9 @@ func (p *flowServer) until(want string) flowMessage {
 		switch m.Type {
 		case "input_audio_buffer.append":
 			p.samples += len(m.Audio) / 2
+			if want == m.Type {
+				return m
+			}
 		case "conversation.item.create":
 			for _, part := range m.Item.Content {
 				if part.ImageURL != "" {
@@ -316,7 +330,7 @@ func (p *flowServer) call(id, name, args, speech string, wantFrame int) {
 		p.revision = n
 		header += fmt.Sprintf(`,"metadata":{"omadive_live":%q}`, rev)
 	} else if rev != "" {
-		p.t.Fatalf("still live after release, revision %q", rev)
+		p.t.Fatalf("still live after speech end, revision %q", rev)
 	}
 	p.send(p.primary, `{"type":"response.created","response":{`+header+`}}`)
 	p.send(p.primary, fmt.Sprintf(`{"type":"response.done","response":{%s,"status":"completed","output":[{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}]}}`, header, id, name, args))

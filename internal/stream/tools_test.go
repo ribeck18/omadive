@@ -66,14 +66,23 @@ func TestOpenAIDesktopClickSchema(t *testing.T) {
 		props := set["click"].Parameters["properties"].(map[string]any)
 		browser := set["browser"].Parameters["properties"].(map[string]any)
 		ops := browser["op"].(map[string]any)["enum"].([]string)
+		for _, op := range []string{"new_window", "navigate", "elements", "click", "type", "eval"} {
+			if !slices.Contains(ops, op) {
+				t.Errorf("%s missing browser operation %q", p, op)
+			}
+		}
+		for _, field := range []string{"url", "element", "text", "submit", "js"} {
+			if browser[field] == nil {
+				t.Errorf("%s missing browser argument %q", p, field)
+			}
+		}
 		if p == "openai" {
-			if !icons || props["x"] != nil || props["y"] != nil || props["label"] == nil {
+			icon := set["click_icon"].Parameters["properties"].(map[string]any)
+			if !icons || icon["x"] == nil || icon["y"] == nil || icon["target"] == nil ||
+				props["x"] != nil || props["y"] != nil || props["label"] == nil || !slices.Equal(set["click"].Parameters["required"].([]string), []string{"label"}) {
 				t.Fatal(props)
 			}
-			if len(browser) != 2 || browser["url"] == nil || !slices.Equal(ops, []string{"new_window", "navigate", "elements"}) {
-				t.Fatal(browser)
-			}
-		} else if icons || props["label"] != nil || props["x"] == nil || slices.Contains(ops, "new_window") {
+		} else if icons || props["label"] != nil || props["x"] == nil {
 			t.Fatal(props)
 		}
 	}

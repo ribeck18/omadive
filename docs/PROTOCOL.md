@@ -1,96 +1,108 @@
 # Omadive control protocol (v1)
 
-Unix socket at `$XDG_RUNTIME_DIR/omadive/control.sock` (mode 0600). Newline-delimited
-JSON in both directions. Every request carries `"v":1` and `"cmd"`.
+Clients connect to the Unix socket at `$XDG_RUNTIME_DIR/omadive/control.sock`
+(mode 0600). Both directions use newline-delimited JSON. Include `"v":1`
+and `"cmd"` on each request.
 
-## Request / reply commands
+## Request and reply
 
-Send one line, read one line back, close. A reply with `"ok":false` carries `"error"`.
+Send one line, read one line back and close. A reply with `"ok":false`
+carries an `"error"` string. Work continues asynchronously after the reply.
 
-| cmd | fields | reply |
+| Command | Request fields | Successful reply |
 |---|---|---|
 | `ping` | | `{"ok":true,"version":"0.1.0"}` |
-| `quit` | | `{"ok":true}`; the daemon exits shortly after replying |
-| `status` | | `{"ok":true,"status":{...Status}}` |
-| `ptt_start` | | `{"ok":true}` push-to-talk pressed |
-| `ptt_stop` | | `{"ok":true}` released; transcription and the task continue asynchronously |
-| `ask` | `text` | `{"ok":true}` run a typed command |
-| `stop` | | `{"ok":true}` cancel the running task and listening |
-| `wake` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` |
-| `always_on` | `enabled` (bool, optional; omitted = toggle) | `{"ok":true,"wake":true}` (the reply reuses the `wake` field for the new always-on value) |
-| `live` | `enabled` (bool, optional, omit to toggle) | `{"ok":true,"wake":true}` (the new always-live value for Gemini or OpenAI) |
+| `quit` | | `{"ok":true}` followed by daemon shutdown |
+| `status` | | `{"ok":true,"status":{...}}` |
+| `ask` | `text` | `{"ok":true}` starts a typed command |
+| `stop` | | `{"ok":true}` cancels work and pauses listening |
+| `live` | `enabled` (optional boolean) | `{"ok":true,"enabled":true}` for listening enabled, `false` for paused |
 | `config_reload` | | `{"ok":true}` |
+
+`live` works with every provider. Send an explicit value when setting a state
+so a retried request cannot toggle it accidentally.
+
+```json
+{"v":1,"cmd":"live","enabled":false}
+```
+
+Omitting `enabled` toggles the current state. `always_on` is an alias for
+`live`, and `cancel` is an alias for `stop`. These settings apply to the
+current daemon. On the next start, listening defaults to enabled unless
+`always_live = false` for direct providers or `always_on = false` for OpenRouter.
+
+Clients upgrading from the earlier v1 interface should stop sending
+`ptt_start`, `ptt_stop` and `wake`. Read `enabled` in toggle replies. The
+old `wake` field is gone from both replies and status objects.
 
 ## Subscription
 
-Send `{"v":1,"cmd":"subscribe"}`. The daemon answers `{"ok":true}` and then keeps
-the connection open, pushing one event per line until the client disconnects.
-The first event is always a full `status`.
+Send `{"v":1,"cmd":"subscribe"}`. The daemon replies `{"ok":true}` and then
+sends one event per line until the client disconnects. The first event is
+a full `status`. Each subscriber has a bounded queue. If a consumer falls
+behind, events can be dropped. A separate `status` request fetches the latest
+snapshot.
 
 ### Status object
 
+A direct session can remain connected and listening between tasks. For
+example, a still desktop can produce this status.
+
 ```json
 {
-  "state": "idle",            // idle | listening | transcribing | thinking | acting | error
-  "wake": true,               // wake word enabled
-  "ready": true,              // models loaded, key present
-  "model": "anthropic/claude-haiku-5.5",
-  "provider": "openrouter",  // gemini | openai | openrouter
-  "always_live": false,      // continuous mic and screen sharing enabled
-  "stream_connected": false, // direct provider session established
-  "stream_fps": 0,           // recent screen frames sent per second
-  "transcript": "open youtube",  // last thing the user said or typed
-  "reply": "",                // last text the agent showed the user
+  "state": "idle",
+  "ready": true,
+  "model": "gpt-realtime",
+  "provider": "openai",
+  "always_live": true,
+  "stream_connected": true,
+  "stream_fps": 0,
+  "transcript": "open youtube",
+  "reply": "",
   "error": "",
-  "step": 0,                  // current turn in the task
-  "since": 1765900000123,     // unix ms when the state began
-  "always_on": false,         // listening for commands without wake word or key
-  "hearing": false,           // always-on: someone is speaking; not yet judged a command
-  "pill": {                   // floating companion, from config.toml
+  "step": 0,
+  "since": 1765900000123,
+  "always_on": false,
+  "hearing": false,
+  "pill": {
     "enabled": true,
-    "character": "pill",      // pill|raindrop|octagon|dots
-    "palette": "aurora",      // aurora|iris|signal|ember|bloom|moss|mono
-    "position": "bottom-center" // bottom-center|bottom-left|bottom-right|top-center|top-left|top-right
+    "character": "pill",
+    "palette": "aurora",
+    "position": "bottom-center"
   }
 }
 ```
 
-A triggered session can report `stream_connected: true` with `always_live: false`.
-A still screen can report 0 FPS while the session remains connected. Use
-`stop` to cancel the current session. A client that wants to enable continuous
-sharing should send `live` with an explicit `enabled: true`.
+- `state` describes activity (`idle`, `listening`, `transcribing`, `thinking`,
+  `acting` or `error`). `since` is the start of that state in Unix milliseconds.
+- Check `always_live` for Gemini and OpenAI or `always_on` for OpenRouter
+  to display the listening switch. The optional `stt` field identifies
+  speech recognition. `hearing` indicates speech in progress on OpenRouter.
+- `stream_connected` and `stream_fps` describe the direct connection and
+  recent frame rate. A typed request while paused can send text and images
+  with `stream_connected: true` and `always_live: false`. Zero FPS alone
+  says nothing about microphone sharing.
+- `ready` reports setup readiness. Use `error` for failure details and
+  `step` for the current task step. `pill` describes companion appearance.
 
 ### Events
 
-| type | fields |
+| Type | Fields |
 |---|---|
-| `status` | `status` (Status) — sent on every state change |
-| `level` | `value` 0..1 microphone level while listening (≈ 20 Hz) |
-| `transcript` | `text`, `final` (bool). With the live loop, live transcripts (`final: false`) arrive several times a second while the user is talking; each replaces the last. |
-| `action` | `op`, `summary` (short human text, e.g. "click Send"); `x`, `y` for pointer ops (click, double_click, right_click, middle_click, move, drag end) |
-| `cursor` | `x`, `y`, `ms` — the agent's pointer glides from where it is to (`x`,`y`) over `ms` milliseconds (ease-out). The real cursor is hidden while the agent drives, so the overlay draws it. |
-| `reply` | `text` — the agent's message for the reply card |
+| `status` | `status` contains a full snapshot |
+| `level` | `value` is the microphone level in 0..1 |
+| `transcript` | `text` replaces the previous caption. `final` is true for a finished phrase or typed request. |
+| `action` | `op`, `summary` and, for some pointer actions, `x` and `y` |
+| `cursor` | `x`, `y` and optional `ms` for the companion's pointer animation |
+| `reply` | `text` is the agent's message for the reply card |
 | `error` | `message` |
 
-Example:
-
-```
-{"type":"status","status":{"state":"listening",...}}
-{"type":"level","value":0.42}
-{"type":"transcript","text":"open youtube","final":true}
-{"type":"status","status":{"state":"acting",...}}
-{"type":"action","op":"key","summary":"super+space"}
-{"type":"reply","text":"Opened YouTube."}
-{"type":"status","status":{"state":"idle",...}}
-```
-
-Coordinates in `cursor` and `action` are global logical Hyprland layout
-coordinates (the same space as `hyprctl cursorpos` and monitor `x`/`y`).
-
-The agent "drives" from its first `cursor` event of a task until the state
-returns to `idle` or `error`.
+Absent optional fields have their zero values. Coordinates are global logical
+Hyprland coordinates, in the same space as `hyprctl cursorpos`. A return to
+`idle` or `error` ends the pointer animation. Transcripts, action summaries
+and replies can contain private content.
 
 ## CLI mapping
 
-`omadive ptt start|stop`, `omadive ask <text>`, `omadive stop`, `omadive wake [on|off]`, `omadive always-on [on|off]`,
-`omadive live [on|off]`, `omadive status [--json]`, `omadive watch` (prints the event stream).
+Use `omadive ask <text>`, `omadive stop`, `omadive live [on|off]`,
+`omadive status [--json]` or `omadive watch` for the event stream.

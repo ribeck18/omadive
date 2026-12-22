@@ -275,7 +275,11 @@ func TestChromeEndToEnd(t *testing.T) {
 			t.Fatalf("NewTab: %v", err)
 		}
 		waitEval(t, c, second.ID, `document.title`, `"Home"`)
-		if err := c.Activate(ctx, tab.ID); err != nil {
+		found, reload, err := c.DestinationTab(ctx, srv.URL+"/other", second.ID)
+		if err != nil || reload || found.ID != tab.ID {
+			t.Fatalf("wrong document among competing tabs: %+v, reload=%t, err=%v", found, reload, err)
+		}
+		if err := c.Activate(ctx, found.ID); err != nil {
 			t.Fatalf("Activate: %v", err)
 		}
 		active, err := c.ActiveTab(ctx)

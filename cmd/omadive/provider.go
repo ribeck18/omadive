@@ -41,6 +41,7 @@ func provider(args []string) error {
 		return err
 	}
 	fmt.Printf("Provider for next start: %s (%s)\n", cfg.Provider, cfg.ProviderModel())
+	fmt.Println(listeningHint(cfg))
 	if needsSetup(cfg) {
 		fmt.Println("Run `omadive setup` to finish configuring this provider.")
 	}
@@ -54,11 +55,6 @@ func selectProvider(cfg *config.Config, name string) error {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if !slices.Contains(config.Providers, name) {
 		return fmt.Errorf("choose a provider from %s", strings.Join(config.Providers, ", "))
-	}
-	if cfg.Provider != name && cfg.AlwaysLive {
-		// A new destination requires a new opt-in to continuous sharing.
-		cfg.AlwaysLive = false
-		fmt.Println("Switching providers resets always_live to false.")
 	}
 	cfg.Provider = name
 	return nil
@@ -129,25 +125,16 @@ func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSessio
 			return err
 		}
 	}
+	fmt.Println(listeningHint(*cfg))
+	fmt.Println("Actions including typing, submissions and commands can run while you speak.")
 	if cfg.Direct() {
-		fmt.Printf("Omadive sends microphone audio and screen images to %s during live sessions.\n", cfg.Provider)
-		fmt.Println("Push-to-talk and wake-word requests include up to 250 ms of microphone audio from before the trigger.")
 		if cfg.Provider == "openai" {
 			fmt.Println("OpenAI also receives speech over a live transcription connection. The desktop model sees evolving text, focused window titles and action results.")
-			fmt.Println("Actions including typing, submissions and commands can run while you speak, before release. Use the stop shortcut to take back control.")
-			fmt.Println("Checking a control can send a 384×224 close-up. Live transcription, repeated model responses and checks can add API charges.")
-		}
-		if cfg.FollowUpSeconds > 0 {
-			fmt.Printf("Triggered voice sessions keep sharing the mic and screen until %d seconds of inactivity.\n", cfg.FollowUpSeconds)
-			fmt.Println("Set follow_up_seconds = 0 in config.toml to disable follow-ups.")
-		} else {
-			fmt.Println("Follow-up sharing is disabled.")
+			fmt.Println("Unlabeled controls send a 384 × 224 close-up to OpenAI to check the click location.")
+			fmt.Println("Live transcription and repeated model responses can add API charges.")
 		}
 		if fps := stream.FrameRate(cfg.Provider, cfg.StreamFPSMax); fps < cfg.StreamFPSMax {
 			fmt.Printf("%s limits live video to %g FPS.\n", cfg.Provider, fps)
-		}
-		if cfg.AlwaysLive {
-			fmt.Println("Always-live is enabled. Sharing begins when the daemon starts.")
 		}
 	}
 	if err := setupKey(in, cfg, validate); err != nil {

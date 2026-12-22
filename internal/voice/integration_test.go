@@ -3,12 +3,10 @@ package voice
 import (
 	"context"
 	"encoding/binary"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -67,7 +65,7 @@ func testEngine(t *testing.T) *Engine {
 		t.Skip("voice models not present; run TestEnsureModels with OMADIVE_TEST_DOWNLOAD=1")
 	}
 	engOnce.Do(func() {
-		eng, engErr = New(Config{ModelsDir: modelsDir(), WakeWord: "omadive", WakeEnabled: true})
+		eng, engErr = New(Config{ModelsDir: modelsDir(), AlwaysOn: true})
 	})
 	if engErr != nil {
 		t.Fatal(engErr)
@@ -128,45 +126,6 @@ func TestTranscribeParakeetWavs(t *testing.T) {
 		}
 		dur := time.Duration(len(s)) * time.Second / sampleRate
 		t.Logf("%s: %.1fs audio, %d ms, RTF %.3f: %q", filepath.Base(w), dur.Seconds(), el.Milliseconds(), el.Seconds()/dur.Seconds(), text)
-	}
-}
-
-func TestKWSArchiveKeywords(t *testing.T) {
-	e := testEngine(t)
-	dir := e.paths.KWSDir
-	kw, err := os.ReadFile(filepath.Join(dir, "test_wavs", "test_keywords.txt"))
-	if err != nil {
-		t.Skip("no test keywords")
-	}
-	sp := newKWSWithKeywords(dir, string(kw), 1.0, 0.25)
-	if sp == nil {
-		t.Fatal("spotter")
-	}
-	defer sherpa.DeleteKeywordSpotter(sp)
-	found := map[string]bool{}
-	for _, f := range []string{"0.wav", "1.wav"} {
-		s, rate := readWav(t, filepath.Join(dir, "test_wavs", f))
-		if rate != sampleRate {
-			t.Fatal(rate)
-		}
-		st := sherpa.NewKeywordStream(sp)
-		s = append(s, make([]float32, sampleRate)...)
-		for i := 0; i < len(s); i += chunkSamples {
-			j := min(i+chunkSamples, len(s))
-			st.AcceptWaveform(sampleRate, s[i:j])
-			for sp.IsReady(st) {
-				sp.Decode(st)
-				if r := sp.GetResult(st); r.Keyword != "" {
-					found[r.Keyword] = true
-					sp.Reset(st)
-				}
-			}
-		}
-		sherpa.DeleteOnlineStream(st)
-	}
-	t.Logf("keywords detected: %v", found)
-	if !found["LIGHT UP"] && !found["LOVELY CHILD"] {
-		t.Fatalf("expected LIGHT UP / LOVELY CHILD, got %v", found)
 	}
 }
 
@@ -254,7 +213,7 @@ func feedAll(e *Engine, s []float32) (evs []Event, slowest time.Duration, uttera
 			case ev := <-e.events:
 				if ev.Type != Level {
 					evs = append(evs, ev)
-					if ev.Type == Utterance {
+					if ev.Type == Heard {
 						utteranceAt = time.Since(t0)
 					}
 				}
@@ -266,142 +225,11 @@ func feedAll(e *Engine, s []float32) (evs []Event, slowest time.Duration, uttera
 	return
 }
 
-func TestWakeFlowTTS(t *testing.T) {
-	e := testEngine(t)
-	cases := []struct {
-		say      string
-		wantWake bool
-		want     string
-	}{
-		{"Omadive, open YouTube.", true, "open youtube"},
-		{"Hey Omadive, what is the weather today?", true, "what is the weather today"},
-		{"Open YouTube and search for cat videos.", false, ""},
-	}
-	for _, c := range cases {
-		t.Run(c.say, func(t *testing.T) {
-			sp := ttsSamples(t, c.say)
-			e.proc.requestReset()
-			stream := cat(silence(2), sp, silence(2.5))
-			evs, slowest, _ := feedAll(e, stream)
-			var types []string
-			var got *Event
-			for i := range evs {
-				types = append(types, evs[i].Type.String())
-				if evs[i].Type == Utterance {
-					got = &evs[i]
-				}
-			}
-			t.Logf("events: %v (slowest chunk %v, speech %.1fs)", types, slowest, float64(len(sp))/sampleRate)
-			if !sawWake(evs) && c.wantWake {
-				t.Fatalf("no WakeDetected")
-			}
-			if !c.wantWake {
-				if sawWake(evs) {
-					t.Fatalf("false wake on %q", c.say)
-				}
-				return
-			}
-			if got == nil {
-				t.Fatalf("no Utterance")
-			}
-			t.Logf("utterance text: %q; end-of-speech->text compute ~%v + 700ms VAD silence", got.Text, slowest)
-			norm := strings.ToLower(strings.Trim(got.Text, " .?!,"))
-			if norm != c.want {
-				t.Fatalf("got %q want %q", got.Text, c.want)
-			}
-		})
-	}
-}
-
-func sawWake(evs []Event) bool {
-	for _, e := range evs {
-		if e.Type == WakeDetected {
-			return true
-		}
-	}
-	return false
-}
-
-func TestWakeOnlyThenSilence(t *testing.T) {
-	e := testEngine(t)
-	sp := ttsSamples(t, "Omadive.")
-	e.proc.requestReset()
-	evs, _, _ := feedAll(e, cat(silence(3), sp, silence(5)))
-	var types []string
-	for _, ev := range evs {
-		types = append(types, ev.Type.String()+":"+ev.Text)
-	}
-	t.Logf("events: %v", types)
-	for _, ev := range evs {
-		if ev.Type == Utterance && ev.Text != "" {
-			t.Fatalf("unexpected text %q", ev.Text)
-		}
-	}
-	// A lone keyword is the weakest case for the spotter; log whether it fired.
-	t.Logf("lone keyword detected: %v", sawWake(evs))
-}
-
-func TestPTTTTS(t *testing.T) {
-	e := testEngine(t)
-	sp := ttsSamples(t, "Open YouTube and search for cat videos.")
-	e.proc.requestReset()
-	feedAll(e, silence(1))
-	e.BeginPTT()
-	feedAll(e, cat(silence(0.3), sp, silence(0.2)))
-	t0 := time.Now()
-	text, err := e.EndPTT()
-	el := time.Since(t0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("PTT %.1fs speech -> %q in %d ms", float64(len(sp))/sampleRate, text, el.Milliseconds())
-	if !strings.Contains(strings.ToLower(text), "youtube") {
-		t.Fatalf("got %q", text)
-	}
-	// Very short / empty audio -> "".
-	e.BeginPTT()
-	if s, _ := e.EndPTT(); s != "" {
-		t.Fatalf("empty PTT gave %q", s)
-	}
-	e.BeginPTT()
-	e.CancelPTT()
-	if s, _ := e.EndPTT(); s != "" {
-		t.Fatalf("cancelled PTT gave %q", s)
-	}
-}
-
-func cpuTime() time.Duration {
-	var ru syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
-	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
-}
-
-// TestIdleWakeLoopCPU measures CPU cost of the wake loop (KWS only; no VAD)
-// on 30 s of non-keyword speech with pauses, as a fraction of one core and
-// of the 12 hardware threads.
-func TestIdleWakeLoopCPU(t *testing.T) {
-	e := testEngine(t)
-	sp := ttsSamples(t, "Open YouTube and search for cat videos. Then play some music and turn up the volume.")
-	e.proc.requestReset()
-	var s []float32
-	for len(s) < 30*sampleRate {
-		s = append(s, cat(sp, silence(2))...)
-	}
-	c0 := cpuTime()
-	t0 := time.Now()
-	evs, _, _ := feedAll(e, s)
-	wall := time.Since(t0)
-	cpu := cpuTime() - c0
-	audio := float64(len(s)) / sampleRate
-	t.Logf("%.0fs audio processed in %v wall, %v cpu => %.2f%% of one core when running live (events=%d)",
-		audio, wall.Round(time.Millisecond), cpu.Round(time.Millisecond), cpu.Seconds()/audio*100, len(evs))
-}
-
 func TestLiveCapture(t *testing.T) {
 	if os.Getenv("OMADIVE_TEST_MIC") != "1" {
 		t.Skip("set OMADIVE_TEST_MIC=1 to record from the real microphone")
 	}
-	e, err := New(Config{ModelsDir: modelsDir()})
+	e, err := New(Config{NoLocalASR: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,8 +239,12 @@ func TestLiveCapture(t *testing.T) {
 	if err := e.Start(ctx); err != nil {
 		t.Skipf("cannot start: %v", err)
 	}
-	e.SetWake(false)
-	e.BeginPTT()
+	var samples []float32
+	e.AudioTap(func(pcm []byte) {
+		for i := 0; i < len(pcm); i += 2 {
+			samples = append(samples, float32(int16(binary.LittleEndian.Uint16(pcm[i:])))/32767)
+		}
+	})
 	time.Sleep(2 * time.Second)
 	levels, maxLevel := 0, 0.0
 	for drained := false; !drained; {
@@ -428,12 +260,10 @@ func TestLiveCapture(t *testing.T) {
 			drained = true
 		}
 	}
-	samples := e.ring.Slice(e.pttMark.Load(), e.ring.Pos())
+	e.AudioTap(nil)
 	rms := rmsOf(samples)
-	t0 := time.Now()
-	text, err := e.EndPTT()
-	t.Logf("live capture: %d samples (%.2fs), rms=%.5f, level events=%d (max %.2f), transcribe %d ms -> %q err=%v",
-		len(samples), float64(len(samples))/sampleRate, rms, levels, maxLevel, time.Since(t0).Milliseconds(), text, err)
+	t.Logf("live capture: %d samples (%.2fs), rms=%.5f, level events=%d (max %.2f)",
+		len(samples), float64(len(samples))/sampleRate, rms, levels, maxLevel)
 	if len(samples) < sampleRate {
 		t.Fatalf("too few samples captured: %d", len(samples))
 	}
@@ -441,21 +271,17 @@ func TestLiveCapture(t *testing.T) {
 		t.Fatal("captured audio is digital silence")
 	}
 	if levels < 20 {
-		t.Fatalf("expected ~40 level events in 2 s, got %d", levels)
+		t.Fatalf("expected ~80 level events in 2 s, got %d", levels)
 	}
-	_ = fmt.Sprint
 }
 
-// TestAlwaysOnTTS: with always-on enabled, every phrase is transcribed and
-// reported as Heard; a phrase that starts with the wake word is marked
-// addressed (Value 1) with the wake word stripped.
+// TestAlwaysOnTTS checks successive phrases in one continuous recording.
 func TestAlwaysOnTTS(t *testing.T) {
 	e := testEngine(t)
 	cmd := ttsSamples(t, "Open YouTube and play some music.")
 	chat := ttsSamples(t, "I told him we would be there by six.")
-	e.SetWake(false)
 	e.SetAlwaysOn(true)
-	defer func() { e.SetAlwaysOn(false); e.SetWake(true) }()
+	defer e.SetAlwaysOn(false)
 	feedAll(e, silence(0.5))
 	evs, slowest, _ := feedAll(e, cat(silence(1), cmd, silence(1.5), chat, silence(1.5)))
 	var heard []Event
@@ -468,8 +294,7 @@ func TestAlwaysOnTTS(t *testing.T) {
 			if ev.Value == 1 {
 				hearingOn++
 			}
-		case Utterance, WakeDetected:
-			t.Fatalf("unexpected %v with wake disabled", ev.Type)
+
 		}
 	}
 	t.Logf("heard=%+v hearing=%d slowest chunk=%v", heard, hearingOn, slowest)
@@ -480,16 +305,4 @@ func TestAlwaysOnTTS(t *testing.T) {
 		t.Fatalf("transcripts: %q / %q", heard[0].Text, heard[1].Text)
 	}
 
-	addr := ttsSamples(t, "Omadive, close this window.")
-	evs, _, _ = feedAll(e, cat(silence(1), addr, silence(1.5)))
-	for _, ev := range evs {
-		if ev.Type == Heard {
-			t.Logf("addressed: %+v", ev)
-			if ev.Value != 1 || strings.Contains(strings.ToLower(ev.Text), "dive") {
-				t.Fatalf("wake word phrase not marked addressed/stripped: %+v", ev)
-			}
-			return
-		}
-	}
-	t.Fatal("no Heard event for the addressed phrase")
 }

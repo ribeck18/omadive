@@ -89,3 +89,16 @@ func TestRejectOversizedPreviewBeforeWriting(t *testing.T) {
 	p.read("conversation.item.create")
 	p.read("response.create")
 }
+
+func TestOpenAIPreviewReplayCannotEnterPrimaryConversation(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{})
+	for i := range 80 {
+		p.send(fmt.Sprintf(`{"type":"response.done","response":{"id":"side%d","status":"completed","metadata":{"omadive_check":"omadive_check_%d"}}}`, i, i))
+	}
+	p.send(`{"type":"response.output_text.delta","response_id":"side0","delta":"late side reply"}`)
+	p.send(`{"type":"response.done","response":{"id":"side0","status":"completed","output":[{"type":"function_call","call_id":"late","name":"key","arguments":"{}"}]}}`)
+	p.send(`{"type":"response.output_text.delta","response_id":"main","delta":"primary"}`)
+	if e := p.event(EventReply); e.Text != "primary" {
+		t.Fatalf("expired verification leaked into primary: %+v", e)
+	}
+}

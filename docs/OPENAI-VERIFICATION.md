@@ -2,7 +2,12 @@
 
 December 21, 2026 · Local branch `codex/direct-streaming`
 
-## What changed
+> **Historical results.** These measurements predate continuous listening by
+> default, immediate transcript scheduling, tab recovery and the revised click
+> path. They describe the earlier build. See the [current setup and controls](../README.md)
+> and [architecture](ARCHITECTURE.md) for today's behavior.
+
+## What changed in that build
 
 The old speech path matched phrases locally, limited the actions it would
 consider during speech and passed the main model a summary after release.
@@ -105,21 +110,3 @@ percentage. Timing and word recognition can vary.
 - **Build checks.** `go vet ./...` and `go test -race -shuffle=on -count=1
   -timeout=150s ./...` passed. See the [test guide](../tools/waylandbench/README.md)
   for the isolated grid, inbox and opt-in billable trials.
-
-## Run the checkout
-
-Start with `./bin/omadive start`. If an older daemon is running, use
-`./bin/omadive quit` first. Run `./bin/omadive watch` to follow transcripts
-and actions. Hold the configured talk shortcut and speak normally. A short
-request, slow connection or failed live transcription can still put the
-first action after release. Always-live mode is optional.
-
-Name the service explicitly or set a preference such as
-`desktop_context = "I use Gmail for webmail."` in
-`~/.config/omadive/config.toml`. Apply preferences with
-`./bin/omadive config-reload`. Preferences are sent to the direct provider.
-
-Use the configured stop shortcut or `./bin/omadive stop` to cancel.
-Checkout timing logs normally go to `~/.local/state/omadive/omadive.log`.
-Look for `early=true` and `method=cdp`, `method=atspi`, `method=ocr` or
-`method=icon`.

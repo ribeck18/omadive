@@ -184,6 +184,23 @@ func (c *Catalog) Resolve(line string) ([]string, error) {
 			break
 		}
 		if n <= end && c.routes[route] {
+			if route == "omarchy launch browser" {
+				launch, err := browserLaunchArgs(args[n:])
+				if err != nil {
+					return nil, err
+				}
+				// Classic callers may execute a catalog entry directly.
+				// Preserve valid flags, never forward a stray positional word.
+				if launch.URL != "" {
+					args = args[:n]
+					if launch.privateBrowser {
+						args = append(args, "--private")
+					} else if launch.Op == "browser_new_window" {
+						args = append(args, "--new-window")
+					}
+					args = append(args, launch.URL)
+				}
+			}
 			return args, nil
 		}
 	}

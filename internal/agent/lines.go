@@ -2,11 +2,8 @@ package agent
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/ribeck18/omadive/internal/input"
 )
 
 // The live loop's model writes plain commands, one per line, and each one
@@ -187,6 +184,8 @@ func parseLine(line string) parsedLine {
 		return needText("launch", Action{App: rest})
 	case "open", "open_url", "goto":
 		return needText("open_url", Action{URL: rest})
+	case "new_window":
+		return act(Action{Op: "browser_new_window", URL: rest})
 	case "nav", "navigate":
 		return needText("browser_navigate", Action{URL: rest})
 	case "omarchy":
@@ -237,6 +236,8 @@ func (a Action) Line() string {
 		return "launch " + a.App
 	case "open_url":
 		return "open " + a.URL
+	case "browser_new_window":
+		return strings.TrimSpace("new_window " + a.URL)
 	case "browser_navigate":
 		return "nav " + a.URL
 	case "browser_click":
@@ -257,39 +258,4 @@ func (a Action) Line() string {
 		return fmt.Sprintf("wait %d", a.Ms)
 	}
 	return a.Summary()
-}
-
-// heldWhileSpeaking reports whether an action could commit something the user
-// hasn't finished asking for (send, submit, delete, close, run a command), so
-// it must wait until the transcript is final.
-func heldWhileSpeaking(a Action) bool {
-	switch a.Op {
-	case "shell", "omarchy", "browser_eval":
-		return true
-	case "browser_type":
-		return a.Submit
-	case "type":
-		return a.Submit || strings.ContainsAny(a.Text, "\r\n")
-	case "key":
-		// Use the same resolved evdev codes as Combo. Aliases, right-hand
-		// modifiers, reordered chords and code:N spellings must agree.
-		codes, err := input.ParseCombo(firstNonEmpty(a.Keys, a.Text))
-		if err != nil {
-			return true
-		}
-		has := func(names ...string) bool {
-			for _, name := range names {
-				code, _ := input.KeyCode(name)
-				if slices.Contains(codes, code) {
-					return true
-				}
-			}
-			return false
-		}
-		return has("return", "kp_enter", "delete") ||
-			(has("alt", "alt_r") && has("F4")) ||
-			(has("ctrl", "ctrl_r") && has("w", "q", "s")) ||
-			(has("super", "super_r") && has("w", "q"))
-	}
-	return false
 }

@@ -46,12 +46,40 @@ func (d *desktopRequest) execBrowser(ctx context.Context, h *Hands, a Action) (s
 }
 
 func (d *desktopRequest) updateBrowserFocus(a Action, origin *hypr.Window) {
+	if switchesWindow(a) || switchesTab(a) {
+		d.browserTab = tabSelection{}
+	}
 	if switchesWindow(a) {
 		d.browserWindow = nil
 	} else if a.Op == "browser_navigate" && d.browserWindow == nil && a.focusedOnly && hasAddressBar(origin) {
 		confirmed := *origin
 		d.browserWindow = &confirmed
 	}
+}
+
+// Explicit tab changes hand control to the newly selected tab. In particular
+// a retry after Ctrl+Tab must not reactivate the tab we just left.
+func switchesTab(a Action) bool {
+	if a.Op != "key" {
+		return false
+	}
+	codes, err := input.ParseCombo(a.Keys)
+	if err != nil || len(codes) < 2 {
+		return false
+	}
+	has := func(name string) bool {
+		code, err := input.KeyCode(name)
+		return err == nil && slices.Contains(codes, code)
+	}
+	if !has("ctrl") && !has("ctrl_r") {
+		return false
+	}
+	for _, key := range []string{"tab", "t", "w", "pageup", "pagedown", "1", "2", "3", "4", "5", "6", "7", "8", "9"} {
+		if has(key) {
+			return true
+		}
+	}
+	return false
 }
 
 // Only explicit changes of application or workspace release the pin.

@@ -30,6 +30,8 @@ func TestParseLine(t *testing.T) {
 		{`type line one\nline two`, lineAction, `type line one\nline two`},
 		{"key ctrl+l", lineAction, "key ctrl+l"},
 		{"open mail.google.com", lineAction, "open mail.google.com"},
+		{"new_window", lineAction, "new_window"},
+		{"new_window example.org", lineAction, "new_window example.org"},
 		{"nav https://x.com/home", lineAction, "nav https://x.com/home"},
 		{"launch Spotify", lineAction, "launch Spotify"},
 		{"bsubmit 3 cats", lineAction, "bsubmit 3 cats"},
@@ -63,24 +65,8 @@ func TestParseLine(t *testing.T) {
 	}
 }
 
-func TestHeldWhileSpeaking(t *testing.T) {
-	held := []string{"key Return", "key ctrl+Return", "key Ctrl+Enter", "key alt+F4", "key Shift+Ctrl+W", "key super+w",
-		"key ctrl+s", "shell ls", "omarchy theme set x", `type hi\n`, "bsubmit 2 hi", "eval 1"}
-	free := []string{"key ctrl+l", "key ctrl+shift+t", "key super+space", "type hi", "click 1 2", "open x.com", "btype 2 hi", "launch Spotify"}
-	for _, l := range held {
-		if !heldWhileSpeaking(parseLine(l).act) {
-			t.Errorf("%q should wait for the final transcript", l)
-		}
-	}
-	for _, l := range free {
-		if heldWhileSpeaking(parseLine(l).act) {
-			t.Errorf("%q should run while speaking", l)
-		}
-	}
-}
-
 func TestMatchLocalClause(t *testing.T) {
-	apps := []App{{ID: "spotify.desktop", Name: "Spotify"}}
+	apps := []App{{ID: "spotify.desktop", Name: "Spotify"}, {ID: "gmail.desktop", Name: "Gmail"}}
 	cases := []struct {
 		in    string
 		final bool
@@ -88,9 +74,12 @@ func TestMatchLocalClause(t *testing.T) {
 		url   string
 		whole bool
 	}{
-		{"Open up Gmail in Google Chrome and draft", false, LocalAction, "mail.google.com", false},
-		{"Open up Gmail in Google Chrome", false, LocalNone, "", false}, // clause not finished yet
-		{"Open up Gmail in Google Chrome.", true, LocalAction, "mail.google.com", true},
+		{"Open Spot", true, LocalNone, "", false}, // don't guess by app-name prefix
+		{"Open up Gmail in Firefox and draft", false, LocalNone, "", false},
+		{"Open up Gmail in Google Chrome.", true, LocalNone, "", false},
+		{"Open up Gmail in the browser and draft", false, LocalAction, "mail.google.com", false},
+		{"Open up Gmail in the browser", false, LocalNone, "", false}, // clause not finished yet
+		{"Open up Gmail in the browser.", true, LocalAction, "mail.google.com", true},
 		{"go to github.com, then open the issues", false, LocalAction, "github.com", false},
 		{"draft an email and send it", false, LocalNone, "", false},
 		{"stop and then go", false, LocalNone, "", false},
@@ -139,8 +128,7 @@ func TestLiveSessionActsWhileSpeaking(t *testing.T) {
 		case strings.Contains(u, "Final request"):
 			sseText(w, "type john.doe@example.com\nkey Tab\ndone\n")
 		case strings.Contains(u, "draft an email") && !strings.Contains(u, "Results"):
-			// Compose is safe now; sending is not, and must be held.
-			sseText(w, "click 100 50\nkey ctrl+Return\n")
+			sseText(w, "click 100 50\n")
 		default:
 			sseText(w, "wait\n")
 		}
@@ -201,11 +189,11 @@ func TestLiveSessionActsWhileSpeaking(t *testing.T) {
 	s := ag.StartLive(context.Background(), LiveOptions{Prewarm: true})
 	partials := []string{
 		"Open up Gmail",
-		"Open up Gmail in Google Chrome",
-		"Open up Gmail in Google Chrome and draft",
-		"Open up Gmail in Google Chrome and draft an email",
-		"Open up Gmail in Google Chrome and draft an email to John",
-		"Open up Gmail in Google Chrome and draft an email to John Doe.",
+		"Open up Gmail in the browser",
+		"Open up Gmail in the browser and draft",
+		"Open up Gmail in the browser and draft an email",
+		"Open up Gmail in the browser and draft an email to John",
+		"Open up Gmail in the browser and draft an email to John Doe.",
 	}
 	var actedBeforeFinal []string
 	for _, p := range partials {
@@ -229,31 +217,25 @@ func TestLiveSessionActsWhileSpeaking(t *testing.T) {
 	if len(actedBeforeFinal) < 2 || !strings.Contains(actedBeforeFinal[0], "mail.google.com") {
 		t.Fatalf("expected Gmail (local) and Compose before the final transcript, got %v", actedBeforeFinal)
 	}
-	for _, a := range actions {
-		if strings.Contains(a, "ctrl+Return") {
-			t.Fatalf("send ran while the user was speaking: %v", actions)
-		}
-	}
 	if len(typed) == 0 || typed[len(typed)-1] != "john.doe@example.com" {
 		t.Fatalf("typed %v", typed)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	var sawHeld, sawLocal, sawWarm bool
+	var sawLocal, sawWarm bool
 	for _, r := range reqs {
 		if r.MaxTokens == 1 {
 			sawWarm = true
 			continue
 		}
 		u := lastUserText(r)
-		sawHeld = sawHeld || strings.Contains(u, "HELD until the user finishes speaking")
 		sawLocal = sawLocal || strings.Contains(u, "Already done for you")
 		if len(r.Tools) != 0 {
 			t.Errorf("live ticks send no tools")
 		}
 	}
-	if !sawHeld || !sawLocal || !sawWarm {
-		t.Errorf("held=%v local=%v prewarm=%v", sawHeld, sawLocal, sawWarm)
+	if !sawLocal || !sawWarm {
+		t.Errorf("local=%v prewarm=%v", sawLocal, sawWarm)
 	}
 	if tm.FirstAction.IsZero() || !tm.FirstAction.Before(tm.Final) {
 		t.Errorf("first action should precede the final transcript: %s", tm)
@@ -280,7 +262,6 @@ func TestLiveSessionLocalOnly(t *testing.T) {
 	}
 	ag.SetPrompts("", "")
 	s := ag.StartLive(context.Background(), LiveOptions{})
-	s.Hear("go to github.com", false)
 	s.Hear("go to github.com", true)
 	res, err := s.Wait()
 	if err != nil || !res.Done || calls != 0 || !s.Timing().Local {
@@ -401,7 +382,9 @@ func TestLiveTicksOverlap(t *testing.T) {
 		s.Hear(p, false)
 		time.Sleep(250 * time.Millisecond)
 	}
+	keys.mu.Lock()
 	clickedBeforeFinal := len(keys.log) > 0
+	keys.mu.Unlock()
 	s.Hear("open the first email please", true)
 	res, err := s.Wait()
 	if err != nil || !res.Done {
@@ -492,20 +475,126 @@ func TestLiveWaitOnlyBetweenCommands(t *testing.T) {
 	}
 }
 
-func TestHeldSendOverridesEarlyDone(t *testing.T) {
-	ctx := context.Background()
-	s := &Session{ctx: ctx}
-	const heard = "go ahead and send it"
-	s.finishTick(ctx, tickResult{
-		t:       &tickRun{heard: heard},
-		claimed: true,
-		reply:   "key ctrl+Return\ndone",
-		oc:      tickOutcome{held: []string{"key ctrl+Return"}, done: true},
-	})
-	if s.res.Done || s.alreadyDone(heard) {
-		t.Fatal("held send must leave the matching final transcript open")
+func TestLiveFirstPartialAndSameLengthCorrection(t *testing.T) {
+	// The first word alone must reach the model. A corrected word must
+	// also reach it before the transcript grows or becomes final.
+	first := make(chan struct{}, 1)
+	srv := httptest.NewServer((&slowServer{}).handler(0, func(u string) string {
+		if strings.Contains(u, "Wait") {
+			first <- struct{}{}
+			return "wait\n"
+		}
+		return "key ctrl+Return\ndone\n"
+	}))
+	defer srv.Close()
+	keys := &fakeKeys{}
+	ag := liveTestAgent(srv.URL, keys)
+	acted := make(chan struct{}, 2)
+	ag.OnEvent = func(e Event) {
+		if e.Kind == "action" {
+			acted <- struct{}{}
+		}
 	}
-	if !strings.Contains(strings.Join(s.results, " "), "key ctrl+Return") {
-		t.Fatal("missing held send in feedback to the model")
+	s := ag.StartLive(t.Context(), LiveOptions{})
+	s.Hear("Wait", false)
+	select {
+	case <-first:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first partial did not reach the model")
+	}
+	s.Hear("Send", false)
+	select {
+	case <-acted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submission did not run on the corrected partial")
+	}
+	s.Hear("Send", true)
+	res, err := s.Wait()
+	if err != nil || !res.Done || strings.Join(keys.log, ",") != "combo ctrl+Return" {
+		t.Fatalf("res %+v err %v keys %v", res, err, keys.log)
+	}
+}
+
+func TestLiveFailedNavigationRecoversDespiteDone(t *testing.T) {
+	srv := httptest.NewServer((&slowServer{}).handler(0, func(u string) string {
+		if strings.Contains(u, "ERROR") {
+			return "key ctrl+tab\nopen mail.google.com\ndone\n"
+		}
+		return "launch MissingApp\nkey Return\ndone\n"
+	}))
+	defer srv.Close()
+	keys := &fakeKeys{}
+	ag := liveTestAgent(srv.URL, keys)
+	var opened []string
+	ag.Hands.Start = func(name string, args ...string) error {
+		opened = append(opened, name+" "+strings.Join(args, " "))
+		return nil
+	}
+	s := ag.StartLive(t.Context(), LiveOptions{})
+	s.Hear("show the inbox", true)
+	res, err := s.Wait()
+	if err != nil || !res.Done || strings.Join(keys.log, ",") != "combo ctrl+tab" ||
+		strings.Join(opened, ",") != "xdg-open https://mail.google.com" {
+		t.Fatalf("res %+v err %v keys %v launches %v", res, err, keys.log, opened)
+	}
+}
+
+func TestClassicBrowserRecoveryAndDuplicate(t *testing.T) {
+	var opened []string
+	keys := &fakeKeys{}
+	ag := liveTestAgent("", keys)
+	var records []StreamTiming
+	ag.OnTiming = func(tm StreamTiming) { records = append(records, tm) }
+	ag.Hands.Start = func(name string, args ...string) error {
+		opened = append(opened, name+" "+strings.Join(args, " "))
+		return nil
+	}
+	d := newDesktopRequest(t.Context())
+	defer d.cancel()
+	for i, line := range []string{
+		"omarchy launch browser app https://mail.google.com",
+		"open mail.google.com",
+		"nav https://mail.google.com/",
+	} {
+		if _, err := d.execClassic(t.Context(), ag, parseLine(line).act, nil, "open Gmail", uint64(2-i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Join(opened, ",") != "xdg-open https://mail.google.com" {
+		t.Fatalf("expected one real destination, got %v", opened)
+	}
+	if len(records) != 3 || records[0].Replayed || !records[1].Replayed || !records[2].Replayed ||
+		!records[0].Early || records[2].Early || records[0].Operation != "open_url" ||
+		records[0].Arguments != records[2].Arguments || strings.Contains(records[0].Arguments, "google") {
+		t.Fatalf("expected redacted destination and duplicate status, got %+v", records)
+	}
+}
+
+func TestClassicUnlimitedRecoversPastOldLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if strings.Contains(lastUserText(req), "Step 1.") {
+			sse(w, `{"actions":[{"op":"click","x":"bad"},{"op":"key","keys":"Return"}],"done":true}`)
+			return
+		}
+		if strings.Contains(lastUserText(req), "Step 26.") {
+			sse(w, `{"actions":[{"op":"key","keys":"ctrl+tab"}],"done":true}`)
+			return
+		}
+		sse(w, `{"actions":[{"op":"launch","app":"MissingApp"},{"op":"key","keys":"Return"}],"done":true}`)
+	}))
+	defer srv.Close()
+	keys := &fakeKeys{}
+	ag := liveTestAgent(srv.URL, keys)
+	ag.Settings.MaxSteps = 0
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := ag.Run(ctx, "switch tabs", nil)
+	if err != nil || !res.Done || res.Steps != 26 || strings.Join(keys.log, ",") != "combo ctrl+tab" {
+		t.Fatalf("res %+v err %v keys %v", res, err, keys.log)
 	}
 }

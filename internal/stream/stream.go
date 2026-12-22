@@ -17,7 +17,6 @@ type SessionConfig struct {
 	VoiceReply        bool   // request spoken output instead of text
 	Thinking          string // "minimal" (default) or "low"
 	ResumeHandle      string // most recent resumable handle, if supported
-	ManualPTT         bool   // explicitly bracket audio instead of using server VAD
 	LiveTranscription bool   // deliver provisional speech while audio is still arriving
 }
 
@@ -48,8 +47,7 @@ const (
 
 type Event struct {
 	Kind         EventKind
-	ID, Name     string          // tool call ID and function name
-	Turn         uint64          // manual speech generation, 1-based per session, 0 when unreported
+	ID, Name     string          // tool call ID and function name, or speech item ID
 	Live         uint64          // live response revision, zero for ordinary responses
 	Args         json.RawMessage // complete arguments for one call
 	MoreInBatch  bool            // more tool calls follow in the same provider response
@@ -67,12 +65,9 @@ type Provider interface {
 	Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 }
 
-// Session supports concurrent audio, video and tool result senders. Call
-// StartTurn and EndTurn around PCM input only when ManualPTT is enabled.
+// Session supports concurrent audio, video and tool result senders.
 type Session interface {
-	StartTurn(ctx context.Context) error
 	SendAudio(ctx context.Context, pcm16k []byte) error
-	EndTurn(ctx context.Context) error
 	SendFrame(ctx context.Context, jpeg []byte) error
 	SendText(ctx context.Context, text string) error
 	SendToolResult(ctx context.Context, callID, name, result string, silent bool) error
@@ -88,9 +83,9 @@ type Continuer interface {
 }
 
 // LiveRequest updates the current conversation during an utterance. ID is
-// the server VAD item, or Turn identifies a manual push-to-talk request.
+// the server VAD item for this utterance.
 type LiveRequest struct {
-	Revision, Turn  uint64
+	Revision        uint64
 	ID, Text, Focus string
 }
 

@@ -54,7 +54,7 @@ func MatchLocal(text string, apps []App) (LocalKind, Action) {
 	}
 	if m := reOpen.FindStringSubmatch(t); m != nil {
 		name := strings.TrimSpace(m[1])
-		if app, score := FindApp(apps, name); score >= 0.85 {
+		if app, score := FindApp(apps, name); score >= 0.95 {
 			return LocalAction, Action{Op: "launch", App: app.Name}
 		}
 	}
@@ -70,12 +70,13 @@ func MatchLocal(text string, apps []App) (LocalKind, Action) {
 func (a *Agent) RunLocal(ctx context.Context, task string, act Action) (Result, error) {
 	a.emit(Event{Kind: "state", State: "acting", Step: 1})
 	a.emit(Event{Kind: "action", Op: act.Op, Summary: act.Summary()})
-	out, err := a.Hands.Exec(ctx, act, nil)
-	res := Result{Steps: 1, Done: err == nil}
-	if err == nil {
-		res.Say = ""
-		_ = out
+	d := newDesktopRequest(ctx)
+	defer d.cancel()
+	out, err := d.execClassic(ctx, a, act, nil, task, 0)
+	if err != nil && a.LLM != nil && ctx.Err() == nil {
+		return a.Run(ctx, task, nil)
 	}
+	res := Result{Steps: 1, Done: err == nil}
 	a.mu.Lock()
 	a.lastTask, a.lastSay = task, out
 	a.mu.Unlock()

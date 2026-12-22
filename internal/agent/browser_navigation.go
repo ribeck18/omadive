@@ -90,7 +90,11 @@ func (h *Hands) launchBrowserWindow(ctx context.Context, a Action) (string, *hyp
 			existing[w.Address] = true
 		}
 	}
-	if err := h.startWindow(ctx, "", "omarchy-launch-browser", "--new-window", target); err != nil {
+	args := []string{"--new-window", target}
+	if a.privateBrowser {
+		args = []string{"--private", target}
+	}
+	if err := h.startWindow(ctx, "", "omarchy-launch-browser", args...); err != nil {
 		return "", nil, err
 	}
 	if h.FocusedWindow == nil {

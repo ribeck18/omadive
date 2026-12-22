@@ -161,10 +161,11 @@ Item {
         Text {
           textFormat: Text.PlainText
           width: parent.width
-          visible: root.omadive.connected
-          text: root.omadive.state !== "idle" && root.omadive.transcript !== "" ? root.omadive.transcript : strings.t("bar.hint")
+          text: !root.omadive.connected ? strings.t("popup.offline.description")
+            : root.omadive.state !== "idle" && root.omadive.transcript !== "" ? root.omadive.transcript : strings.t("bar.hint")
           color: root.foreground
-          opacity: 0.5
+          opacity: root.omadive.connected ? 0.5 : 0.8
+          wrapMode: root.omadive.connected ? Text.NoWrap : Text.WordWrap
           elide: Text.ElideRight
           font.family: Style.font.menuFamily
           font.pixelSize: Style.font.caption

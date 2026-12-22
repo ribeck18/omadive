@@ -14,20 +14,18 @@ import (
 
 const (
 	asrDirName = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
-	kwsDirName = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
 	vadFile    = "silero_vad.onnx"
 
 	releaseBase = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 )
 
 type modelPaths struct {
-	ASRDir, KWSDir, VAD string
+	ASRDir, VAD string
 }
 
 func pathsFor(dir string) modelPaths {
 	return modelPaths{
 		ASRDir: filepath.Join(dir, asrDirName),
-		KWSDir: filepath.Join(dir, kwsDirName),
 		VAD:    filepath.Join(dir, vadFile),
 	}
 }
@@ -42,25 +40,13 @@ func asrPresent(d string) bool {
 		fileOK(filepath.Join(d, "joiner.int8.onnx")) && fileOK(filepath.Join(d, "tokens.txt"))
 }
 
-func kwsPresent(d string) bool {
-	return fileOK(filepath.Join(d, "encoder-"+kwsSuffix)) && fileOK(filepath.Join(d, "decoder-"+kwsSuffix)) &&
-		fileOK(filepath.Join(d, "joiner-"+kwsSuffix)) && fileOK(filepath.Join(d, "tokens.txt"))
-}
-
-// WakeModelPresent reports whether local wake and stop detection is available.
-func WakeModelPresent(dir string) bool { return kwsPresent(pathsFor(dir).KWSDir) }
-
-// CoreModelsPresent reports whether the lightweight local models needed for
-// VAD and wake-word spotting exist under dir (used by cloud STT backends).
-func CoreModelsPresent(dir string) bool {
-	p := pathsFor(dir)
-	return kwsPresent(p.KWSDir) && fileOK(p.VAD)
-}
+// CoreModelsPresent checks for the VAD used to segment speech for cloud STT.
+func CoreModelsPresent(dir string) bool { return fileOK(pathsFor(dir).VAD) }
 
 // ModelsPresent reports whether all required models (including local Parakeet ASR) exist under dir.
 func ModelsPresent(dir string) bool {
 	p := pathsFor(dir)
-	return asrPresent(p.ASRDir) && kwsPresent(p.KWSDir) && fileOK(p.VAD)
+	return asrPresent(p.ASRDir) && fileOK(p.VAD)
 }
 
 type progressReader struct {
@@ -182,26 +168,9 @@ func downloadTarBz2(ctx context.Context, url, dir, want, name string, progress f
 	return nil
 }
 
-// EnsureWakeModel installs just the optional keyword spotter for direct audio.
-func EnsureWakeModel(ctx context.Context, dir string, progress func(name string, done, total int64)) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	if WakeModelPresent(dir) {
-		return nil
-	}
-	if err := downloadTarBz2(ctx, releaseBase+"kws-models/"+kwsDirName+".tar.bz2", dir, kwsDirName, "wake-word model", progress); err != nil {
-		return err
-	}
-	if !WakeModelPresent(dir) {
-		return fmt.Errorf("wake-word model incomplete after download in %s", dir)
-	}
-	return nil
-}
-
-// EnsureCoreModels downloads and extracts the VAD and wake-word models into dir.
+// EnsureCoreModels installs Silero VAD, the only local model for cloud STT.
 func EnsureCoreModels(ctx context.Context, dir string, progress func(name string, done, total int64)) error {
-	if err := EnsureWakeModel(ctx, dir, progress); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	p := pathsFor(dir)

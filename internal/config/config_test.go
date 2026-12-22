@@ -52,7 +52,7 @@ func TestTemplateDefaults(t *testing.T) {
 	if m := missing(text); len(m) != 0 {
 		t.Fatalf("template omits %v", m)
 	}
-	for _, want := range []string{"# always_on = false", `# character = "pill"`, `# palette = "aurora"`, `# gate_model = "typesafe/jev-1.16"`, "# cursor_glide_ms = 110"} {
+	for _, want := range []string{"# always_on = true", "# always_live = true", "# max_steps = 0", "# stop_on_mouse_move = false", `# character = "pill"`, `# palette = "aurora"`, "# cursor_glide_ms = 110"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("template lacks %q", want)
 		}
@@ -62,7 +62,8 @@ func TestTemplateDefaults(t *testing.T) {
 func TestSaveKeepsChangedValues(t *testing.T) {
 	useDir(t)
 	c := Default()
-	c.AlwaysOn = true
+	c.AlwaysOn = false
+	c.MaxSteps = 16
 	c.Palette = "ember"
 	c.WindowWorkspace = "new"
 	c.APIKey = "sk-or-test"
@@ -77,7 +78,7 @@ func TestSaveKeepsChangedValues(t *testing.T) {
 		t.Fatalf("round trip:\n got %+v\nwant %+v", got, c)
 	}
 	b, _ := os.ReadFile(Path())
-	for _, want := range []string{"\nalways_on = true\n", "\npalette = \"ember\"\n", "\napi_key = \"sk-or-test\"\n", "# wake_enabled = true"} {
+	for _, want := range []string{"\nalways_on = false\n", "\npalette = \"ember\"\n", "\napi_key = \"sk-or-test\"\n", "\nmax_steps = 16\n"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("file lacks %q", want)
 		}
@@ -100,8 +101,11 @@ stop_on_mouse_move = true
 	}
 	b, _ := os.ReadFile(p)
 	text := string(b)
-	if !strings.Contains(text, "\nwake_enabled = false\n") {
-		t.Error("lost the user's non-default value")
+	if !strings.Contains(text, "\nmax_steps = 25\n") || !strings.Contains(text, "\nstop_on_mouse_move = true\n") {
+		t.Error("lost explicit limits")
+	}
+	if strings.Contains(text, "wake_enabled") {
+		t.Error("obsolete setting carried forward")
 	}
 	if !strings.Contains(text, `# model = "anthropic/claude-haiku-5.5"`) {
 		t.Error("default-valued line was not turned into a comment")
@@ -135,7 +139,7 @@ func TestSyncAppendsMissingSettings(t *testing.T) {
 		t.Error("missing setting not appended")
 	}
 	c, err := Load()
-	if err != nil || !c.AlwaysOn || c.Palette != "aurora" || c.Provider != "openrouter" || c.AlwaysLive {
+	if err != nil || !c.AlwaysOn || c.Palette != "aurora" || c.Provider != "openrouter" {
 		t.Fatalf("Load after sync: %+v %v", c, err)
 	}
 	if msg, _ := Sync(); msg != "" {

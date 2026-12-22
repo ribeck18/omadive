@@ -92,4 +92,23 @@ func TestClickLabelPrivateBus(t *testing.T) {
 	if got, err := os.ReadFile(log); err != nil || string(got) != "Compose\nRejected\n" {
 		t.Fatalf("activation log %q, error %v", got, err)
 	}
+	inbox, err := SelectTab(ctx, pid, "")
+	if err != nil || !strings.HasSuffix(inbox, "/inbox") {
+		t.Fatalf("selected browser tab %q: %v", inbox, err)
+	}
+	owner := strings.TrimSuffix(inbox, "/inbox")
+	if _, err := SelectTab(ctx, pid, owner+"/aria"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("page tab mistaken for a browser tab: %v", err)
+	}
+	for _, want := range []string{owner + "/other", inbox} {
+		if _, err := SelectTab(ctx, pid, want); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := SelectTab(ctx, pid, ""); got != want || err != nil {
+			t.Fatalf("tab %q after selecting %q: %v", got, want, err)
+		}
+		if got := DocumentURL(ctx, pid); got != "https://example.org"+strings.TrimPrefix(want, owner) {
+			t.Fatalf("document on %q: %s", want, got)
+		}
+	}
 }

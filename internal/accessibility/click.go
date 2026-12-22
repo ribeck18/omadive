@@ -26,8 +26,8 @@ var (
 //go:embed click.py
 var helper string
 
-// ClickLabel invokes a single exact, visible match in the focused PID. Only
-// ErrUnavailable and ErrNotFound permit fallback to visual targeting.
+// ClickLabel invokes a single exact, visible match in the focused PID.
+// ErrActivation means the action may already have happened.
 func ClickLabel(ctx context.Context, pid int, label string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -36,37 +36,54 @@ func ClickLabel(ctx context.Context, pid int, label string) error {
 	if label == "" || len(label) > 96 || !utf8.ValidString(label) || strings.ContainsRune(label, 0) {
 		return ErrBlocked
 	}
+	_, err := invoke(ctx, pid, label)
+	return err
+}
+
+// SelectTab returns the selected tab's opaque AT-SPI identity in the active
+// browser window. A nonempty id selects that same tab if it still exists.
+func SelectTab(ctx context.Context, pid int, id string) (string, error) {
+	return invoke(ctx, pid, id, "tab")
+}
+
+// DocumentURL returns the current document address if exposed by AT-SPI.
+func DocumentURL(ctx context.Context, pid int) string {
+	address, _ := invoke(ctx, pid, "", "url")
+	return address
+}
+
+func invoke(ctx context.Context, pid int, text string, args ...string) (string, error) {
 	socket := busSocket()
 	if pid <= 0 || socket == "" {
-		return ErrUnavailable
+		return "", ErrUnavailable
 	}
 	run, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(run, "python3", "-I", "-B", "-c", helper, socket, strconv.Itoa(pid))
-	cmd.Stdin = strings.NewReader(label)
+	cmd := exec.CommandContext(run, "python3", append([]string{"-I", "-B", "-c", helper, socket, strconv.Itoa(pid)}, args...)...)
+	cmd.Stdin = strings.NewReader(text)
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
-	err := cmd.Run()
+	out, err := cmd.Output()
 	if err == nil {
-		return nil
+		return strings.TrimSpace(string(out)), nil
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 	if cmd.Process == nil {
-		return ErrUnavailable
+		return "", ErrUnavailable
 	}
 	switch cmd.ProcessState.ExitCode() {
 	case 10:
-		return ErrUnavailable
+		return "", ErrUnavailable
 	case 11:
-		return ErrNotFound
+		return "", ErrNotFound
 	case 12:
-		return ErrAmbiguous
+		return "", ErrAmbiguous
 	case 13:
-		return ErrBlocked
+		return "", ErrBlocked
 	default:
 		// A timeout, crash or lost reply may follow a successful activation.
-		return ErrActivation
+		return "", ErrActivation
 	}
 }
 

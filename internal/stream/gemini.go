@@ -29,8 +29,8 @@ type Gemini struct {
 
 type geminiSession struct {
 	*socket
-	manual, voice, silentTools, schedule bool
-	handle                               string // owned by the read loop
+	voice, silentTools, schedule bool
+	handle                       string // owned by the read loop
 }
 
 func (g Gemini) Connect(ctx context.Context, cfg SessionConfig) (Session, error) {
@@ -60,7 +60,7 @@ func (g Gemini) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 		return nil, err
 	}
 	s := &geminiSession{
-		socket: conn, manual: cfg.ManualPTT, voice: cfg.VoiceReply,
+		socket: conn, voice: cfg.VoiceReply,
 		schedule: thinking == "MINIMAL", handle: cfg.ResumeHandle,
 	}
 	setupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -83,9 +83,6 @@ func (s *geminiSession) setup(ctx context.Context, cfg SessionConfig, thinking s
 		resume["handle"] = s.handle
 	}
 	input := map[string]any{"turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"}
-	if s.manual {
-		input["automaticActivityDetection"] = map[string]bool{"disabled": true}
-	}
 	setup := map[string]any{
 		"model": "models/" + model,
 		// Gemini 4 Live rejects TEXT-only setup. Always request transcripts,
@@ -154,28 +151,7 @@ func (s *geminiSession) UpdateContext(ctx context.Context, systemPrompt string) 
 	}})
 }
 
-func (s *geminiSession) StartTurn(ctx context.Context) error {
-	if !s.manual {
-		return nil
-	}
-	return s.send(ctx, map[string]any{"realtimeInput": map[string]any{"activityStart": struct{}{}}})
-}
-
-func (s *geminiSession) EndTurn(ctx context.Context) error {
-	if !s.manual {
-		return s.send(ctx, map[string]any{"realtimeInput": map[string]bool{"audioStreamEnd": true}})
-	}
-	return s.send(ctx, map[string]any{"realtimeInput": map[string]any{"activityEnd": struct{}{}}})
-}
-
 func (s *geminiSession) SendText(ctx context.Context, text string) error {
-	if s.manual {
-		// Text doesn't cause automatic turn detection when VAD is off.
-		return s.send(ctx, map[string]any{"clientContent": map[string]any{
-			"turns":        []map[string]any{{"role": "user", "parts": []map[string]string{{"text": text}}}},
-			"turnComplete": true,
-		}})
-	}
 	return s.send(ctx, map[string]any{"realtimeInput": map[string]string{"text": text}})
 }
 

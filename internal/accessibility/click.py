@@ -35,6 +35,8 @@ def matches(window, required, roles=(), limit=LIMIT):
     masks = [0] * 4
     for role in roles:
         masks[role // 32] |= 1 << (role % 32)
+    # Collection represents each bit mask as a signed D-Bus int32.
+    masks = [mask - (1 << 32) if mask >= 1 << 31 else mask for mask in masks]
     rule = ([required, 0], 1, {}, 1, masks, 2 if roles else 1, [], 1, False)
     found = call(window, "GetMatches", "(aiia{ss}iaiiasib)uib",
                  (rule, 1, limit, True), "org.a11y.atspi.Collection")
@@ -82,6 +84,52 @@ def name(node):
                            "org.freedesktop.DBus.Properties"))
 
 
+def select_tab(pid, tab_id):
+    # A browser page can have its own ARIA tab list. Only consider tabs
+    # exposed by the browser frame, outside all document subtrees.
+    selected = 1 << 23
+    window = active_window(pid)
+
+    def in_chrome(node):
+        for _ in range(24):
+            parent = call(node, "Get", "ss", (ACCESSIBLE, "Parent"),
+                          "org.freedesktop.DBus.Properties")
+            if tuple(parent) == tuple(window):
+                return True
+            if parent[0] != window[0] or call(parent, "GetRole") in (82, 95):
+                return False
+            node = parent
+        return False
+
+    if not tab_id:
+        candidates = [n for n in matches(window, VISIBLE | selected, (37,)) if in_chrome(n)]
+        if len(candidates) != 1:
+            sys.exit(NOT_FOUND)
+        return "".join(candidates[0])
+
+    for node in matches(window, VISIBLE, (37,)):
+        if "".join(node) != tab_id or not in_chrome(node):
+            continue
+        if not state(node) & selected:
+            if not call(node, "DoAction", "i", (0,), "org.a11y.atspi.Action"):
+                sys.exit(ACTIVATION)
+        return tab_id
+    sys.exit(NOT_FOUND)
+
+
+def document_url(pid):
+    # Browsers can expose an AT-SPI Document on the selected web area.
+    # Never infer the URL from arbitrary text fields inside the page.
+    try:
+        for node in matches(active_window(pid), VISIBLE, (82, 95), limit=4):
+            value = call(node, "GetAttributeValue", "s", ("DocURL",), "org.a11y.atspi.Document")
+            if value:
+                return value
+    except dbus.DBusException:
+        pass
+    return ""
+
+
 def lookup(pid, label):
     window = active_window(pid)
     controls = matches(window, VISIBLE, ROLES)
@@ -104,6 +152,12 @@ def lookup(pid, label):
 
 
 try:
+    if len(sys.argv) > 3 and sys.argv[3] == "tab":
+        print(select_tab(int(sys.argv[2]), sys.stdin.read()))
+        sys.exit(0)
+    if len(sys.argv) > 3 and sys.argv[3] == "url":
+        print(document_url(int(sys.argv[2])))
+        sys.exit(0)
     target = lookup(int(sys.argv[2]), normalized(sys.stdin.read()))
 except dbus.DBusException as err:
     if err.get_dbus_name() in ("org.freedesktop.DBus.Error.UnknownMethod",

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,19 +16,18 @@ import (
 )
 
 type Config struct {
-	// Direct streaming. AlwaysLive is independent of OpenRouter's AlwaysOn gate.
-	Provider        string  `toml:"provider"`
-	GeminiAPIKey    string  `toml:"gemini_api_key"`
-	OpenAIAPIKey    string  `toml:"openai_api_key"`
-	GeminiModel     string  `toml:"gemini_model"`
-	OpenAIModel     string  `toml:"openai_model"`
-	AlwaysLive      bool    `toml:"always_live"`
-	FollowUpSeconds int     `toml:"follow_up_seconds"`
-	StreamFPSMax    float64 `toml:"stream_fps_max"`
-	StreamFPSIdle   float64 `toml:"stream_fps_idle"`
-	FastCursor      bool    `toml:"fast_cursor"`
-	VoiceReply      bool    `toml:"voice_reply"`
-	DesktopContext  string  `toml:"desktop_context"`
+	// Direct providers share audio and screen updates while listening.
+	Provider       string  `toml:"provider"`
+	GeminiAPIKey   string  `toml:"gemini_api_key"`
+	OpenAIAPIKey   string  `toml:"openai_api_key"`
+	GeminiModel    string  `toml:"gemini_model"`
+	OpenAIModel    string  `toml:"openai_model"`
+	AlwaysLive     bool    `toml:"always_live"`
+	StreamFPSMax   float64 `toml:"stream_fps_max"`
+	StreamFPSIdle  float64 `toml:"stream_fps_idle"`
+	FastCursor     bool    `toml:"fast_cursor"`
+	VoiceReply     bool    `toml:"voice_reply"`
+	DesktopContext string  `toml:"desktop_context"`
 
 	// OpenRouter
 	APIKey       string `toml:"api_key"`    // prefer OPENROUTER_API_KEY or the keyring
@@ -54,16 +52,10 @@ type Config struct {
 	DeepgramModel    string   `toml:"deepgram_model"`    // default "nova-3"
 	DeepgramLanguage string   `toml:"deepgram_language"` // default "en" ("multi" for multilingual)
 	DeepgramKeyterms []string `toml:"deepgram_keyterms"` // extra terms boosted on nova-3
-	WakeWord         string   `toml:"wake_word"`
-	WakeEnabled      bool     `toml:"wake_enabled"`
-	// Always-on: listen to every phrase, no wake word or key. A decision
-	// model on OpenRouter judges whether each phrase is a command.
-	AlwaysOn      bool    `toml:"always_on"`
-	GateModel     string  `toml:"gate_model"`
-	GateThreshold float64 `toml:"gate_threshold"` // command probability needed (0..1)
-	MicDevice     string  `toml:"mic_device"`
-	ASRThreads    int     `toml:"asr_threads"`
-	ModelsDir     string  `toml:"models_dir"`
+	AlwaysOn         bool     `toml:"always_on"`         // OpenRouter listening on startup
+	MicDevice        string   `toml:"mic_device"`
+	ASRThreads       int      `toml:"asr_threads"`
+	ModelsDir        string   `toml:"models_dir"`
 
 	// Screen
 	ShotWidth   int `toml:"screenshot_width"`
@@ -77,7 +69,6 @@ type Config struct {
 	WindowWorkspace string `toml:"window_workspace"`
 
 	// Hyprland binds (registered at runtime, never written to your config)
-	BindPushToTalk string `toml:"bind_push_to_talk"`
 	BindStop       string `toml:"bind_stop"`
 	BindCommandBar string `toml:"bind_command_bar"`
 	CommandBarCmd  string `toml:"command_bar_command"`
@@ -152,7 +143,7 @@ func Default() Config {
 		Provider:         Providers[0],
 		GeminiModel:      "gemini-4-live",
 		OpenAIModel:      "gpt-realtime",
-		FollowUpSeconds:  20,
+		AlwaysLive:       true,
 		StreamFPSMax:     5,
 		FastCursor:       true,
 		BaseURL:          "https://openrouter.ai/api/v1",
@@ -160,7 +151,7 @@ func Default() Config {
 		DeepModel:        "anthropic/claude-sonnet-5.5",
 		Reasoning:        "none",
 		DeepEffort:       "low",
-		MaxSteps:         25,
+		MaxSteps:         0,
 		ProviderSort:     "latency",
 		ProviderOrder:    []string{},
 		LiveLoop:         true,
@@ -168,10 +159,7 @@ func Default() Config {
 		DeepgramModel:    "nova-3",
 		DeepgramLanguage: "en",
 		DeepgramKeyterms: []string{},
-		WakeWord:         "omadive",
-		WakeEnabled:      true,
-		GateModel:        "typesafe/jev-1.16",
-		GateThreshold:    0.6,
+		AlwaysOn:         true,
 		ASRThreads:       4,
 		ModelsDir:        filepath.Join(dataHome(home), "omadive", "models"),
 		ShotWidth:        1280,
@@ -179,11 +167,10 @@ func Default() Config {
 		ShotQuality:      70,
 		CDPPort:          9222,
 		WindowWorkspace:  "current",
-		BindPushToTalk:   "SUPER + ALT + SPACE",
 		BindStop:         "SUPER + CTRL + ESCAPE",
 		BindCommandBar:   "SUPER + ALT + J",
 		CommandBarCmd:    "omarchy-shell shell toggle omadive.panel",
-		StopOnMouseMove:  true,
+		StopOnMouseMove:  false,
 		CursorGlideMs:    110,
 		HideCursor:       true,
 		PillEnabled:      true,
@@ -264,8 +251,8 @@ func (c Config) validate() error {
 		return errors.New("stream_fps_max must be between 0.001 and 30")
 	case c.StreamFPSIdle != 0 && !(c.StreamFPSIdle >= 0.001 && c.StreamFPSIdle <= c.StreamFPSMax):
 		return errors.New("stream_fps_idle must be zero or between 0.001 and stream_fps_max")
-	case c.FollowUpSeconds < 0 || int64(c.FollowUpSeconds) > math.MaxInt64/int64(time.Second):
-		return errors.New("follow_up_seconds must be a nonnegative duration in seconds")
+	case c.MaxSteps < 0:
+		return errors.New("max_steps must be nonnegative (0 for unlimited)")
 	}
 	return nil
 }

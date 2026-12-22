@@ -25,13 +25,13 @@ func TestOpenAIInbox(t *testing.T) {
 	mode := os.Getenv("OMADIVE_OPENAI_INBOX")
 	switch mode {
 	case "":
-		t.Skip("set OMADIVE_OPENAI_INBOX to ptt, browser, vad or typed for a billable test")
-	case "ptt", "vad", "typed", "browser":
+		t.Skip("set OMADIVE_OPENAI_INBOX to browser, vad or typed for a billable test")
+	case "vad", "typed", "browser":
 	default:
 		t.Fatal("invalid OMADIVE_OPENAI_INBOX mode")
 	}
 	newWindow := mode == "browser"
-	voice, manual := mode != "typed", mode == "ptt" || newWindow
+	voice := mode != "typed"
 	path := "testdata/command.opus"
 	if newWindow {
 		path = "testdata/browser.opus"
@@ -58,7 +58,7 @@ func TestOpenAIInbox(t *testing.T) {
 	ptr, browser, id := desktopPage(t, mon, "testdata/inbox.html", "")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	var released, committed, clickRequested, clicked atomic.Bool
+	var playbackDone, committed, clickRequested, clicked atomic.Bool
 	var partials, responses atomic.Int64
 	var start time.Time
 	elapsed := func() time.Duration { return time.Since(start).Round(time.Millisecond) }
@@ -83,42 +83,30 @@ func TestOpenAIInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer capture.Close()
-	// A first PTT press records into the daemon's 400-packet queue while
-	// OpenAI connects. Hands-free speech starts on an already open session.
+	// Speech starts on an already open session.
 	audio := make(chan agent.AudioChunk, 400)
 	feedDone := make(chan struct{})
 	play := func() {
 		defer close(feedDone)
 		if voice {
-			playSpeech(ctx, audio, pcm, manual, func() {
-				released.Store(true)
+			playSpeech(ctx, audio, pcm, func() {
+				playbackDone.Store(true)
 				t.Log(elapsed(), "end of fixture audio")
 				cancel()
 			})
 		}
 	}
-	if manual {
-		start = time.Now()
-		go play()
-	}
 	// Deliberately offer a competing mail app shortcut. The new-window
 	// instruction must take precedence over the apparent shortcut.
 	prompt := stream.DesktopPrompt("SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor", "theme list — List installed themes", "My usual email service is Gmail.")
 	session, err := (stream.OpenAI{}).Connect(ctx, stream.SessionConfig{
-		APIKey: key, Model: cfg.OpenAIModel, LiveTranscription: voice, ManualPTT: manual,
+		APIKey: key, Model: cfg.OpenAIModel, LiveTranscription: voice,
 		SystemPrompt: prompt, Tools: stream.DesktopTools("openai"),
 	})
 	if err != nil {
-		if manual {
-			cancel()
-			<-feedDone
-		}
 		t.Fatal(err)
 	}
 	defer session.Close()
-	if manual {
-		t.Log(elapsed(), "main socket ready")
-	}
 	loop := agent.StreamSession{
 		Session: session, Screen: capture, Hands: fixture.hands(), Audio: audio, Text: text, GroundClicks: true,
 		MaxSteps: 3, FocusedWindow: fixture.focus,
@@ -126,7 +114,7 @@ func TestOpenAIInbox(t *testing.T) {
 			return screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
 		},
 		Allow: func(a agent.Action) bool {
-			if committed.Load() || released.Load() || clickRequested.Load() {
+			if committed.Load() || playbackDone.Load() || clickRequested.Load() {
 				return false
 			}
 			switch a.Op {
@@ -155,7 +143,7 @@ func TestOpenAIInbox(t *testing.T) {
 				return
 			}
 			result, err := browser.Eval(ctx, id, `[clicks, document.querySelector('#draft').getClientRects().length > 0]`)
-			if err != nil || result != `[[["compose",true]],true]` || released.Load() || committed.Load() || m.Early != voice {
+			if err != nil || result != `[[["compose",true]],true]` || playbackDone.Load() || committed.Load() || m.Early != voice {
 				t.Errorf("unexpected click result %s (%v)", result, err)
 				return
 			}
@@ -188,10 +176,8 @@ func TestOpenAIInbox(t *testing.T) {
 			}
 		},
 	}
-	if !manual {
-		start = time.Now()
-		go play()
-	}
+	start = time.Now()
+	go play()
 	err = loop.Run(ctx)
 	cancel()
 	<-feedDone
@@ -201,9 +187,9 @@ func TestOpenAIInbox(t *testing.T) {
 	}
 }
 
-// Feed microphone-sized chunks in real time. Stop before a release or
-// trailing silence could trigger an ordinary post-speech response.
-func playSpeech(ctx context.Context, audio chan<- agent.AudioChunk, pcm []byte, manual bool, end func()) {
+// Feed microphone-sized chunks in real time. Stop before trailing silence
+// could trigger an ordinary post-speech response.
+func playSpeech(ctx context.Context, audio chan<- agent.AudioChunk, pcm []byte, end func()) {
 	send := func(a agent.AudioChunk) bool {
 		select {
 		case audio <- a:
@@ -211,9 +197,6 @@ func playSpeech(ctx context.Context, audio chan<- agent.AudioChunk, pcm []byte, 
 		case <-ctx.Done():
 			return false
 		}
-	}
-	if manual && !send(agent.AudioChunk{Start: true}) {
-		return
 	}
 	pcm = append(make([]byte, 4800), pcm...) // 150 ms pre-roll
 	tick := time.NewTicker(25 * time.Millisecond)

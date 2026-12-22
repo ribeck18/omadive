@@ -2,6 +2,11 @@
 
 December 21, 2026 · Local branch `codex/direct-streaming` · Base `b011e02`
 
+> **Historical results.** These measurements predate continuous listening by
+> default, immediate transcript scheduling, tab recovery and the revised click
+> path. They describe the earlier build. See the [current setup and controls](../README.md)
+> and [architecture](ARCHITECTURE.md) for today's behavior.
+
 ## Result
 
 The local loop cleared the target of **150 correct clicks in 60 seconds**.
@@ -66,7 +71,7 @@ microphone recognition, speaker output and remote model costs remain
 unmeasured. The installed Hyprland session advertised the needed capture
 protocols. Live device access was disabled in the automated suite.
 
-## What changed
+## What changed in that build
 
 - Direct Gemini Live and OpenAI Realtime sessions send microphone PCM,
   sampled JPEGs and asynchronous tool results over WebSockets. OpenRouter
@@ -76,8 +81,8 @@ protocols. Live device access was disabled in the automated suite.
   stop ends sharing. Fast mode warps the pointer once while QML animates.
 - Push-to-talk and optional local wake detection share up to 250 ms of
   pre-roll. The default 20-second follow-up window reuses the connection.
-  Set `follow_up_seconds = 0` for strict push-to-talk. Always-live remains
-  opt-in. Typed requests in triggered mode keep the microphone local.
+  That build offered optional always-live mode. Typed requests in triggered
+  mode kept the microphone local.
 - Setup, keyring lookup, provider selection, a runtime live toggle and
   bar status expose the active provider and measured frame rate.
 - Independent review found and drove fixes for stale frame timing, repeated

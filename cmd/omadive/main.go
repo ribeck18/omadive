@@ -29,22 +29,23 @@ import (
 
 const usage = `omadive — a voice agent for Omarchy
 
+Omadive listens continuously by default and can act during speech.
+OpenAI and Gemini receive microphone audio and screen updates while listening.
+OpenRouter receives transcripts and screenshots. Deepgram receives audio if selected.
+
 Usage:
   omadive start               start Omadive (runs setup first if needed)
   omadive quit                stop the Omadive daemon
   omadive setup               pick a provider, check access and install the bar plugin
   omadive provider [name]     show or set gemini, openai or openrouter for the next start
-  omadive live [on|off]       toggle continuous mic and screen streaming for this run
+  omadive live [on|off]       toggle, resume or pause continuous listening for this run
   omadive ask <text>          run a typed request
-  omadive ptt start|stop      push-to-talk (bound to a Hyprland key by the daemon)
-  omadive stop                stop the current task immediately
-  omadive wake [on|off]       toggle the "Omadive" wake word
-  omadive always-on [on|off]  toggle gated listening with OpenRouter
+  omadive stop                stop the current task and pause listening
   omadive config              bring the settings file up to date and print its path
-  omadive config-reload       apply desktop preferences, window workspace, pill, gate and cursor settings
+  omadive config-reload       apply desktop preferences, window workspace, pill and cursor settings
   omadive status [--json]     show the daemon state
   omadive watch               print the live event stream
-  omadive models [download]   check or download speech models (direct mode only uses optional keywords)
+  omadive models [download]   check or download speech models for OpenRouter
   omadive plugin install      add the Omarchy bar plugin (uninstall removes it)
   omadive binds               print the keybind cheat sheet the agent sees
   omadive daemon              run the daemon in the foreground
@@ -70,16 +71,10 @@ func main() {
 		err = setup()
 	case "provider":
 		err = provider(args[1:])
-	case "live":
-		err = toggle("live", "continuous streaming", args[1:])
+	case "live", "always-on", "always_on":
+		err = live(args[1:])
 	case "ask":
 		err = call(ipc.Request{Cmd: "ask", Text: strings.Join(args[1:], " ")})
-	case "ptt":
-		if len(args) < 2 || (args[1] != "start" && args[1] != "stop") {
-			err = errors.New("usage: omadive ptt start|stop")
-			break
-		}
-		err = call(ipc.Request{Cmd: "ptt_" + args[1]})
 	case "stop":
 		err = call(ipc.Request{Cmd: "stop"})
 	case "config":
@@ -92,10 +87,6 @@ func main() {
 		}
 	case "config-reload", "reload":
 		err = call(ipc.Request{Cmd: "config_reload"})
-	case "wake":
-		err = toggle("wake", "wake word", args[1:])
-	case "always-on", "always_on":
-		err = toggle("always_on", "always-on listening", args[1:])
 	case "status":
 		err = status(len(args) > 1 && args[1] == "--json")
 	case "watch":
@@ -153,18 +144,18 @@ func running() bool {
 	return err == nil
 }
 
-func toggle(cmd, name string, args []string) error {
-	req := ipc.Request{Cmd: cmd}
+func live(args []string) error {
+	req := ipc.Request{Cmd: "live"}
 	if len(args) != 0 {
 		if len(args) != 1 || (args[0] != "on" && args[0] != "off" && args[0] != "true" && args[0] != "false") {
-			return fmt.Errorf("usage: omadive %s [on|off]", strings.ReplaceAll(cmd, "_", "-"))
+			return errors.New("usage: omadive live [on|off]")
 		}
 		on := args[0] == "on" || args[0] == "true"
 		req.Enabled = &on
 	}
 	rep, err := callReply(req)
-	if err == nil && rep.Wake != nil {
-		fmt.Printf("%s %s\n", name, map[bool]string{true: "on", false: "off"}[*rep.Wake])
+	if err == nil && rep.Enabled != nil {
+		fmt.Println("Continuous listening", map[bool]string{true: "on", false: "off"}[*rep.Enabled])
 	}
 	return err
 }
@@ -189,7 +180,6 @@ func printStatus(w io.Writer, s *ipc.Status, asJSON bool) error {
 	field := func(label string, value any) { fmt.Fprintf(w, "%-13s%v\n", label+":", value) }
 	field("state", s.State)
 	field("ready", s.Ready)
-	field("wake word", s.Wake)
 	field("provider", s.Provider)
 	field("model", s.Model)
 	if s.Provider == "gemini" || s.Provider == "openai" {
@@ -261,7 +251,7 @@ func needsSetup(cfg config.Config) bool {
 		return true
 	}
 	if cfg.Direct() {
-		return false // wake-word detection is optional, push-to-talk needs only PipeWire
+		return false // Direct providers handle speech recognition.
 	}
 	if cfg.STTProviderName() == "deepgram" {
 		return cfg.ResolveDeepgramAPIKey() == "" || !voice.CoreModelsPresent(cfg.ModelsDir)
@@ -272,7 +262,7 @@ func needsSetup(cfg config.Config) bool {
 func start() error {
 	if running() {
 		ensurePlugin()
-		notify("Omadive is already running")
+		notify("Omadive is already running. Use omadive live on to resume or omadive stop to pause.")
 		return nil
 	}
 	cfg, err := config.Load()
@@ -320,15 +310,19 @@ func start() error {
 	ensurePlugin()
 	refreshShellPlugin()
 	// A listening control socket precedes device and catalog initialization.
-	// Wait until commands can be accepted before advertising the shortcuts.
+	// Wait until commands can be accepted before reporting readiness.
 	for i := 0; i < 150; i++ {
 		rep, err := callReply(ipc.Request{Cmd: "status"})
 		if err == nil && rep.Status != nil {
-			if rep.Status.Error != "" {
+			if rep.Status.Error != "" && !(rep.Status.Ready && rep.Status.AlwaysLive && !rep.Status.StreamConnected) {
 				return errors.New(rep.Status.Error)
 			}
-			if rep.Status.Ready && (!cfg.Direct() || rep.Status.STT != "") {
-				notify("Omadive started. " + talkHint(cfg))
+			if rep.Status.Ready && rep.Status.STT != "" {
+				msg := "Omadive started. " + listeningHint(cfg)
+				if rep.Status.Error != "" {
+					msg += " " + rep.Status.Error
+				}
+				notify(msg)
 				return nil
 			}
 		}
@@ -370,15 +364,18 @@ func notify(msg string) {
 
 // ---- setup ----
 
-func talkHint(cfg config.Config) string {
-	var hints []string
-	if cfg.BindPushToTalk != "" {
-		hints = append(hints, "Hold "+cfg.BindPushToTalk+" to talk.")
+func listeningHint(cfg config.Config) string {
+	mode := "Listens continuously from startup."
+	if (cfg.Direct() && !cfg.AlwaysLive) || (!cfg.Direct() && !cfg.AlwaysOn) {
+		mode = "Starts paused. Use omadive live on to listen."
 	}
-	if cfg.WakeEnabled && voice.WakeModelPresent(cfg.ModelsDir) {
-		hints = append(hints, fmt.Sprintf("Say %q to wake Omadive.", cfg.WakeWord))
+	sharing := "OpenRouter receives transcripts and screenshots."
+	if cfg.Direct() {
+		sharing = fmt.Sprintf("%s receives microphone audio and screen updates while listening.", cfg.Provider)
+	} else if cfg.STTProviderName() == "deepgram" {
+		sharing += " Deepgram receives microphone audio."
 	}
-	return strings.Join(hints, " ")
+	return mode + " " + sharing + " Use omadive stop to pause."
 }
 
 func setup() error {
@@ -409,7 +406,7 @@ func setup() error {
 			}
 		}
 	}
-	if err := modelsForSetup(cfg, in); err != nil {
+	if err := speechModels(cfg, true); err != nil {
 		return err
 	}
 
@@ -422,17 +419,17 @@ func setup() error {
 		fmt.Println("✓ keyboard/mouse access (/dev/uinput)")
 	}
 
-	// Reading the physical mouse, so taking it stops Omadive and the
-	// compositor moving the cursor doesn't.
-	switch readable, unreadable := input.PointerAccess(); {
-	case len(unreadable) > 0:
-		fmt.Printf("✗ can't read %s, so Omadive may stop by mistake when Hyprland moves the cursor\n", strings.Join(unreadable, ", "))
-		fmt.Println("  Install the package (it ships a udev rule), then run: sudo udevadm trigger --subsystem-match=input")
-		fmt.Println("  (or log out and back in).")
-	case len(readable) > 0:
-		fmt.Printf("✓ mouse access (%s)\n", strings.Join(readable, ", "))
-	default:
-		fmt.Println("✗ no mouse or touchpad found: moving the cursor yourself is detected by its position only")
+	if cfg.StopOnMouseMove {
+		switch readable, unreadable := input.PointerAccess(); {
+		case len(unreadable) > 0:
+			fmt.Printf("✗ can't read %s, so Omadive may stop by mistake when Hyprland moves the cursor\n", strings.Join(unreadable, ", "))
+			fmt.Println("  Install the package (it ships a udev rule), then run: sudo udevadm trigger --subsystem-match=input")
+			fmt.Println("  (or log out and back in).")
+		case len(readable) > 0:
+			fmt.Printf("✓ mouse access (%s)\n", strings.Join(readable, ", "))
+		default:
+			fmt.Println("✗ no mouse or touchpad found: moving the cursor yourself is detected by its position only")
+		}
 	}
 
 	// Bar plugin
@@ -440,12 +437,14 @@ func setup() error {
 		fmt.Println("✗ bar plugin:", err)
 	}
 
-	fmt.Println("\nDone.", talkHint(cfg))
+	fmt.Println("\nSetup complete.")
 	if cfg.BindStop != "" {
 		fmt.Println("Stop Omadive with", cfg.BindStop)
 	}
 	if running() {
 		fmt.Println("Restart to apply settings: omadive quit && omadive start")
+	} else if !thenStart {
+		fmt.Println("Run omadive start to launch.")
 	}
 	if thenStart {
 		return start()
@@ -453,68 +452,33 @@ func setup() error {
 	return nil
 }
 
-func modelsForSetup(cfg config.Config, in *bufio.Reader) error {
-	if cfg.Direct() {
-		fmt.Println("✓ direct streaming needs no local speech recognition")
-		if !cfg.WakeEnabled || voice.WakeModelPresent(cfg.ModelsDir) {
-			return nil
-		}
-		fmt.Print("Download the optional model for wake-word and local \"stop\" detection (≈5 MB)? [y/N] ")
-		answer, err := readLine(in)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		if strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes") {
-			if err := downloadModels(cfg.ModelsDir, voice.EnsureWakeModel); err != nil {
-				fmt.Println("✗", err)
-			}
-		}
-		if !voice.WakeModelPresent(cfg.ModelsDir) {
-			fmt.Println("Run `omadive models download` and restart to enable the wake word and local \"stop\" detection.")
-		}
-		return nil
-	}
-	if cfg.STTProviderName() == "deepgram" {
-		if voice.CoreModelsPresent(cfg.ModelsDir) {
-			fmt.Println("✓ core speech models (VAD/wake) present in", cfg.ModelsDir)
-			return nil
-		}
-		fmt.Println("Downloading core speech models (VAD/wake, ≈5 MB) to", cfg.ModelsDir)
-		return downloadModels(cfg.ModelsDir, voice.EnsureCoreModels)
-	}
-	return speechModels(cfg, true)
-}
-
 func models(download bool) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	if cfg.Direct() {
-		if voice.WakeModelPresent(cfg.ModelsDir) {
-			fmt.Println("✓ wake-word model present in", cfg.ModelsDir)
-			return nil
-		}
-		if download {
-			return downloadModels(cfg.ModelsDir, voice.EnsureWakeModel)
-		}
-		fmt.Println("Direct streaming needs no local speech model. Run `omadive models download` for wake-word and local \"stop\" detection.")
-		return nil
-	}
 	return speechModels(cfg, download)
 }
 
 func speechModels(cfg config.Config, download bool) error {
-	if voice.ModelsPresent(cfg.ModelsDir) {
+	if cfg.Direct() {
+		fmt.Println("Direct streaming needs no local speech model.")
+		return nil
+	}
+	if cfg.STTProviderName() == "deepgram" {
+		if voice.CoreModelsPresent(cfg.ModelsDir) {
+			fmt.Println("✓ speech activity model present in", cfg.ModelsDir)
+			return nil
+		}
+		if download {
+			fmt.Println("Downloading speech activity model to", cfg.ModelsDir)
+			return downloadModels(cfg.ModelsDir, voice.EnsureCoreModels)
+		}
+	} else if voice.ModelsPresent(cfg.ModelsDir) {
 		fmt.Println("✓ speech models present in", cfg.ModelsDir)
 		return nil
 	}
 	if !download {
-		if cfg.STTProviderName() == "deepgram" && voice.CoreModelsPresent(cfg.ModelsDir) {
-			fmt.Println("✓ core speech models (VAD/wake) present in", cfg.ModelsDir, "(stt_provider = deepgram)")
-			fmt.Println("  run `omadive models download` if you also want the local Parakeet model")
-			return nil
-		}
 		fmt.Println("✗ speech models missing; run `omadive models download`")
 		return nil
 	}

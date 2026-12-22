@@ -2,9 +2,9 @@
 
 The daemon owns one microphone, a virtual input device and the connection to
 the Omarchy shell. It reads Hyprland's active keybindings and filters the
-local `omarchy commands --all --json` catalog at startup. OpenAI receives the
-complete typed or spoken request. Gemini and OpenRouter can resolve simple
-typed requests locally through `agent.MatchLocal`.
+local `omarchy commands --all --json` catalog at startup. Direct providers receive typed and spoken
+requests. OpenRouter can resolve simple instructions locally through
+`agent.MatchLocal`.
 
 The `provider` setting selects the control loop. New installations use
 `gemini`. Existing files without a provider retain `openrouter`.
@@ -33,40 +33,30 @@ Hyprland / uinput / wtype / CDP ◄── Hands.Exec ◄── agent.StreamSessi
 
 ### Session lifetime and privacy
 
-`internal/daemon/direct.go` serializes triggers and hands the microphone tap to
-one run at a time. A replacement run waits for the old executor to finish
-before taking control. If a connection stalls and the bounded microphone
-queue fills, the daemon cancels the run to avoid executing a partial command.
+The [direct controller](../internal/daemon/direct.go) starts a continuous
+session when the microphone is ready, unless `always_live = false`. It
+assigns the microphone tap to one run at a time. A replacement run waits
+for the old executor to finish before taking control.
 
-| Trigger | What the provider receives |
+| Runtime state | What the direct provider receives |
 |---|---|
-| Typed request in on-demand mode | The first frame, the text and subsequent screen changes. Microphone audio stays local. |
-| Push-to-talk or wake word | Up to 250 ms of pre-roll, live audio and images of the focused monitor. The default follow-up window lasts until 20 seconds of inactivity. |
-| Always live | Continuous audio and sampled screen changes, including between requests. The provider can detect speech even when the bar shows 0 FPS. |
+| Listening enabled | Microphone audio and sampled changes on the focused monitor, including while idle. Typed requests share the session. |
+| Listening paused | No continuous stream. A typed request can open a session with text and screen images, leaving the microphone local. |
+| Daemon stopped | No capture or sharing. |
 
-`follow_up_seconds = 0` disables follow-ups. In this mode releasing
-push-to-talk ends outbound mic audio while the task can continue.
-The wake-word path uses provider speech detection to find the end of the
-utterance. The daemon keeps the local PipeWire capture open between requests.
-The optional keyword spotter can recognize “stop” locally. The dispatcher
-also checks incoming transcripts for stop and cancel commands. Use the
-emergency key or physical mouse for takeback independent of transcription.
+`omadive live on` enables listening for the running daemon. The bar's Stop
+button, emergency shortcut, `omadive stop` and `omadive live off` cancel
+work and pause listening. A recognized spoken stop interrupts the task
+and leaves the listener available. Set `stop_on_mouse_move = true` to
+enable physical pointer interruption. `omadive quit` also releases the
+local PipeWire microphone stream.
 
-`omadive live on` affects the running daemon. `always_live = true` opts into
-sharing on each start. Stop or takeback cancels active work and pauses direct
-sharing. The display of `stream_connected` and the measured `stream_fps` is
-independent of the agent's idle, listening, thinking and acting states.
-Mic silence and heartbeat images do not extend a follow-up window.
-A missing key release or a triggered utterance without a speech-end event
-times out after two minutes. Another push-to-talk request during the idle
-follow-up reuses the socket. A typed follow-up can reuse an always-live
-session.
-
-When Google rotates the connection, the daemon can resume Gemini with the
-latest valid handle. A fresh connection requires new user input before acting. The daemon
-limits reconnect attempts and avoids replaying desktop commands whose
-results are uncertain. If a connection drops during speech or push-to-talk,
-release the key and start a new request.
+`stream_connected` reports a connected direct session independently of
+whether work is in progress. `stream_fps` can fall to zero when the screen
+is still. Continuous sessions retry lost connections. When Google rotates
+the connection, the daemon can resume Gemini with the latest valid handle.
+A fresh connection requires new user input before acting. An interrupted
+utterance may need to be repeated.
 
 ### Capture and dispatch
 
@@ -74,9 +64,8 @@ release the key and start a new request.
    sampled JPEG. A slow sender skips obsolete frames. The
    [screen package](../internal/screen/stream.go) owns the change detector,
    scaling and image encoder.
-2. The audio worker sends 25 ms PCM chunks. Push-to-talk boundaries use the
-   same queue as the samples. A short press waits for the first image before
-   completing its turn. Typed input also follows the first image.
+2. The audio worker sends PCM chunks as they arrive. Typed input follows
+   the first image. The provider detects speech boundaries.
 3. `agent.StreamSession` receives transcript events and complete function calls.
    `ParseStreamTool` validates arguments before any input is emitted. The
    dispatcher tracks recent call IDs and pending work, rejects unsolicited
@@ -85,7 +74,8 @@ release the key and start a new request.
    Pointer calls use the monitor associated with the latest sent image.
    A changed monitor invalidates queued pointer coordinates. A failed action
    prevents dependent actions in the same batch from running on the wrong
-   target. The default `max_steps` is 25 actions per request.
+   target. The model can use a fresh batch to recover. The default
+   `max_steps = 0` has no action limit. A positive value limits each request.
 5. A separate worker sends results. Visual actions wake the sampler. The
    executor stays available while the provider waits for a new image.
    New speech or cancellation can interrupt pending work and playback.
@@ -103,22 +93,23 @@ typing, submitting forms, sending messages and running commands.
 
 The [live transcription driver](../internal/stream/openai_live.go) sends
 the same 24 kHz audio to [`gpt-live-transcribe`](https://developers.openai.com/api/docs/guides/realtime-transcription).
-It opens the first manual transcription connection during conversation
-setup. For server voice activity detection (VAD), the conversation socket
-supplies the speech boundary. A two-second rolling buffer recovers audio
-that arrived before that notification. Each new utterance owns its own
-transcription connection. A failed or late connection leaves the original
-audio available for the main response.
+The conversation socket supplies voice activity detection (VAD) events.
+Omadive can open a standby transcription connection during silence. Only
+the main conversation receives continuous microphone audio. The standby
+connection receives audio once VAD signals speech.
+A rolling buffer recovers the start of speech when the provider's signal
+arrives after the first audio packets. Each utterance owns a transcription
+connection. A failed or late connection leaves the original audio available
+for the main response.
 
-The [speech scheduler](../internal/agent/speech.go) tracks the latest cumulative
-transcript by push-to-talk sequence or VAD item ID. It groups the first
-burst of deltas for 220 ms and later bursts for 80 ms. Additional speech
-never resets these timers. When inference is busy, newer words replace the
-queued transcript. After the first frame, the worker sends a tagged
-`response.create` to the primary conversation with the current instruction
-and focused window. The model inherits the regular tool set, shortcuts,
-desktop images and prior calls and results. There is no local grammar for
-selecting spoken actions. Exact stop commands still trigger takeback.
+The [speech scheduler](../internal/agent/speech.go) tracks the cumulative
+transcript by VAD item ID. It can dispatch the first actionable partial as
+soon as it has a frame, with no initial or subsequent batching timer.
+When the previous response is still in flight, newer words replace the
+queued transcript. The worker sends a tagged `response.create` to the
+primary conversation with the current instruction and focused window.
+The model inherits the tool set, shortcuts, desktop images and prior calls
+and results.
 
 Only one response writes to the conversation at a time. Each completed
 response can contain several actions. Desktop input runs in order while
@@ -127,7 +118,7 @@ visual action, a fresh frame or the static-screen timeout triggers the next
 model response, even if there are no new words. A live `done` yields until
 more speech arrives. It leaves the microphone and task active.
 
-On release or a VAD commit, the executor finishes any in-flight response
+On a VAD commit, the executor finishes any in-flight response
 and sends its tool outputs. The driver removes the provisional text and
 requests a continuation with the complete audio. The actual function
 calls and outputs remain in the conversation. The executor checks for
@@ -135,55 +126,55 @@ immediate retries and repeated actions at the audio transition. A new turn,
 a replaced transcript or a transcription failure invalidates stale queued
 actions. A spoken correction cannot reverse earlier input.
 
-### Browser and keyboard context
+### Browser selection and recovery
 
-[Native browser operations](../internal/agent/browser_navigation.go) use
-`omarchy-launch-browser --new-window` and can supply a URL in the same
-action. The executor verifies the new window against the pre-launch
-Hyprland client list and remembers its address, class and process.
-`browser.navigate` and subsequent `open_url` requests use the selected
-browser's address bar. Navigation checks focus before entering the URL
-and pressing Return. Switching apps explicitly releases the window binding.
+Omadive normalizes equivalent browser requests before checking for repeats.
+The [browser launcher parser](../internal/agent/browser_routes.go) removes
+the stray `app` from `launch browser app https://mail.google.com` so the
+browser receives just the Gmail URL. If a later phrase supplies a
+destination, the executor can load it in the blank window it just
+opened. The live and completed utterance share the history of successful
+actions.
 
-During push-to-talk, [held input](../internal/input/held.go) uses Hyprland
-dispatch with explicit modifiers for application shortcuts and clicks.
-Desktop bindings resolve through Omarchy's local keybinding records.
-[Text entry](../internal/input/held_text.go) sends batches through a
-temporary Wayland keyboard map, leaving the clipboard intact. Conflicting
-global wheel shortcuts return an error.
+[Native navigation](../internal/agent/browser_navigation.go) can start the
+configured browser with `omarchy-launch-browser --new-window` and a URL.
+The executor checks the pre-launch Hyprland client list to identify the
+new window. It tracks window address, process and class separately from
+the selected tab. An explicit application switch releases the window
+selection. Tab shortcuts such as Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+1
+let the model change tabs, including after a failed lookup.
 
-### OpenAI control selection
+Chromium DevTools exposes target IDs and URLs. The
+[tab tracker](../internal/agent/browser_tabs.go) uses these to reuse
+the intended page and restore selection after a focus change. Where
+available, AT-SPI supplies tab identity inside the focused browser. With
+neither interface available, Omadive relies on the address bar, shortcuts
+and visual feedback. This fallback cannot reliably identify hidden tabs.
 
-The desktop `click` tool requires a label. The OpenAI browser tool can
-open a window, inspect the focused tab or navigate. It has no indexed
-click, indexed typing or JavaScript evaluation operations. The benchmark retains the
-coordinate schema to measure the underlying pointer path.
+### Control selection and feedback
 
-1. For an ordinary left click, look for an exact, unique control via
-   [Chromium DevTools](../internal/cdp/label.go) in the focused tab,
-   or via [AT-SPI](../internal/accessibility/click.go) in the active process
-   when the browser interface is unavailable. Recheck visibility, focus
-   and the target before activating it.
-2. For visual lookup, `grim` supplies a temporary JPEG up to 2560×1600 at
-   quality 94. [Local OCR](../internal/grounding/locate.go) searches inside
-   the active window. The high-resolution frame stays local. An isolated
-   visual check sends a 384×224 crop with marks around the candidate.
-   An unlabeled icon uses a separate `click_icon` proposal and the same
-   check. Unverified coordinates alone cannot authorize a click.
-3. [The executor](../internal/agent/target.go) rechecks the window,
-   monitor, target after hover and compositor cursor position. It defers
-   the companion animation until the hover check is complete. For an early
-   pointer click, Hyprland's
-   [`send_shortcut` dispatcher](https://wiki.hypr.land/configuring/core/dispatchers/)
-   delivers mouse button 272 with empty modifiers. This keeps the talk
-   shortcut from changing the click.
-4. A launch can take time to show its window. Retry only read-only
-   lookups that find no control. A failed lookup reports its error and
-   prevents typing into an unverified field. A corrected named target or
-   new navigation can restore focus. An uncertain activation rules out
-   another click until focus is re-established. After a successful click,
-   follow-up input planned in the same response is skipped. The next
-   response can inspect the result before acting.
+OpenAI can request a named control or describe an unlabeled target and
+propose its location. Bare coordinates cannot trigger a click. For a label, [the executor](../internal/agent/target.go)
+can use [Chromium DevTools](../internal/cdp/label.go) in the focused tab,
+[AT-SPI](../internal/accessibility/click.go) in the active process or
+[local text recognition](../internal/grounding/locate.go). Local lookup
+uses a high-resolution frame of the focused monitor, restricted to the
+active window when available. For unlabeled controls a separate OpenAI
+request checks a 384 × 224 crop with the candidate marked. The executor
+checks for movement after hover and reads back the cursor position before
+pressing. A rejected point never produces a click animation. The agent can also use keyboard shortcuts and DevTools actions.
+
+If a click fails, the executor requests a screen update and returns an
+error describing how to recover. If the click may have taken effect, the
+model is told to check before repeating it. A failure does not disable
+later shortcuts, typing or other clicks. The model can inspect the new
+screen and choose a different tab, target or action.
+
+The [direct timing log](../README.md#diagnosing-a-task) records the action, sanitized argument information,
+targeting method, timing, duplicate suppression and failure category.
+`early=true` identifies a live transcript response. The local IPC event
+stream carries human-readable transcripts, action summaries and replies,
+so it can contain more sensitive data than the timing log.
 
 ### Provider protocols
 
@@ -206,11 +197,10 @@ discards returned audio. The API may still generate audio.
 [`session.update` configuration](https://developers.openai.com/api/docs/guides/realtime-conversations).
 The driver resamples 16 kHz PCM to 24 kHz, selects text or audio output and
 adds JPEGs as image conversation items. It keeps the newest two images and
-deletes older image items. Push-to-talk can commit a manual turn and switch
-back to server voice activity detection for follow-ups. After a visual tool
-result, the responder requests a new response once it sends a fresh frame
-or reaches the static-screen timeout. The driver coordinates pending
-function outputs to avoid overlapping responses. On a voice interruption,
+deletes older image items. Server voice activity detection separates
+spoken requests. After a visual tool result, the responder requests a new
+response once it sends a fresh frame or reaches the static-screen timeout.
+The driver coordinates pending function outputs to avoid overlapping responses. On a voice interruption,
 the driver estimates how much audio was played using received sample counts
 and elapsed time. PipeWire buffering can make this estimate imprecise.
 
@@ -219,8 +209,9 @@ and elapsed time. PipeWire buffering can make this estimate imprecise.
 `provider = "openrouter"` selects the HTTP/2 and server-sent events path.
 `stt_provider = "local"` loads Parakeet. With `stt_provider = "deepgram"`,
 a separate WebSocket sends speech to Deepgram and receives partial and final
-transcripts. The optional `always_on` gate sends candidate transcripts to
-an OpenRouter decision model. It runs separately from direct streaming.
+transcripts. Listening starts automatically unless `always_on = false`.
+The listener feeds phrases to the task loop directly. There is no separate
+decision model to distinguish commands from background conversation.
 
 The daemon primes the static prompt prefix. Each model sticks to its first
 serving provider, recorded in `~/.local/state/omadive/providers.json`, unless
@@ -240,35 +231,30 @@ previous command results ────────┘                            
                       └──────────────────────────────────── Hands.Exec
 ```
 
-- **Speech.** The engine re-transcribes buffered audio every 250 ms during
-  push-to-talk, after the wake word or in an always-on phrase. A final
-  transcript can reuse the last partial.
-- **Request timing.** A session starts on a key press, a wake word or an
-  always-on phrase accepted by the gate. A model call starts when the last
-  two partials agree on more words, when the transcript becomes final or
-  when the screen responds. Local matches can handle the first clause of a
-  longer request while the user continues speaking.
-- **Overlap.** Up to two model calls can run concurrently. A larger stable
-  prefix can trigger a new call after 300 ms. A final transcript can
-  replace an older call immediately. The first call that writes a command
-  claims the session and cancels the others.
-- **History.** A per-request cache warmup runs for push-to-talk and the wake
-  word. History retains one screenshot and replaces older images with
-  placeholders. A response containing only `wait` stays out of the history.
+- **Speech.** Silero detects the start of speech. The local transcriber
+  requests a partial immediately, then periodically as speech continues.
+  A final transcript can reuse the last partial.
+- **Request timing.** Partial transcripts, final speech and screen changes
+  can trigger a model call. Local matches can handle the first clause of
+  a longer request while the user continues speaking.
+- **Overlap.** Up to two model calls can run concurrently. A final
+  transcript can replace an older call immediately. The first call that
+  writes a command claims the session and cancels the others.
+- **History.** The loop retains one screenshot and replaces older images
+  with placeholders. A response containing only `wait` stays out of history.
 - **Execution.** The model writes one command per line, such as
-  `click 640 312` or `open mail.google.com`. During speech the executor
-  defers potentially committing commands such as Return, Delete, window
-  close, shell execution and form submission. A `wait MS` command can
-  pause between commands for up to a second. A `done` response after the
-  final transcript ends the session.
+  `click 640 312` or `open mail.google.com`. Commands, including form
+  submission and shell execution, can take effect while the user speaks.
+  A `wait MS` command can pause between commands for up to a second.
+  A `done` response after the final transcript ends the task.
 - **Screen changes.** `screen.Watcher` samples every 500 ms and captures
   more frequently after actions until changes settle. It uses the same
-  thumbnail comparison and companion exclusion as direct streaming. The
-  physical mouse watch starts at the first OpenRouter live action.
+  thumbnail comparison and companion exclusion as direct streaming. When
+  enabled, physical mouse detection starts at the first live action.
 
 ## Processes
 
-Hyprland executes the short-lived CLI for push-to-talk and emergency stop.
+Hyprland executes the short-lived CLI for emergency stop.
 The CLI and the QML plugin both connect to the resident daemon over a Unix
 socket at `$XDG_RUNTIME_DIR/omadive/control.sock`. The bar, reply card,
 companion and glow consume [NDJSON events](PROTOCOL.md). Each subscriber
@@ -287,8 +273,7 @@ Hyprland 0.57 uses Lua dispatchers such as
 command and reads until EOF (one connection per request). `j/<cmd>` returns JSON.
 `eval <lua>` runs Lua (returns "ok"). Events arrive line by line on
 `.socket2.sock` as `EVENT>>DATA`. The global Lua table `o` (Omarchy helpers)
-provides `o.bind(keys, desc, cmd, opts)` and
-`o.bind_hold(keys, pressDesc, pressCmd, releaseDesc, releaseCmd)`.
+provides `o.bind(keys, desc, cmd, opts)`.
 
 ```go
 type Client struct{ /* socket paths */ }
@@ -406,27 +391,24 @@ access through `70-omadive-pointers.rules`. When a pointer cannot be read,
 the daemon also watches the cursor position. It ignores jumps that land near
 the center of the focused window or monitor, where Hyprland warps it.
 
-### internal/voice — microphone, wake word, push-to-talk, speech-to-text
+### internal/voice — microphone and speech recognition
 
 `pw-record` supplies 16 kHz mono float32 samples. Direct sessions set
-`NoLocalASR` and use a level meter, a rolling buffer and the optional local
-keyword spotter. `AudioTapWithPreRoll` delivers buffered samples before
-installing the live PCM16LE tap without a gap. The callback only queues
-audio. `AudioTap(nil)` detaches synchronously. Optional spoken replies
-play through `pw-play` at 24 kHz with interruptible, bounded buffering.
+`NoLocalASR` and use a level meter and PCM16LE tap. The callback only
+queues audio. `AudioTap(nil)` detaches synchronously. Optional spoken
+replies play through `pw-play` at 24 kHz with interruptible, bounded
+buffering.
 
 OpenRouter uses Silero voice activity detection and either NVIDIA Parakeet
-TDT through sherpa-onnx or Deepgram. After a wake word, local segmentation
-waits for about 500 ms of silence or the 12-second capture limit. The
-transcript drops the leading wake word.
+TDT through sherpa-onnx or Deepgram. The local detector segments phrases
+while listening is enabled. There is no keyword model or talk shortcut.
 
 ### internal/cdp — Chrome DevTools Protocol
 
 The browser tools use a WebSocket connection pool when Chromium exposes
 DevTools on `cdp_port`, default 9222. The daemon can activate tabs, query
 elements, navigate, evaluate JavaScript and send input. Without DevTools
-the agent can still use desktop shortcuts and mouse actions. The OpenAI
-desktop session exposes only the narrower operations described above.
+the agent can still use desktop shortcuts and mouse actions.
 
 ```go
 type Client struct{}
@@ -443,7 +425,8 @@ func (c *Client) Eval(ctx context.Context, id, js string) (string, error)  // JS
 func (c *Client) Elements(ctx context.Context, id string, limit int) ([]Element, error)
 func (c *Client) ClickElement(ctx context.Context, id string, elem int) error
 func (c *Client) TypeInto(ctx context.Context, id string, elem int, text string, submit bool) error
-func (c *Client) FindTab(ctx context.Context, host string) (*Tab, error)   // reuse an open tab for a site
+func (c *Client) FindTab(ctx context.Context, host string) (*Tab, error)
+func (c *Client) DestinationTab(ctx context.Context, target, previous string) (*Tab, bool, error) // tab, navigate, error
 type Tab struct { ID, Title, URL, WebSocketDebuggerURL string }
 type Element struct { Index int; Role, Name, Tag, Href string; X, Y, W, H float64 /*CSS px in viewport*/ }
 ```
@@ -493,14 +476,25 @@ The daemon registers binds through `eval` at runtime and on
 
 | Default | Action |
 |---|---|
-| `SUPER + ALT + SPACE` (hold) | push-to-talk |
-| `SUPER + CTRL + ESCAPE` | stop Omadive immediately |
+| `SUPER + CTRL + ESCAPE` | cancel work and pause listening |
 | `SUPER + ALT + J` | typed command bar |
 
-Edit these shortcuts in `config.toml`. Moving, clicking or scrolling the physical
-mouse or touchpad during drive mode also stops Omadive (`stop_on_mouse_move`).
+Edit these shortcuts in `config.toml`. Physical pointer interruption is
+optional and disabled by default.
 
 ## Verification
+
+Run the following offline tests from the checkout.
+
+```sh
+go test ./internal/agent ./internal/cdp ./internal/daemon ./internal/stream
+```
+
+Focused regressions include [single-destination browser launches](../internal/agent/browser_routes_test.go),
+[tab switching after failed clicks](../internal/agent/target_test.go),
+[immediate partial transcripts and retries](../internal/agent/speech_test.go)
+and [continuous listening, reconnects and paused typing](../internal/daemon/direct_test.go).
+The historical [OpenAI report](OPENAI-VERIFICATION.md) covers an earlier build.
 
 The [click sprint](../cmd/clickbench/README.md) runs the shared WebSocket
 drivers and executor against an isolated Chromium page. Local runs use the

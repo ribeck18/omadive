@@ -5,11 +5,11 @@ package waylandbench
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,7 +33,6 @@ type liveInput struct {
 
 type inboxSession struct {
 	events    chan stream.Event
-	started   chan struct{}
 	pcm       chan struct{}
 	finalized chan string
 	live      chan liveInput
@@ -43,14 +42,6 @@ type inboxSession struct {
 }
 
 func (s *inboxSession) Events() <-chan stream.Event { return s.events }
-func (s *inboxSession) StartTurn(context.Context) error {
-	close(s.started)
-	return nil
-}
-func (s *inboxSession) EndTurn(context.Context) error {
-	s.events <- stream.Event{Kind: stream.EventSpeechEnd, ID: "ptt", Turn: 1}
-	return nil
-}
 func (s *inboxSession) FinalizeSpeech(_ context.Context, id, _ string) error {
 	s.finalized <- id
 	return nil
@@ -70,23 +61,6 @@ func (s *inboxSession) RespondLive(ctx context.Context, req stream.LiveRequest) 
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// Check for the fixture's blue button below the text in the supplied crop.
-// This answer is deliberately stale in the Obscured case.
-func (*inboxSession) Preview(_ context.Context, req stream.PreviewRequest) (json.RawMessage, error) {
-	if req.Tool.Name != "verify" || !(strings.Contains(req.Text, "Compose") || strings.Contains(req.Text, "Rename")) {
-		return nil, fmt.Errorf("unexpected verification: %s", req.Text)
-	}
-	img, err := jpeg.Decode(bytes.NewReader(req.JPEG))
-	if err != nil {
-		return nil, err
-	}
-	center := img.Bounds().Max.Div(2)
-	if blue(img, center.X+8, center.Y+18) {
-		return json.RawMessage(`{"match":true}`), nil
-	}
-	return json.RawMessage(`{"match":false}`), nil
 }
 
 func blue(img image.Image, x, y int) bool {
@@ -142,7 +116,7 @@ func (*inboxSession) Close() error                                { return nil }
 
 func TestWaylandInbox(t *testing.T) {
 	benchmarkDuration(t)
-	for _, mode := range []string{"HeldPTT", "RenameNotebook", "TypedLabel", "Ambiguous", "Obscured"} {
+	for _, mode := range []string{"ContinuousSpeech", "TabRecovery", "RenameNotebook", "TypedLabel", "Ambiguous", "Obscured"} {
 		t.Run(mode, func(t *testing.T) { runInbox(t, mode) })
 	}
 }
@@ -170,13 +144,13 @@ type liveScript struct {
 
 func (s *liveScript) say(more string) {
 	s.words += more
-	s.events <- stream.Event{Kind: stream.EventLiveTranscript, Turn: 1, Text: s.words}
+	s.events <- stream.Event{Kind: stream.EventLiveTranscript, ID: "speech", Text: s.words}
 }
 
 func (s *liveScript) next() liveInput {
 	s.t.Helper()
 	in := inboxEvent(s.t, s.ctx, s.live, "live response request")
-	if in.Revision <= s.revision || in.Turn != 1 || in.Text != s.words || in.lastCall != s.lastID ||
+	if in.Revision <= s.revision || in.ID != "speech" || in.Text != s.words || in.lastCall != s.lastID ||
 		len(in.frame) == 0 || !strings.Contains(in.Focus, "chromium") {
 		s.t.Fatalf("unexpected live input %+v, last result %q (want %q, %q)", in.LiveRequest, in.lastCall, s.words, s.lastID)
 	}
@@ -184,19 +158,39 @@ func (s *liveScript) next() liveInput {
 	return in
 }
 
-func (s *liveScript) call(name, args string) {
+func (s *liveScript) try(name, args string) string {
 	s.t.Helper()
 	s.lastID = fmt.Sprintf("live-%d", s.revision)
 	s.events <- stream.Event{Kind: stream.EventToolCall, ID: s.lastID, Live: s.revision, Name: name, Args: []byte(args)}
 	s.events <- stream.Event{Kind: stream.EventTurnEnd, Live: s.revision}
-	if result := inboxEvent(s.t, s.ctx, s.result, name+" result"); strings.HasPrefix(result, "ERROR") {
+	return inboxEvent(s.t, s.ctx, s.result, name+" result")
+}
+
+func (s *liveScript) call(name, args string) {
+	s.t.Helper()
+	if result := s.try(name, args); strings.HasPrefix(result, "ERROR") {
 		s.t.Fatal(result)
 	}
 }
 
+// Send the shortcut to the isolated Sway seat. Omadive has no DevTools
+// handle and must observe the change on the private monitor.
+type tabKeyboard struct {
+	agent.Keyboard
+	ctx context.Context
+}
+
+func (k tabKeyboard) Combo(key string) error {
+	if key != "ctrl+tab" {
+		return fmt.Errorf("unexpected recovery key %q", key)
+	}
+	return exec.CommandContext(k.ctx, "wtype", "-M", "ctrl", "-k", "Tab", "-m", "ctrl").Run()
+}
+
 func runInbox(t *testing.T, mode string) {
 	notebook := mode == "RenameNotebook"
-	speech := mode == "HeldPTT" || notebook
+	recoverTab := mode == "TabRecovery"
+	speech := mode == "ContinuousSpeech" || notebook || recoverTab
 	path := "testdata/inbox.html"
 	if notebook {
 		path = "testdata/notebook.html"
@@ -210,20 +204,44 @@ func runInbox(t *testing.T, mode string) {
 		return err
 	}}
 	hands := fixture.hands()
-	if notebook {
+	if notebook || recoverTab {
 		// Sway's headless seat has no keyboard. Keep an idle virtual keyboard
 		// on it so Chromium binds wl_keyboard before the first text input.
 		display := "WAYLAND_DISPLAY=" + os.Getenv("WAYLAND_DISPLAY")
 		startPrivateProgram(t, os.Getenv("XDG_RUNTIME_DIR"), []string{display}, "wtype", "-s", "30000")
+	}
+	if notebook {
 		hands.TypeText = input.TypeText
 	}
-	if !speech {
+	if !speech || recoverTab {
 		if err := fixture.open(); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if recoverTab {
+		blank, err := browser.NewTab(ctx, "about:blank")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := browser.Activate(ctx, blank.ID); err != nil {
+			t.Fatal(err)
+		}
+		blankVisible := func() bool {
+			visible, err := browser.Eval(ctx, blank.ID, "document.visibilityState === 'visible'")
+			return err == nil && visible == "true"
+		}
+		waitFor(t, "competing tab", blankVisible)
+		hands.Keys = tabKeyboard{hands.Keys, ctx}
+		hands.FocusedWindow = func() (*hypr.Window, error) {
+			w, err := fixture.focus()
+			if blankVisible() {
+				w.Title = "about:blank"
+			}
+			return w, err
+		}
+	}
 	s := &inboxSession{
-		events: make(chan stream.Event, 8), started: make(chan struct{}), pcm: make(chan struct{}),
+		events: make(chan stream.Event, 8), pcm: make(chan struct{}),
 		finalized: make(chan string, 1), result: make(chan string, 1), live: make(chan liveInput, 1),
 	}
 	audio, text := make(chan agent.AudioChunk, 1), make(chan string, 1)
@@ -240,8 +258,18 @@ func runInbox(t *testing.T, mode string) {
 			shot, err := screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
 			// Replace the target after the OCR input has been captured.
 			if err == nil && mode == "Obscured" && !obscured {
+				original := capture.Latest()
 				_, err = browser.Eval(ctx, id, "obscureTarget()")
 				obscured = err == nil
+				// Exercise a new frame arriving during lookup even if local
+				// OCR would otherwise finish before the 5 FPS sampler.
+				for obscured && capture.Latest() == original {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
 			}
 			return shot, err
 		},
@@ -263,19 +291,18 @@ func runInbox(t *testing.T, mode string) {
 	defer func() { cancel(); <-done }()
 	waitFor(t, "initial provider frame", func() bool {
 		frame := s.frame.Load()
-		return frame != nil && (mode == "HeldPTT" || buttonPainted(*frame))
+		return frame != nil && (mode == "ContinuousSpeech" || buttonPainted(*frame) != recoverTab)
 	})
-	release := func() {
+	endSpeech := func() {
 		t.Helper()
-		audio <- agent.AudioChunk{End: true}
-		if got := inboxEvent(t, ctx, s.finalized, "speech handoff"); got != "ptt" {
+		s.events <- stream.Event{Kind: stream.EventSpeechEnd, ID: "speech"}
+		if got := inboxEvent(t, ctx, s.finalized, "speech handoff"); got != "speech" {
 			t.Errorf("handoff for unexpected speech ID %q", got)
 		}
 	}
 	var start time.Time
 	if speech {
-		audio <- agent.AudioChunk{Start: true}
-		inboxEvent(t, ctx, s.started, "PTT start")
+		s.events <- stream.Event{Kind: stream.EventSpeechStart, ID: "speech"}
 		model := liveScript{inboxSession: s, t: t, ctx: ctx}
 		start = time.Now()
 		if notebook {
@@ -291,28 +318,48 @@ func runInbox(t *testing.T, mode string) {
 				return err == nil && got == `[[["rename",true]],true,true,"Citrine"]`
 			}
 			waitFor(t, "trusted Rename click and title typed in focused editor", check)
-			t.Logf("request to completed title while PTT held %s", time.Since(start))
+			t.Logf("request to completed title during speech %s", time.Since(start))
 			model.next()
 			model.call("done", `{}`)
-			release()
+			endSpeech()
 			if !check() {
 				t.Fatal("unexpected input during speech handoff")
 			}
 			return
 		}
-		model.say("Open a new browser window")
-		model.next()
-		// Input and transcript continue while the first response is in flight.
-		audio <- agent.AudioChunk{PCM: make([]byte, 800)}
-		inboxEvent(t, ctx, s.pcm, "concurrent microphone packet")
-		model.say(" and go to my Gmail")
-		model.call("browser", `{"op":"new_window"}`)
-		if !fixture.newWindow.Load() || fixture.opened.Load() {
-			t.Fatal("expected only a new blank browser window")
+		if recoverTab {
+			model.say("Start composing an email in my open inbox")
+			model.next()
+			if result := model.try("click", `{"label":"Compose"}`); !strings.Contains(result, "ERROR") || !strings.Contains(result, "switch") {
+				t.Fatalf("expected a recoverable miss, got %q", result)
+			}
+			model.next()
+			// A failed label lookup used to be followed by an unchecked
+			// coordinate guess. Reject it without moving or pressing.
+			x, y, _ := pointer.CursorPos()
+			if result := model.try("click", `{"x":350,"y":620}`); !strings.HasPrefix(result, "ERROR") {
+				t.Fatalf("accepted an unverified point: %s", result)
+			}
+			if nx, ny, _ := pointer.CursorPos(); nx != x || ny != y {
+				t.Fatalf("moved cursor on rejected click: %v,%v to %v,%v", x, y, nx, ny)
+			}
+			model.next()
+			model.call("key", `{"combo":"ctrl+tab"}`)
+		} else {
+			model.say("Open a new browser window")
+			model.next()
+			// Input and transcript continue while the first response is in flight.
+			audio <- agent.AudioChunk{PCM: make([]byte, 800)}
+			inboxEvent(t, ctx, s.pcm, "concurrent microphone packet")
+			model.say(" and go to my Gmail")
+			model.call("browser", `{"op":"new_window"}`)
+			if !fixture.newWindow.Load() || fixture.opened.Load() {
+				t.Fatal("expected only a new blank browser window")
+			}
+			model.next()
+			model.say(" and start composing an email")
+			model.call("browser", `{"op":"navigate","url":"https://mail.google.com/"}`)
 		}
-		model.next()
-		model.say(" and start composing an email")
-		model.call("browser", `{"op":"navigate","url":"https://mail.google.com/"}`)
 		if in := model.next(); !fixture.opened.Load() || !buttonPainted(in.frame) || !strings.Contains(in.Focus, "Inbox") {
 			t.Fatal("model did not receive painted inbox before next inference")
 		}
@@ -357,9 +404,14 @@ func runInbox(t *testing.T, mode string) {
 		t.Fatalf("no click before end of turn: %v", err)
 	}
 	assertDraft()
+	if recoverTab {
+		if tabs, err := browser.Tabs(ctx); err != nil || len(tabs) != 2 {
+			t.Fatalf("expected two tabs after recovery, got %d: %v", len(tabs), err)
+		}
+	}
 	t.Logf("request to visible draft %s", time.Since(start))
 	if speech {
-		release()
+		endSpeech()
 		assertDraft()
 	}
 }

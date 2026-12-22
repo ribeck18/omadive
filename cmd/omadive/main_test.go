@@ -64,7 +64,7 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 			cfg.APIKey = "old-router-key"
 			cfg.STTProvider = "deepgram"
 			cfg.VoiceReply = true
-			in := bufio.NewReader(strings.NewReader(name + "\nnew-key\nN\n"))
+			in := bufio.NewReader(strings.NewReader(name + "\nnew-key\n"))
 			checked := false
 			err := setupProvider(in, &cfg, func(ctx context.Context, provider string, sc stream.SessionConfig) error {
 				checked = true
@@ -82,14 +82,14 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 			if !checked || cfg.ResolveProviderKey() != "new-key" || cfg.APIKey != "old-router-key" || cfg.DeepgramAPIKey != "" {
 				t.Fatal("selected key not verified and isolated")
 			}
-			if err := modelsForSetup(cfg, in); err != nil {
+			if err := speechModels(cfg, true); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Stat(cfg.ModelsDir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("unexpected local model installation")
 			}
 			if needsSetup(cfg) {
-				t.Fatal("push-to-talk required local models")
+				t.Fatal("direct listening required local models")
 			}
 		})
 	}
@@ -134,7 +134,7 @@ func TestSetupReportsMissingCompositor(t *testing.T) {
 	}
 }
 
-func TestProviderSwitchKeepsSettingsAndRequiresFreshLiveOptIn(t *testing.T) {
+func TestProviderSwitchKeepsListeningSettings(t *testing.T) {
 	isolateCLI(t)
 	cfg := config.Default()
 	cfg.Provider = "openai"
@@ -151,14 +151,43 @@ func TestProviderSwitchKeepsSettingsAndRequiresFreshLiveOptIn(t *testing.T) {
 	}
 	before, err := config.Load()
 	if err != nil || !before.AlwaysLive {
-		t.Fatalf("same provider lost opt-in: %v", err)
+		t.Fatalf("same provider lost listening setting: %v", err)
 	}
 	if err := provider([]string{"Gemini"}); err != nil {
 		t.Fatal(err)
 	}
 	after, err := config.Load()
-	if err != nil || after.Provider != "gemini" || after.AlwaysLive || after.Palette != "ember" {
+	if err != nil || after.Provider != "gemini" || !after.AlwaysLive || after.Palette != "ember" {
 		t.Fatalf("unexpected provider change: %v", err)
+	}
+}
+
+func TestListeningHint(t *testing.T) {
+	for _, provider := range config.Providers {
+		c := config.Default()
+		c.Provider = provider
+		mode := listeningHint(c)
+		if !strings.Contains(mode, "continuously") || !strings.Contains(mode, "omadive stop") || !strings.Contains(strings.ToLower(mode), provider) {
+			t.Fatalf("missing listening notice for %s: %s", provider, mode)
+		}
+		if c.Direct() {
+			if !strings.Contains(mode, "microphone audio and screen") {
+				t.Fatal(mode)
+			}
+			c.AlwaysLive = false
+		} else {
+			if strings.Contains(mode, "microphone audio") {
+				t.Fatal(mode)
+			}
+			c.STTProvider = "deepgram"
+			if !strings.Contains(listeningHint(c), "Deepgram receives microphone audio") {
+				t.Fatal(listeningHint(c))
+			}
+			c.AlwaysOn = false
+		}
+		if !strings.Contains(listeningHint(c), "paused") || !strings.Contains(listeningHint(c), "omadive live on") {
+			t.Fatal(listeningHint(c))
+		}
 	}
 }
 
@@ -167,14 +196,14 @@ func TestLiveIPC(t *testing.T) {
 	got := make(chan ipc.Request, 1)
 	s, err := ipc.Listen(ipc.SocketPath(), func(r ipc.Request) ipc.Reply {
 		got <- r
-		return ipc.Reply{OK: true, Wake: r.Enabled}
+		return ipc.Reply{OK: true, Enabled: r.Enabled}
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	for _, args := range [][]string{nil, {"on"}, {"off"}} {
-		if err := toggle("live", "live", args); err != nil {
+		if err := live(args); err != nil {
 			t.Fatal(err)
 		}
 		r := <-got
@@ -182,7 +211,7 @@ func TestLiveIPC(t *testing.T) {
 			t.Fatalf("wrong live command for %v", args)
 		}
 	}
-	if err := toggle("live", "live", []string{"oops"}); err == nil || len(got) != 0 {
+	if err := live([]string{"oops"}); err == nil || len(got) != 0 {
 		t.Fatal("invalid live option reached daemon")
 	}
 }

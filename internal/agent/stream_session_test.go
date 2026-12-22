@@ -59,8 +59,6 @@ func (r *streamRig) Frames() <-chan *screen.Shot                 { return r.fram
 func (r *streamRig) Kick()                                       { r.kicks.Add(1) }
 func (r *streamRig) Events() <-chan stream.Event                 { return r.events }
 func (r *streamRig) write(w string) error                        { r.writes <- w; return nil }
-func (r *streamRig) StartTurn(context.Context) error             { return r.write("start") }
-func (r *streamRig) EndTurn(context.Context) error               { return r.write("end") }
 func (r *streamRig) SendAudio(_ context.Context, b []byte) error { return r.write("pcm " + string(b)) }
 func (r *streamRig) SendText(_ context.Context, s string) error  { return r.write("text " + s) }
 func (r *streamRig) SendFrame(_ context.Context, b []byte) error {
@@ -309,12 +307,13 @@ func TestStreamSessionAuthorization(t *testing.T) {
 	key := func(id string) { r.events <- call(id, "key", `{"combo":"Return"}`) }
 	key("unsolicited")
 	r.expect(t, "unsolicited true ERROR")
-	r.audio <- AudioChunk{Start: true, PCM: []byte("voice")}
-	r.expect(t, "start", "pcm voice")
-	key("held")
-	r.expect(t, "held true ERROR")
-	r.audio <- AudioChunk{End: true}
-	r.expect(t, "end")
+	r.audio <- AudioChunk{PCM: []byte("voice")}
+	r.expect(t, "pcm voice")
+	r.events <- stream.Event{Kind: stream.EventSpeechStart}
+	r.events <- stream.Event{Kind: stream.EventTranscript, Text: "Press Return"}
+	key("while-talking")
+	r.expect(t, "while-talking true ok")
+	r.events <- stream.Event{Kind: stream.EventSpeechEnd}
 	key("allowed")
 	r.expect(t, "allowed true ok")
 
@@ -324,7 +323,7 @@ func TestStreamSessionAuthorization(t *testing.T) {
 	r.events <- stream.Event{Kind: stream.EventTranscript, Text: "press"}
 	key("early")
 	r.events <- call("premature", "done", `{"say":"OK"}`)
-	r.expect(t, "early true ERROR", "premature true ERROR")
+	r.expect(t, "early true ok", "premature true ok")
 	r.events <- stream.Event{Kind: stream.EventSpeechEnd}
 	key("after")
 	r.expect(t, "after true ok")
@@ -337,7 +336,7 @@ func TestStreamSessionAuthorization(t *testing.T) {
 	r.events <- stream.Event{Kind: stream.EventTranscript, ID: "speech", Final: true, Text: "press Return"}
 	key("late")
 	r.expect(t, "late true ERROR")
-	if len(r.keys.log) != 3 {
+	if len(r.keys.log) != 5 {
 		t.Fatal(r.keys.log)
 	}
 }
@@ -469,5 +468,119 @@ func TestStreamSessionTransportFailureInterruptsAction(t *testing.T) {
 	r.audio <- AudioChunk{PCM: []byte("audio")}
 	if got := streamRead(t, done); !errors.Is(got, want) {
 		t.Fatal(got)
+	}
+}
+
+func TestFailedBatchCannotDeclareSuccess(t *testing.T) {
+	for _, terminal := range []stream.Event{call("finish", "done", `{}`), call("finish", "reply", `{"text":"Done"}`)} {
+		t.Run(terminal.Name, func(t *testing.T) {
+			r := newStreamRig()
+			r.s.Session = explicitRig{r}
+			r.s.GroundClicks = true
+			r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				return nil, errTargetChanged
+			}
+			ended := make(chan string, 3)
+			r.s.OnEvent = func(e Event) {
+				if e.Kind == "done" || e.Kind == "reply" {
+					ended <- e.Kind
+				}
+			}
+			r.run(t, true)
+			miss := call("miss", "click", `{"label":"Compose"}`)
+			miss.MoreInBatch = true
+			r.events <- miss
+			r.events <- terminal
+			r.events <- stream.Event{Kind: stream.EventTurnEnd}
+			r.expect(t, "miss true ERROR", "finish true ERROR")
+			fresh := *r.Latest()
+			fresh.JPEG, fresh.TakenAt = []byte("changed"), time.Now()
+			r.frames <- &fresh
+			r.expect(t, "frame changed", "continue")
+			if len(ended) != 0 {
+				t.Fatal("announced completion despite failed click")
+			}
+			tab := call("switch", "key", `{"combo":"ctrl+tab"}`)
+			tab.MoreInBatch = true
+			r.events <- tab
+			r.events <- call("ok", "done", `{}`)
+			r.expect(t, "switch true ok", "ok true ok")
+			if streamRead(t, ended) != "done" || !slices.Equal(r.keys.log, []string{"combo ctrl+tab"}) {
+				t.Fatal("expected recovery then completion", r.keys.log)
+			}
+		})
+	}
+}
+
+func TestContinuousSpeechRecoversWhenClickAndDoneAreBatched(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newSpeechRig()
+		r.run(t, false)
+		r.events <- stream.Event{Kind: stream.EventSpeechStart, ID: "a"}
+		r.events <- stream.Event{Kind: stream.EventLiveTranscript, ID: "a", Text: "switch to my inbox"}
+		req := r.expectRequest(t, "switch to my inbox")
+		r.respond(req, call("miss", "click", `{}`), call("abort", "done", `{}`))
+		r.expect(t, "miss true ERROR", "abort true ERROR")
+		next := r.expectRequest(t, "switch to my inbox")
+		r.respond(next, call("switch", "key", `{"combo":"ctrl+1"}`), call("yield", "done", `{}`))
+		r.expect(t, "switch true ok", "yield true ok")
+		if !slices.Equal(r.keys.log, []string{"combo ctrl+1"}) {
+			t.Fatal(r.keys.log)
+		}
+	})
+}
+
+func TestActionDiagnosticsRedactArguments(t *testing.T) {
+	const secret = "sensitive"
+	for _, a := range []Action{
+		{Op: "type", Text: secret}, {Op: "browser_type", Text: secret}, {Op: "launch", App: secret},
+		{Op: "click", Label: secret}, {Op: "shell", Command: secret}, {Op: "key", Keys: secret},
+		{Op: "open_url", URL: "https://sensitive.example/path?q=sensitive"},
+	} {
+		if args := actionArguments(a); args == "" || strings.Contains(args, secret) {
+			t.Fatalf("%s: %s", a.Op, args)
+		}
+	}
+	if failureReason(fmt.Errorf("could not find %s: %w", secret, errTargetChanged)) != "target-changed" || strings.Contains(failureReason(errors.New(secret)), secret) {
+		t.Fatal("error metadata should never include raw text")
+	}
+}
+
+func TestFailedTargetGetsOneRecheckBeforeGivingUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newStreamRig()
+		r.s.Session = explicitRig{r}
+		r.s.GroundClicks = true
+		r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			return nil, errTargetChanged
+		}
+		r.run(t, true)
+		r.events <- call("miss", "click", `{"label":"Compose"}`)
+		r.expect(t, "miss true ERROR", "continue")
+		r.events <- call("quit", "done", `{}`)
+		r.expect(t, "quit true ERROR", "continue")
+		r.events <- call("ask", "reply", `{"text":"Which account?"}`)
+		r.expect(t, "ask true ok")
+		synctest.Wait()
+		if len(r.writes) != 0 || len(r.keys.log) != 0 {
+			t.Fatal("retried the click or entered a recovery loop")
+		}
+	})
+}
+
+func TestUntaggedStopIsOnlyFinalAtSpeechEnd(t *testing.T) {
+	r := newStreamRig()
+	_, done := r.run(t, false)
+	r.events <- stream.Event{Kind: stream.EventSpeechStart}
+	r.events <- stream.Event{Kind: stream.EventTranscript, Text: "Stop"}
+	r.events <- stream.Event{Kind: stream.EventTranscript, Text: " the music"}
+	r.events <- stream.Event{Kind: stream.EventSpeechEnd}
+	r.events <- call("music", "key", `{"combo":"space"}`)
+	r.expect(t, "music true ok")
+	r.events <- stream.Event{Kind: stream.EventSpeechStart}
+	r.events <- stream.Event{Kind: stream.EventTranscript, Text: "Stop"}
+	r.events <- stream.Event{Kind: stream.EventSpeechEnd}
+	if err := streamRead(t, done); !errors.Is(err, ErrVoiceStop) {
+		t.Fatal(err)
 	}
 }

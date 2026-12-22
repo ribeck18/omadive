@@ -7,6 +7,7 @@ import (
 	"errors"
 	"image"
 	"image/jpeg"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ribeck18/omadive/internal/grounding"
 	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
 )
@@ -36,74 +38,115 @@ func TestNamedClickAlwaysDropsCoordinates(t *testing.T) {
 	}
 }
 
-func TestEarlyClickWaitsForLaunchedWindow(t *testing.T) {
-	for _, tc := range []struct {
-		action       Action
-		title, label string
-	}{
-		{Action{Op: "open_url", URL: "mail.google.com"}, "Inbox - Gmail", "Compose"},
-		{Action{Op: "open_url", URL: "github.com"}, "Settings - GitHub", "Settings"},
-		{Action{Op: "launch", App: "Files"}, "Home - Files", "Downloads"},
-	} {
-		t.Run(tc.title, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				r := newStreamRig()
-				start := time.Now()
-				r.s.FocusedWindow = func() (*hypr.Window, error) {
-					w := &hypr.Window{Address: "same", Class: "chromium", Title: "Previously open tab", Size: [2]int{2560, 1440}}
-					if time.Since(start) >= 3*time.Second {
-						w.Title = tc.title
-					}
-					return w, nil
+func TestClickMissReturnsWithoutPolling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newStreamRig()
+		w := hypr.Window{Address: "term", Class: "terminal", Title: "Previous window", Size: [2]int{2560, 1440}}
+		r.s.FocusedWindow = func() (*hypr.Window, error) { return &w, nil }
+		var captures int
+		r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			captures++
+			return nil, grounding.ErrNotFound
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		origin := w
+		d.updateFocus(Action{Op: "open_url", URL: "mail.google.com"}, &origin)
+		run := streamRun{StreamSession: &r.s}
+		for i, title := range []string{"Previous window", "Inbox - Gmail", "Inbox - Gmail"} {
+			if i == 1 {
+				w.Address, w.Class, w.Title = "browser", "chromium", title
+			}
+			if i == 2 {
+				// Reusing the focused tab must still attempt a fresh lookup.
+				origin = w
+				d.updateFocus(Action{Op: "browser_navigate", URL: "mail.google.com"}, &origin)
+			}
+			start := time.Now()
+			job := &streamJob{ctx: d.ctx, request: d, early: true, action: Action{Op: "click", Label: "Compose", Count: 1}}
+			_, err := run.groundedClick(job)
+			if !errors.Is(err, grounding.ErrNotFound) || !strings.Contains(err.Error(), "switch") || time.Since(start) > 0 || captures != i {
+				t.Fatalf("%s: %v, elapsed %s, %d captures", title, err, time.Since(start), captures)
+			}
+		}
+	})
+}
+
+type explicitClickRig struct{ iconCheckRig }
+
+func (r explicitClickRig) Continue(context.Context) error { return r.write("continue") }
+
+func verifiedIconRig(t *testing.T, r *streamRig) iconCheckRig {
+	t.Helper()
+	shot := *r.Latest()
+	shot.Width, shot.Height = 320, 180
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, image.NewGray(image.Rect(0, 0, shot.Width, shot.Height)), nil); err != nil {
+		t.Fatal(err)
+	}
+	shot.JPEG = b.Bytes()
+	r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return &shot, nil }
+	return iconCheckRig{r, `{"match":true}`}
+}
+
+func TestFailedClickAllowsTabSwitchAndRecovery(t *testing.T) {
+	for _, combo := range []string{"ctrl+tab", "ctrl+shift+tab", "ctrl+1"} {
+		t.Run(combo, func(t *testing.T) {
+			r := newStreamRig()
+			r.s.GroundClicks = true
+			r.s.Session = verifiedIconRig(t, r)
+			capture := r.s.CaptureLabel
+			first := true
+			r.s.CaptureLabel = func(ctx context.Context, m hypr.Monitor) (*screen.Shot, error) {
+				if first {
+					first = false
+					return nil, grounding.ErrNotFound
 				}
-				lookup := errors.New("reached intended window")
-				r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
-					if time.Since(start) < 3*time.Second {
-						t.Fatal("looked for a control in the previous window")
-					}
-					return nil, lookup
-				}
-				request := newDesktopRequest(t.Context())
-				defer request.cancel()
-				request.lastVisual = start
-				origin, _ := r.s.FocusedWindow()
-				request.updateFocus(tc.action, origin)
-				run := streamRun{StreamSession: &r.s}
-				job := &streamJob{ctx: request.ctx, request: request, early: true, action: Action{Op: "click", Label: tc.label, Count: 1}}
-				if _, err := run.groundedClick(job); !errors.Is(err, lookup) {
-					t.Fatalf("gave up after %s: %v", time.Since(start), err)
-				}
-				// A final handoff must not be held up by the extended
-				// grace period when the new page never appeared.
-				request.handoffPending.Store(true)
-				request.lastVisual = time.Now().Add(-3 * time.Second)
-				r.s.FocusedWindow = func() (*hypr.Window, error) {
-					return origin, nil
-				}
-				start = time.Now()
-				if _, err := run.groundedClick(job); !errors.Is(err, grounding.ErrNotFound) || time.Since(start) > 0 {
-					t.Fatalf("delayed final response by %s: %v", time.Since(start), err)
-				}
-			})
+				return capture(ctx, m)
+			}
+			r.s.Hands.TypeText = func(_ context.Context, text string) error { return r.write("typed " + text) }
+			r.run(t, true)
+			r.events <- call("miss", "click", `{"label":"Compose"}`)
+			if got := streamRead(t, r.writes); !strings.Contains(got, "ERROR") || !strings.Contains(got, "shortcut") {
+				t.Fatal(got)
+			}
+			r.events <- call("switch", "key", `{"combo":"`+combo+`"}`)
+			r.expect(t, "switch true ok")
+			// A missed label must never turn a bare coordinate into a press.
+			r.events <- call("guess", "click", clickArgs)
+			r.expect(t, "guess false ERROR")
+			r.events <- call("select", "click_icon", `{"target":"pencil","x":500,"y":500}`)
+			r.expect(t, "select true click dispatched")
+			r.events <- call("write", "type", `{"text":"draft"}`)
+			r.expect(t, "typed draft", "write true ok")
+			if !slices.Equal(r.keys.log, []string{"combo " + combo, "click1"}) {
+				t.Fatal(r.keys.log)
+			}
 		})
 	}
 }
 
-func TestMissPreventsFurtherInputAcrossBatches(t *testing.T) {
+type uncertainClickKeys struct{ fakeKeys }
+
+func (k *uncertainClickKeys) Click(b input.Button, n int) error {
+	k.fakeKeys.Click(b, n)
+	return errors.New("lost acknowledgement")
+}
+
+func TestUncertainClickDoesNotRetryOrBlockTabRecovery(t *testing.T) {
 	r := newStreamRig()
-	r.s.GroundClicks = true
-	r.s.Hands.TypeText = func(context.Context, string) error { t.Error("typed into wrong field"); return nil }
+	keys := &uncertainClickKeys{}
+	r.s.Hands.Keys, r.s.GroundClicks = keys, true
+	r.s.Session = verifiedIconRig(t, r)
 	r.run(t, true)
-	r.events <- call("wrong", "click", clickArgs)
-	r.expect(t, "wrong false ERROR")
-	r.events <- call("again", "click_icon", `{"target":"pen","x":300,"y":400}`)
-	r.events <- call("type", "type", `{"text":"private"}`)
-	r.expect(t, "again false ERROR", "type false ERROR")
-	if len(r.keys.log) > 0 {
-		t.Fatal(r.keys.log)
+	r.events <- call("click", "click_icon", `{"target":"pencil","x":500,"y":500}`)
+	if got := streamRead(t, r.writes); !strings.Contains(got, "may have taken effect") {
+		t.Fatal(got)
 	}
-	if x, y, _ := r.ptr.CursorPos(); x != 0 || y != 0 {
-		t.Fatal("hovered an unverified point")
+	r.events <- call("recover", "key", `{"combo":"ctrl+tab"}`)
+	r.expect(t, "recover true ok")
+	if !slices.Equal(keys.log, []string{"click1", "combo ctrl+tab"}) {
+		t.Fatal(keys.log)
 	}
 }
 
@@ -184,7 +227,7 @@ func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
 			r.events <- call("i", "click_icon", `{"target":"pencil","x":500,"y":500}`)
 			result := streamRead(t, r.writes)
 			if mode == "verified" {
-				if !strings.Contains(result, "verified click dispatched") || len(r.keys.log) != 1 {
+				if !strings.Contains(result, "click dispatched") || len(r.keys.log) != 1 {
 					t.Fatal(result, r.keys.log)
 				}
 				return
@@ -196,79 +239,61 @@ func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
 	}
 }
 
-type hotkeyPointer struct {
-	fakePointer
-	clicks int
-	err    error
-}
-
-func (p *hotkeyPointer) ClickUnmodified() error {
-	p.clicks++
-	return p.err
-}
-
-func TestClickWhileHoldingPushToTalk(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		r := newStreamRig()
-		p := &hotkeyPointer{}
-		if fail {
-			p.err = errors.New("uncertain dispatch")
-		}
-		r.s.Hands.Pointer = p
-		x, y := 120.0, 200.0
-		a := Action{Op: "click", Label: "Compose", X: &x, Y: &y, Count: 1, unmodified: true}
-		_, err := r.s.Hands.exec(t.Context(), a, r.Latest(), func() error {
-			if p.clicks != 0 {
-				t.Error("clicked before checking hover")
-			}
-			return nil
-		})
-		if err != p.err || p.clicks != 1 || len(r.keys.log) != 0 {
-			t.Errorf("wanted one unmodified click, got %d, other inputs %v, err %v", p.clicks, r.keys.log, err)
-		}
-	}
-}
-
 func TestDifferentPageIsNotDuplicateLaunch(t *testing.T) {
-	d := desktopRequest{progress: []Action{{Op: "open_url", URL: "mail.google.com"}}}
+	d := desktopRequest{}
+	d.recordAction(Action{Op: "open_url", URL: "mail.google.com"})
 	if d.alreadyPerformed(Action{Op: "open_url", URL: "https://mail.google.com/mail/u/2/#inbox/messageID"}) {
 		t.Fatal("suppressed deep link")
 	}
 }
 
-type explicitClickRig struct{ iconCheckRig }
-
-func (r explicitClickRig) Continue(context.Context) error { return r.write("continue") }
-
-func TestOpenAIDefersKeystrokesPlannedBeforeClick(t *testing.T) {
+func TestOpenAIClickThenTypeInOneBatch(t *testing.T) {
 	r := newStreamRig()
 	r.s.GroundClicks = true
-	r.s.Session = explicitClickRig{iconCheckRig{r, `{"match":true}`}}
+	r.s.Session = explicitClickRig{verifiedIconRig(t, r)}
 	r.s.Hands.TypeText = func(_ context.Context, text string) error {
 		return r.write("typed " + text)
 	}
-	shot := *r.Latest()
-	shot.Width, shot.Height = 320, 180
-	var b bytes.Buffer
-	if err := jpeg.Encode(&b, image.NewGray(image.Rect(0, 0, shot.Width, shot.Height)), nil); err != nil {
-		t.Fatal(err)
-	}
-	shot.JPEG = b.Bytes()
-	r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return &shot, nil }
 	r.run(t, true)
 	first := call("edit", "click_icon", `{"target":"pencil","x":500,"y":500}`)
 	first.MoreInBatch = true
 	r.events <- first
-	r.events <- call("stale", "type", `{"text":"wrong focus"}`)
-	if result := streamRead(t, r.writes); !strings.Contains(result, "verified click dispatched") {
-		t.Fatal(result)
-	}
-	r.expect(t, "stale true ERROR")
+	r.expect(t, "edit true click dispatched")
+	r.events <- call("type", "type", `{"text":"draft"}`)
+	r.expect(t, "typed draft", "type true ok")
 	fresh := *r.Latest()
 	fresh.TakenAt, fresh.JPEG = time.Now(), []byte("B")
 	r.frames <- &fresh
 	r.expect(t, "frame B", "continue")
-	// The next response, made with the updated screen, can still type.
-	r.events <- call("fresh", "type", `{"text":"correct focus"}`)
-	r.expect(t, "typed correct focus", "fresh true ok")
+}
+
+func TestUnverifiedPointAndDependentTypingNeverReachDesktop(t *testing.T) {
+	r := newStreamRig()
+	r.s.GroundClicks = true
+	r.s.Hands.TypeText = func(context.Context, string) error { return r.write("unexpected typing") }
+	r.s.OnEvent = func(e Event) {
+		if e.Kind == "action" && e.Op == "click" {
+			t.Error("announced a rejected click to the overlay")
+		}
+	}
+	r.run(t, true)
+	point := call("miss", "click", clickArgs)
+	point.MoreInBatch = true
+	r.events <- point
+	r.events <- call("dependent", "type", `{"text":"wrong field"}`)
+	r.expect(t, "miss true ERROR", "dependent false ERROR")
+	if x, y, _ := r.ptr.CursorPos(); x != 0 || y != 0 || len(r.keys.log) != 0 {
+		t.Fatalf("moved to %v,%v with %v", x, y, r.keys.log)
+	}
+}
+
+func TestCoordinateProviderChecksActualCursorBeforePress(t *testing.T) {
+	r := newStreamRig()
+	r.s.Hands.Pointer = &missPointer{}
+	r.run(t, true)
+	r.events <- call("point", "click", clickArgs)
+	r.expect(t, "point false ERROR")
+	if len(r.keys.log) != 0 {
+		t.Fatal(r.keys.log)
+	}
 }

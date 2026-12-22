@@ -12,7 +12,9 @@
 
 ---
 
-Hold `Super + Alt + Space` and ask Omadive to do something on your desktop. Press `Super + Alt + J` to type instead. **Move the mouse or press `Super + Ctrl + Escape` to take back control.**
+Start Omadive and speak normally. It listens between tasks and can act as you talk. Choose OpenAI for the streaming transcript workflow described below. Press `Super + Alt + J` to type, or **`Super + Ctrl + Escape` to cancel work and pause listening**. Resume with `omadive live on`.
+
+**Before starting or upgrading**, check [what leaves your computer](#what-leaves-your-computer). Listening starts automatically by default, including on existing installations without an explicit pause setting. Gemini and OpenAI receive continuous microphone audio and screen updates. Background conversations can trigger desktop actions.
 
 Omadive reads your current Hyprland keybindings and the `omarchy commands` catalog. It can launch apps, use shortcuts, type, click, drag, scroll, run shell commands and control Chromium through DevTools. The Omarchy bar shows the connection, transcript and reply. A floating companion becomes a pointer while Omadive drives.
 
@@ -38,7 +40,7 @@ Choose a provider in setup. A new configuration defaults to Gemini. **Existing c
 
 OpenAI [has scheduled `gpt-realtime` for shutdown on January 20, 2027](https://developers.openai.com/api/docs/deprecations). To select its recommended replacement, set `openai_model = "gpt-realtime-2.1"` in the config and run setup to check access.
 
-Direct setup validates the key, model and tools with a WebSocket handshake. A separate screen check captures a frame locally and discards it. Push-to-talk works without speech model downloads. The optional keyword model (about 5 MB) provides local wake and stop detection. Install it later with `omadive models download` and restart. OpenRouter with local transcription needs the larger Parakeet download.
+Direct setup validates the key, model and tools with a WebSocket handshake. A separate screen check captures a frame locally and discards it. Direct sessions need no local speech models. OpenRouter uses a local speech detector and, for local transcription, Parakeet.
 
 Omadive checks the provider's environment variable first, then the Secret Service keyring, then `~/.config/omadive/config.toml`. Setup uses `secret-tool` when available. If keyring storage fails, it saves the key in the settings file with owner-only permissions. A shell-only environment variable must be visible to the process that starts the daemon.
 
@@ -46,42 +48,41 @@ If setup reports inaccessible `/dev/uinput` or physical pointers after package i
 
 ## Talking while Omadive works
 
-With OpenAI selected, hold your talk shortcut and say “Open a new browser and go to my Gmail and start composing an email.” Keep talking normally. **You can leave always-live off.** While you speak, the same model sees your evolving instruction, desktop images, focused window, live Omarchy shortcuts and previous actions. It can issue several actions in order and use the updated screen to decide what comes next. Releasing the key gives it the full audio to finish any remaining work. This also works with voice activation.
+Try “Open a new browser window and go to Gmail and start composing an email.” With OpenAI, the first partial transcript becomes eligible for action as soon as a screen image is available. As you continue, the model sees the latest words, focused window, shortcuts, desktop images and results of earlier actions. Speech detection tells it when to finish the request. A short instruction, slow response or transcription outage can still delay the first action until after you finish speaking.
 
-**Actions can take effect before you finish speaking.** This includes typing, submitting forms, sending messages and running shell commands. To stop, use the emergency shortcut or `omadive stop`. A correction cannot undo a completed action. A very short command, connection delay or a live transcription outage can still mean the first action happens after release.
+**Actions can take effect without confirmation**, including typing, submitting forms, sending messages and running shell commands. A correction can change subsequent actions but cannot undo completed work. Use `omadive stop` for immediate cancellation and pause.
 
-New browser windows use the configured Omarchy browser. Further URL requests stay in the selected window. If “my email” means a particular service, name it or add an optional preference in `~/.config/omadive/config.toml` and run `omadive config-reload`. For example, `desktop_context = "I use Gmail for webmail."` This text goes to the direct provider. Keep credentials out of it.
+New browser windows use the configured Omarchy browser. Omadive can reuse a matching tab, track a selection and change tabs to recover from a failed click. DevTools offers the most precise tab control. Without it, support depends on what the browser exposes through accessibility. Keyboard navigation still works when neither interface can identify background tabs.
 
-For a button or field, use its visible label. Omadive looks for one enabled control in the focused Chromium tab or the app's accessibility interface. When those are unavailable, it reads the focused window locally and asks OpenAI to verify a close-up of the candidate. An ambiguous, obscured or unverified target can stop the request. Bring the intended window forward and clarify the target. The package includes `grim`, `tesseract` and `tesseract-data-eng` for this fallback. `python-dbus` enables the optional accessibility path when the app exposes it.
+To define a preferred service, add `desktop_context = "I use Gmail for webmail."` to `~/.config/omadive/config.toml` and run `omadive config-reload`. Direct providers receive this text. Keep credentials out of it.
 
-After rebuilding in a checkout, run `./bin/omadive start` to use the new binary with your saved settings. If the previous daemon is running, quit it first with `./bin/omadive quit`. Run `./bin/omadive watch` to see transcripts and actions. See the [OpenAI verification report](docs/OPENAI-VERIFICATION.md) for measured timings and limits.
+For a button or field, use its visible label. Omadive can look up controls through Chromium DevTools, the app's accessibility interface or local text recognition. On OpenAI, unlabeled controls require a description and a visual check of the proposed point. Bare coordinates cannot trigger a click. A failed lookup gives the model another chance to inspect the screen and try a different approach. The package includes `grim`, `tesseract` and `tesseract-data-eng` for text recognition. `python-dbus` enables optional accessibility support.
 
 ## What leaves your computer
 
-The daemon keeps a local PipeWire microphone stream open. With a direct provider and the default `always_live = false`, network sharing starts on a request.
+- **Gemini and OpenAI** receive microphone audio and changes on the focused monitor while listening is enabled, including between requests. A session can show **0 FPS** on a still desktop and still carry audio. The bar's connection dot and `omadive status` show whether a direct session is connected. If a connection drops while listening is enabled, Omadive retries automatically. Repeat any instruction it missed during the outage.
+- **OpenAI** also receives speech over an audio-only [live transcription connection](https://developers.openai.com/api/docs/guides/realtime-transcription). The main conversation receives the rolling transcript and focused window title. The full high-resolution image used for local text recognition stays on the device. For unlabeled controls, OpenAI receives a 384 × 224 close-up of the proposed click, which can add latency and API charges.
+- **OpenRouter** receives text and screenshots. Speech detection runs locally. With `stt_provider = "deepgram"`, speech audio also goes to Deepgram. There is no separate model filtering out background conversation.
+- **Typed requests** can send text and screen images even while listening is paused. Typing while paused leaves the microphone out of the request. Typing during a live session leaves sharing enabled.
 
-- **Push-to-talk and wake word** send up to 250 ms of audio from before the trigger, then microphone audio and images of the focused monitor. Sharing continues after release for follow-ups until 20 seconds of inactivity by default. Set `follow_up_seconds = 0` to disable follow-ups.
-- **Typed commands** send text and screen images without microphone audio in on-demand mode. OpenAI receives the entire typed request, including app and URL instructions. The stop command stays local.
-- **Always live** continuously shares microphone audio and screen changes, including between requests. Use the bar switch or `omadive live on` to opt in for this run. Use `omadive live off` or `omadive stop` to end sharing. Setting `always_live = true` in the file starts sharing again on each daemon launch.
-- **OpenAI** also receives the utterance over an audio-only [live transcription connection](https://developers.openai.com/api/docs/guides/realtime-transcription). The main conversation receives the rolling transcript and focused window title. An isolated visual check can send a 384×224 crop of a target, including nearby content. Transcription, repeated responses and verification can add [API charges](https://developers.openai.com/api/docs/pricing/). The higher-resolution full frame used for local text recognition stays on the device.
-- **OpenRouter** has a separate `omadive always-on on` mode that sends candidate transcripts to a decision model. With `stt_provider = "deepgram"`, speech audio also goes to Deepgram.
+Sessions can share private screen content, shortcut descriptions, the Omarchy catalog and tool results. Continuous streaming, transcription and repeated responses can increase API charges. The agent acts with your account's permissions. Supervise sensitive tasks.
 
-A connected session can show **0 FPS** on a still desktop. Check the bar's connection dot or `omadive status` to see whether a session is open. Sessions can share private screen content, shortcut descriptions, the Omarchy catalog and tool results. The agent can perform actions with your account's permissions. Supervise sensitive tasks. Use `omadive quit` to shut down the daemon and release the mic.
+`omadive live off` or `omadive stop` pauses listening for this run. The daemon keeps its local PipeWire microphone stream open. Use `omadive quit` to release the microphone. To start paused on subsequent launches, set `always_live = false` for Gemini or OpenAI, or `always_on = false` for OpenRouter.
 
 ## Controls and configuration
 
 | Default shortcut or command | Action |
 |---|---|
-| Hold `Super + Alt + Space` | Talk |
-| Say “Omadive, …” (oma-dive) | Start a request when the wake model is installed and enabled |
+| Bar's **Listen continuously** switch or `omadive live on` / `omadive live off` | Resume or pause listening |
 | `Super + Alt + J` | Open the typed command bar |
-| `Super + Ctrl + Escape`, right-click the bar icon, or `omadive stop` | Cancel work and stop direct sharing |
-| `omadive wake on` / `omadive wake off` | Enable or disable wake-word triggering |
+| Say “stop” | Interrupt the current task when recognized and keep listening |
+| `Super + Ctrl + Escape`, right-click the bar icon, or `omadive stop` | Cancel work and pause listening |
+| `omadive quit` | Shut down the daemon |
 | `omadive watch` | Stream local status, transcripts and action events |
 | `omadive provider` | Show the provider selected for the next start |
 | `omadive status --json` | Inspect the running daemon and connection |
 
-To switch providers, choose the new one, verify its key and restart. Switching with the CLI clears the saved always-live setting.
+To switch providers, choose the new one, verify its key and restart. Check the startup setting for the new provider before starting it.
 
 ```sh
 omadive quit
@@ -96,28 +97,46 @@ Run `omadive config` to update the documented settings file and print its path. 
 provider = "gemini"
 gemini_model = "gemini-4-live"
 openai_model = "gpt-realtime"
-always_live = false
-follow_up_seconds = 20
+always_live = true
 stream_fps_max = 5
 stream_fps_idle = 0
 fast_cursor = true
 voice_reply = false
-max_steps = 25
+max_steps = 0
+stop_on_mouse_move = false
 ```
 
 - `stream_fps_max` limits changed frames. `stream_fps_idle = 0` suppresses repeat frames. Set it to `0.5` for a heartbeat every two seconds.
 - `fast_cursor` moves the real pointer immediately while the companion animates separately.
 - `voice_reply` enables spoken responses. With playback off, OpenAI uses text. [Gemini Live uses an audio response modality](https://discuss.ai.google.dev/t/title-gemini-3-8-live-gemini-4-live-docs-say-output-text-and-audio-but-the-live-api-rejects-text-is-a-text-only-response-possible/212432) and Omadive displays text while discarding returned audio. Audio generation may still incur charges.
-- `max_steps` limits direct actions per request. Increase it deliberately for longer tasks. The isolated click benchmark allows only single left clicks and uses a timer instead.
+- `max_steps = 0` leaves requests unlimited. Set a positive value to limit long-running tasks.
+- `stop_on_mouse_move = true` lets you interrupt a task with physical mouse or touchpad input. The emergency shortcut works independently.
 - `window_workspace = "new"` opens new windows on the next empty workspace on the focused monitor. The default `"current"` opens them on the active workspace. Omadive can reuse existing windows and tabs.
 
 For Chromium control over DevTools, use a dedicated browser profile with `--remote-debugging-port=9222`. Match `cdp_port` if you choose another port. Omadive can still use the keyboard and mouse without DevTools.
 
-Use `omadive config-reload` for desktop preferences, companion appearance, cursor visibility and glide, window placement and gate changes. Restart with `omadive quit && omadive start` after changing providers, streaming settings or models. To launch at login with the packaged service, run `systemctl --user enable omadive.service`.
+Older wake-word, push-to-talk, follow-up timeout and decision model settings are ignored. Explicit settings for listening at startup, mouse interruption and step limits still apply.
+
+Use `omadive config-reload` for desktop preferences, companion appearance, cursor visibility and glide, and window placement. Restart with `omadive quit && omadive start` after changing providers, streaming settings or models. To launch at login with the packaged service, run `systemctl --user enable omadive.service`.
+
+## Diagnosing a task
+
+Run `omadive watch` for local status, transcripts, actions and replies. This stream may contain private text. Check `journalctl --user -u omadive` for the packaged service or `~/.local/state/omadive/omadive.log` for a checkout started outside systemd. The timing log for direct sessions includes these fields.
+
+| Field | How to read it |
+|---|---|
+| `tool` and `op` | The original tool and the action Omadive selected. An Omarchy browser launch can become `open_url`. |
+| `args` | A summary such as `tab-switch`, a text length, or a fingerprint for a destination or label. Fingerprints change on daemon restart. |
+| `early=true` | The model requested this action from a partial transcript. It can finish executing after speech ends. |
+| `method` | DevTools (`cdp`), accessibility (`atspi`), text recognition (`ocr`) or a checked visual target (`icon`). |
+| `failure` | A failure category such as `target-not-found`, `browser-focus` or `dependency-failed`. |
+| `duplicate=true` | Omadive recognized an earlier action and skipped repeating it. |
+
+To try a checkout with saved settings, build it with `go build -o ./bin/omadive ./cmd/omadive`. Quit any previous daemon with `./bin/omadive quit`, then use `./bin/omadive start` and `./bin/omadive status`.
 
 ## Measure click speed
 
-See the [implementation and benchmark report](docs/STREAMING-REPORT.md) for local measurements and limitations.
+The [streaming report](docs/STREAMING-REPORT.md) and [OpenAI verification report](docs/OPENAI-VERIFICATION.md) document measurements from the earlier push-to-talk build.
 
 Open [the 15×15 grid](cmd/clickbench/index.html) in a browser to try it by hand. A hit immediately lights a different random square. A miss leaves the target in place. The goal is **150 confirmed hits per minute**, or 400 ms per hit on average.
 

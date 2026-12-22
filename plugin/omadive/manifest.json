@@ -15,7 +15,7 @@
   },
   "barWidget": {
     "displayName": "Omadive",
-    "description": "Omadive state, last transcript and reply, wake word switch and Stop.",
+    "description": "Omadive status, transcript, reply, continuous listening and Stop.",
     "category": "Status",
     "allowMultiple": false,
     "defaultSection": "right"

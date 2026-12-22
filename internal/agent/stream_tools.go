@@ -133,6 +133,7 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 			a.Keys, arg = p.Combo, p.Combo
 		case "launch":
 			a.App, arg = p.App, p.App
+			a.URL = p.URL
 		case "open_url":
 			a.URL, arg = p.URL, p.URL
 		case "omarchy", "shell":
@@ -190,7 +191,7 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 	default:
 		return Action{}, fmt.Errorf("unknown tool %q", name)
 	}
-	return a, nil
+	return canonicalBrowserAction(a)
 }
 
 func validPoint(x, y *float64) bool {

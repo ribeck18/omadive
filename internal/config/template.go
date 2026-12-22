@@ -22,7 +22,7 @@ const header = `# Omadive settings.
 # Other commented settings follow Omadive's defaults as they improve.
 #
 # Apply changes with:  omadive quit && omadive start
-# (desktop preferences, window workspace, pill, cursor and gate settings also apply with: omadive config-reload)
+# (desktop preferences, window workspace, pill and cursor settings also apply with: omadive config-reload)
 `
 
 // legacyHeader starts files written by Omadive 0.1.0's setup, which pinned every
@@ -39,13 +39,12 @@ type setting struct {
 // keeps it in step with the Config struct.
 var settings = []setting{
 	{"provider", "Agent", `"gemini" or "openai" for direct audio and screen streaming, "openrouter" for separate speech recognition and screenshot turns.`},
-	{"max_steps", "Agent", "Maximum desktop actions per direct request or screenshot turns per OpenRouter request."},
+	{"max_steps", "Agent", "Maximum actions per direct request or turns per OpenRouter request. 0 allows unlimited steps."},
 	{"gemini_api_key", "Direct streaming", "Prefer GEMINI_API_KEY or the keyring via omadive setup."},
 	{"openai_api_key", "Direct streaming", "Prefer OPENAI_API_KEY or the keyring via omadive setup."},
 	{"gemini_model", "Direct streaming", "Gemini Live model ID."},
 	{"openai_model", "Direct streaming", "OpenAI Realtime model ID."},
-	{"always_live", "Direct streaming", "Continuously send microphone audio and screen updates to the selected provider.\nLeave off to start a session only when triggered."},
-	{"follow_up_seconds", "Direct streaming", "Seconds to keep a triggered session open for follow-up requests. 0 disables follow-ups."},
+	{"always_live", "Direct streaming", "Stream microphone audio and screen updates to the provider from startup.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
 	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30). Gemini Live caps video at 1 FPS."},
 	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},
 	{"fast_cursor", "Direct streaming", "Move and click immediately while the companion animates independently."},
@@ -66,22 +65,17 @@ smarts here: every step waits on it. Good picks (OpenRouter ids):
 	{"provider_order", "OpenRouter", `Providers tried first (OpenRouter slugs, e.g. "amazon-bedrock", "google-vertex", "anthropic"); others are
 still used as fallbacks. [] = each model sticks to the first provider that serves it (saved in
 ~/.local/state/omadive/providers.json; delete that file to choose again), so the prompt cache stays warm.`},
-	{"live_loop", "OpenRouter", "Act while you are still talking: live transcripts and screen frames feed a continuous model loop.\nfalse = the classic listen, then screenshot-and-act turns."},
+	{"always_on", "OpenRouter", "Listen from startup and send transcribed speech and screenshots to OpenRouter.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
+	{"live_loop", "OpenRouter", "Act on partial speech and screen updates. Set false to wait for complete phrases."},
 
 	{"stt_provider", "Voice", `OpenRouter speech recognition uses "local" (on-device Parakeet via sherpa-onnx) or "deepgram" (cloud streaming WebSocket).`},
 	{"deepgram_api_key", "Voice", `Deepgram API key (when stt_provider = "deepgram"). Prefer DEEPGRAM_API_KEY or the keyring.`},
 	{"deepgram_model", "Voice", `Deepgram streaming model (e.g. "nova-3", "nova-2").`},
 	{"deepgram_language", "Voice", `Deepgram language code: "en", "multi" (multilingual), etc.`},
 	{"deepgram_keyterms", "Voice", `Extra words or names boosted on Deepgram nova-3 (e.g. ["Omadive", "Omarchy", "Hyprland", "git"]). Note: Deepgram charges a small add-on fee when keyterms are non-empty.`},
-	{"wake_word", "Voice", "Wake word."},
-	{"wake_enabled", "Voice", `Listen for the wake word ("Omadive, ...", said oma-dive).`},
 	{"mic_device", "Voice", `Microphone (a PipeWire node name, see "pw-record --list-targets"). "" = default.`},
 	{"asr_threads", "Voice", "CPU threads for speech recognition."},
 	{"models_dir", "Voice", "Where the speech models live."},
-
-	{"always_on", "Always-on", "For OpenRouter, listen to everything, no wake word or key needed. Each phrase is judged by the gate model before commands run."},
-	{"gate_model", "Always-on", "OpenRouter decision model that judges whether a phrase is a command."},
-	{"gate_threshold", "Always-on", "Command probability (0 to 1) needed to act. Lower it if Omadive misses commands; raise it if it reacts to chatter."},
 
 	{"screenshot_width", "Screen", "Screenshots are scaled to fit this size before going to the model."},
 	{"screenshot_height", "Screen", ""},
@@ -91,12 +85,11 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 
 	{"window_workspace", "Windows", `Where Omadive opens new windows: "current" for the active workspace or "new" for the next empty workspace. Already open apps and browser tabs can still be reused.`},
 
-	{"bind_push_to_talk", "Keybinds", `Hold to talk. Registered with Hyprland while Omadive runs; your Hyprland config is never edited. "" = no bind.`},
-	{"bind_stop", "Keybinds", "Stop the current task."},
+	{"bind_stop", "Keybinds", "Stop the current task and pause listening."},
 	{"bind_command_bar", "Keybinds", "Open the typed command bar."},
 	{"command_bar_command", "Keybinds", "What the command-bar bind runs."},
 
-	{"stop_on_mouse_move", "Drive mode", "Moving, clicking or scrolling your mouse or touchpad stops Omadive immediately."},
+	{"stop_on_mouse_move", "Drive mode", "Interrupt desktop actions when you move, click or scroll your mouse or touchpad."},
 	{"cursor_glide_ms", "Drive mode", "How long the pointer glides on long moves, in ms. 0 = jump instantly (fastest)."},
 	{"hide_cursor", "Drive mode", "Hide the real cursor while Omadive drives; the companion's pointer stands in for it."},
 

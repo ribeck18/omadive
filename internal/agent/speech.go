@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -23,15 +25,17 @@ type desktopRequest struct {
 	lastInstruction    string
 	lastRevision       uint64
 	failures           int
-	lastVisual         time.Time
-	clicks             clickHistory
 	handoffPending     atomic.Bool
 	invalidLive        atomic.Uint64 // superseded through this revision
 	changedSinceSpeech bool
+	completed          bool
+	recoveryPending    bool   // give a missed target one recheck before accepting completion
+	destination        Action // last successful launch until a window or tab change
 	expectedSite       string
 	navigation         Action
 	origin             *hypr.Window
 	browserWindow      *hypr.Window
+	browserTab         tabSelection
 }
 
 func newDesktopRequest(parent context.Context) *desktopRequest {
@@ -44,13 +48,13 @@ func newDesktopRequest(parent context.Context) *desktopRequest {
 // execution, with the latest cumulative caption replacing older captions.
 type speechTurn struct {
 	id, text, sent, committed  string
-	turn, revision             uint64
+	revision                   uint64
 	dirty, follow, unavailable bool
-	ready                      <-chan time.Time
+	ready                      <-chan time.Time // only back off if the provider explicitly reports busy
 	frame                      *sentFrame
 }
 
-func (r *streamRun) beginSpeech(id string, turn uint64) {
+func (r *streamRun) beginSpeech(id string) {
 	if _, ok := r.Session.(stream.SpeechFinalizer); !ok {
 		return
 	}
@@ -58,31 +62,23 @@ func (r *streamRun) beginSpeech(id string, turn uint64) {
 		return
 	}
 	_, live := r.Session.(stream.LiveResponder)
-	r.speech = &speechTurn{id: id, turn: turn, unavailable: !live}
+	r.speech = &speechTurn{id: id, unavailable: !live}
 }
 
-func (t *speechTurn) partial(text string) bool {
+func (t *speechTurn) partial(text string) {
 	text = strings.TrimSpace(text)
-	if IsStop(text) {
-		return true
-	}
 	if text == "" || text == t.text || t.committed != "" {
-		return false
+		return
 	}
-	initial := t.text == ""
+	// "Stop" can be the first word of "stop the music". Leave it to
+	// the final transcript to distinguish an isolated cancellation.
+	if IsStop(text) {
+		t.text, t.dirty = "", false
+		return
+	}
+	// Dispatch the first words immediately. While a response is in flight,
+	// overwrite the pending caption so the next turn gets all new words.
 	t.text, t.dirty = text, true
-	// Batch a burst of token deltas. This timer never slides forward
-	// with new speech. Continuous speech must not starve a request.
-	if t.ready == nil && t.revision == 0 {
-		interval := 80 * time.Millisecond
-		if initial {
-			// The first ASR packet often contains just a partial syllable.
-			// Group its immediate burst into one useful first observation.
-			interval = 220 * time.Millisecond
-		}
-		t.ready = time.After(interval)
-	}
-	return false
 }
 
 type planRequest struct {
@@ -114,7 +110,7 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		r.speech = nil
 		return nil
 	}
-	if t.unavailable || (!t.dirty && !t.follow) || r.last.Load() == nil || (r.MaxSteps > 0 && r.steps >= r.MaxSteps) {
+	if t.unavailable || t.text == "" || (!t.dirty && !t.follow) || r.last.Load() == nil || (r.MaxSteps > 0 && r.steps >= r.MaxSteps) {
 		return nil
 	}
 	if t.ready != nil {
@@ -123,7 +119,7 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 	r.revision++
 	t.revision, t.frame, t.sent = r.revision, r.last.Load(), t.text
 	t.dirty, t.follow = false, false
-	req := stream.LiveRequest{Revision: t.revision, Turn: t.turn, ID: t.id, Text: t.text}
+	req := stream.LiveRequest{Revision: t.revision, ID: t.id, Text: t.text}
 	// Replace a queued write belonging to a superseded speech turn.
 	select {
 	case <-r.plans:
@@ -168,7 +164,7 @@ func (r *streamRun) planFailed(p planFailure) error {
 	case errors.Is(p.err, stream.ErrLiveBusy):
 		t.dirty, t.ready = true, time.After(20*time.Millisecond)
 	case errors.Is(p.err, stream.ErrLiveStale):
-		t.unavailable = true // release or a new turn won the race
+		t.unavailable = true // speech ended or a new turn won the race
 	default:
 		return p.err
 	}
@@ -210,17 +206,15 @@ func actionIdentity(a Action) string {
 		if u.Path == "/" {
 			u.Path = ""
 		}
-		// URL loaders are interchangeable once the browser is in focus.
-		// A request for a fresh window is distinct even at the same URL.
-		if a.Op == "browser_new_window" {
-			return "new window " + u.String()
-		}
 		return "navigate " + u.String()
 	case "launch":
 		return "app " + normalize(a.App)
 	case "type":
 		return fmt.Sprintf("type %t %s", a.Submit, a.Text)
 	case "key":
+		if strings.EqualFold(a.Keys, "Enter") {
+			return "key return"
+		}
 		return "key " + strings.ToLower(a.Keys)
 	case "shell", "omarchy":
 		return a.Op + " " + a.Command
@@ -228,15 +222,92 @@ func actionIdentity(a Action) string {
 	return ""
 }
 
-// Suppress an immediate retry of a side effect on the identical live
-// instruction. Allow a new request to repeat it and allow sequences of
-// navigation keys (e.g. Tab) that intentionally repeat.
+// Only successful desktop changes enter the history. A failed click or a
+// read-only look at the page cannot undo an earlier launch. An explicit
+// switch, another destination or a closed tab makes the old one available
+// again. Keep this separate from the live action history sent at handoff.
+func (d *desktopRequest) recordAction(a Action) {
+	if a.Op == "browser_navigate" && d.destination.Op == "browser_new_window" {
+		// Keep the fact that we created this particular window, including
+		// its private mode, when later words supply its destination.
+		d.destination.URL = a.URL
+	} else if navigationAction(a) {
+		d.destination = a
+	} else if switchesWindow(a) || switchesTab(a) {
+		d.forgetDestination()
+	}
+	if !d.changedSinceSpeech {
+		d.progress = append(d.progress, a)
+	}
+}
+
+func (d *desktopRequest) forgetDestination() {
+	d.destination = Action{}
+}
+
+// "Open a new window ... at example.org" can produce two new_window
+// requests. Fill the blank window that was just opened for this request.
+func (d *desktopRequest) continueBrowser(a Action) Action {
+	if a.Op != "browser_new_window" || a.URL == "" {
+		return a
+	}
+	prev := d.destination
+	if prev.Op == "browser_new_window" && prev.privateBrowser == a.privateBrowser &&
+		(prev.URL == "" || prev.URL == "about:blank") {
+		a.Op = "browser_navigate"
+	}
+	return a
+}
+
+func (d *desktopRequest) repeatedDestination(a Action) bool {
+	prev := d.destination
+	if prev.Op == "" || a.Op == "browser_new_window" && prev.privateBrowser != a.privateBrowser {
+		return false
+	}
+	// A fresh window already opened at the destination also satisfies a
+	// stale open-window action which arrived without the URL.
+	if a.Op == "browser_new_window" && a.URL == "" && prev.Op == a.Op {
+		return true
+	}
+	key := actionIdentity(a)
+	return key != "" && key == actionIdentity(prev)
+}
+
+// Only count a repeat direction in a new clause added since the successful
+// action. "Don't repeat" or an earlier "again" cannot authorize another
+// copy on every live revision.
+var repeatInstruction = regexp.MustCompile(`(?i)(?:^|\b(?:and|then|now|please)\s+|[,.!?—]\s*)(?:repeat|again|twice|once more|one more time|do (?:it|that) again)\b`)
+
+func asksToRepeat(previous, current string) bool {
+	if previous == "" || len(current) <= len(previous) || !strings.EqualFold(previous, current[:len(previous)]) {
+		return false
+	}
+	return repeatInstruction.MatchString(strings.TrimLeft(current[len(previous):], " \t\n.,!?—-"))
+}
+
+func sameEffect(a, previous Action) bool {
+	key := actionIdentity(a)
+	if key == "key return" && previous.Op == "type" && strings.HasSuffix(previous.Text, "\n") {
+		return true // submit:true appends the Return to the typed text
+	}
+	return key != "" && key == actionIdentity(previous)
+}
+
+// A caption can keep growing while the model proposes the same action.
+// Ordered repeats in a single response and an explicit request to repeat
+// a prior effect are distinct from replay across live revisions.
 func (d *desktopRequest) repeatedLive(a Action, text string, revision uint64) bool {
-	if len(d.progress) == 0 || d.lastInstruction != text || d.lastRevision == revision {
+	if len(d.progress) == 0 {
+		return false
+	}
+	if navigationAction(a) {
+		return d.repeatedDestination(a)
+	}
+	if d.lastRevision == revision {
 		return false
 	}
 	switch a.Op {
-	case "type", "browser_new_window", "launch", "open_url", "browser_navigate", "omarchy", "shell":
+	case "type", "omarchy", "shell":
 	case "key":
 		if !strings.EqualFold(a.Keys, "Return") && !strings.EqualFold(a.Keys, "Enter") {
 			return false
@@ -244,28 +315,25 @@ func (d *desktopRequest) repeatedLive(a Action, text string, revision uint64) bo
 	default:
 		return false
 	}
-	key := actionIdentity(a)
-	return key != "" && key == actionIdentity(d.progress[len(d.progress)-1])
+	return sameEffect(a, d.progress[len(d.progress)-1]) && !asksToRepeat(d.lastInstruction, text)
 }
 
 // Guard the transition from partial text to complete audio only. The same
 // action can be intentional later, e.g. Tab in two successive form fields.
 func (d *desktopRequest) alreadyPerformed(a Action) bool {
-	if d.changedSinceSpeech {
+	if navigationAction(a) {
+		return d.repeatedDestination(a)
+	}
+	if d.changedSinceSpeech || a.Op == "key" && (switchesTab(a) || switchesWindow(a)) {
 		return false
 	}
-	key := actionIdentity(a)
-	if key == "" {
-		return false
-	}
-	for _, done := range d.progress {
-		if done.Op == "browser_new_window" && (a.Op == "open_url" || a.Op == "browser_navigate") {
-			// The URL was loaded as part of the launch. Reloading it
-			// would discard any edits made during the same utterance.
-			done.Op = "browser_navigate"
-		}
-		if key == actionIdentity(done) {
+	for _, done := range slices.Backward(d.progress) {
+		if sameEffect(a, done) {
 			return true
+		}
+		// A label or typed value may be the same in two different tabs.
+		if navigationAction(done) || switchesWindow(done) || switchesTab(done) {
+			break
 		}
 	}
 	return false

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -58,6 +59,7 @@ type Hands struct {
 	moving   int    // pointer moves in flight (a glide takes a while)
 	moves    uint64 // counts pointer moves, so a stale reading can be told apart
 	tabID    string
+	tabs     browserTabs
 }
 
 // Action is one element of act.actions.
@@ -81,15 +83,15 @@ type Action struct {
 
 	// Only direct provider tools use the normalized coordinate space.
 	// Classic actions keep their original image-pixel and wheel semantics.
-	Normalized    bool   `json:"-"`
-	Label         string `json:"-"` // exact control name, resolved on the live desktop
-	Icon          string `json:"-"` // visual description for a separate close-up check
-	focusedOnly   bool
-	browserWindow *hypr.Window // previously confirmed browser for this request
-	unmodified    bool         // early voice action while the push-to-talk keys may be down
-	Button        input.Button `json:"-"`
-	Count         int          `json:"-"`
-	DX, DY        int          `json:"-"`
+	Normalized     bool   `json:"-"`
+	Label          string `json:"-"` // exact control name, resolved on the live desktop
+	Icon           string `json:"-"` // visual description for a separate close-up check
+	focusedOnly    bool
+	browserWindow  *hypr.Window // previously confirmed browser for this request
+	privateBrowser bool         // explicitly requested through Omarchy's --private flag
+	Button         input.Button `json:"-"`
+	Count          int          `json:"-"`
+	DX, DY         int          `json:"-"`
 }
 
 // Summary is a short human description for the UI.
@@ -168,10 +170,6 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 	if dev, ok := keys.(*input.Device); ok {
 		keys = dev.Commands(ctx, h.FastMode)
 	}
-	typeText := h.TypeText
-	if a.unmodified {
-		keys, typeText = h.heldInput(ctx, keys, typeText, a.Op == "browser_navigate")
-	}
 	switch a.Op {
 	case "click", "double_click", "right_click", "middle_click", "move":
 		if err := h.moveAndCheck(ctx, a, shot, afterHover); err != nil {
@@ -193,13 +191,6 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 			sleepCtx(ctx, 12*time.Millisecond) // let the pointer-enter reach the app
 			if err := context.Cause(ctx); err != nil {
 				return "", err
-			}
-		}
-		if a.unmodified && btn == input.Left && n == 1 {
-			// Super + Alt can turn a uinput click into a different action.
-			// Never retry a failed dispatch via another input device.
-			if p, ok := h.Pointer.(interface{ ClickUnmodified() error }); ok {
-				return "ok", p.ClickUnmodified()
 			}
 		}
 		return "ok", keys.Click(btn, n)
@@ -240,7 +231,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 		if a.Text == "" {
 			return "ok", nil
 		}
-		return "ok", typeText(ctx, a.Text)
+		return "ok", h.TypeText(ctx, a.Text)
 
 	case "key":
 		combo := strings.TrimSpace(a.Keys)
@@ -271,7 +262,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 
 	case "open_url", "browser_navigate":
 		if a.Op == "browser_navigate" && a.focusedOnly {
-			return h.navigateFocused(ctx, a, keys, typeText)
+			return h.navigateFocused(ctx, a, keys, h.TypeText)
 		}
 		return h.openURL(ctx, a.URL, a.Op == "browser_navigate")
 
@@ -386,6 +377,8 @@ type deferredCursor interface {
 	ShowPosition(x, y float64)
 }
 
+var errCursorMiss = errors.New("cursor did not reach the requested target")
+
 func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) error {
 	if a.X == nil || a.Y == nil {
 		return fmt.Errorf("needs x and y")
@@ -410,12 +403,12 @@ func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, a
 			return err
 		}
 	}
-	if a.Label != "" || a.Icon != "" {
+	if a.Op == "click" || a.Op == "double_click" || a.Op == "right_click" || a.Op == "middle_click" {
 		// Hyprland and uinput use different queues. Read the compositor's
 		// actual logical position after the warp and before any press.
 		x, y, err := h.Pointer.CursorPos()
 		if err != nil || !(math.Abs(x-gx) <= 1 && math.Abs(y-gy) <= 1) {
-			return fmt.Errorf("cursor did not reach the verified target")
+			return errCursorMiss
 		}
 	}
 	if ok && afterHover != nil {
@@ -572,56 +565,39 @@ func normalizeURL(raw string) (string, error) {
 }
 
 func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, error) {
-	target, err := normalizeURL(raw)
+	target, err := browserDestination(raw)
 	if err != nil {
 		return "", err
 	}
-	u, _ := url.Parse(target)
-	if h.Browser != nil {
-		bctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		if h.Browser.Available(bctx) {
-			if sameTab {
-				if t, err := h.Browser.ActiveTab(bctx); err == nil && t != nil {
-					h.tabID = t.ID
-					return "navigated", h.Browser.Navigate(bctx, t.ID, target)
-				}
-			}
-			if t, err := h.Browser.FindTab(bctx, u.Host); err == nil && t != nil {
-				h.tabID = t.ID
-				if err := h.Browser.Activate(bctx, t.ID); err != nil {
-					return "", err
-				}
-				if err := h.focusBrowserWindow(bctx); err != nil {
-					return "", err
-				}
-				if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
-					if err := h.Browser.Navigate(bctx, t.ID, target); err != nil {
-						return "", err
-					}
-				}
-				return "switched to the open " + u.Host + " tab", nil
-			}
-			if t, err := h.Browser.NewTab(bctx, target); err == nil && t != nil {
-				h.tabID = t.ID
-				return "opened in a new tab", h.focusBrowserWindow(bctx)
-			}
+	if sameTab && h.Browser != nil && h.Browser.Available(ctx) {
+		if t, err := h.Browser.ActiveTab(ctx); err == nil && t != nil {
+			h.tabID = t.ID
+			return "navigated", h.Browser.Navigate(ctx, t.ID, target)
 		}
 	}
-	if err := h.startWindow(ctx, "", "xdg-open", target); err != nil {
+	if result, found, err := h.reuseBrowserTab(ctx, target); found || err != nil {
+		return result, err
+	}
+	if h.Browser != nil && h.Browser.Available(ctx) {
+		bctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		tab, err := h.Browser.NewTab(bctx, target)
+		// NewTab can create a tab even when its reply is lost. An external
+		// launch here would open the same destination a second time.
+		if err != nil {
+			return "", fmt.Errorf("tab creation unconfirmed, check the browser before retrying: %w", err)
+		}
+		if tab == nil || tab.ID == "" {
+			return "", fmt.Errorf("tab creation returned no ID, check the browser before retrying")
+		}
+		h.tabID = tab.ID
+		h.tabs.rememberTarget(target, tab.ID)
+		return "opened in a new tab", h.Browser.Activate(bctx, tab.ID)
+	}
+	if err := h.openBrowserURL(ctx, target); err != nil {
 		return "", err
 	}
 	return "opened", nil
-}
-
-func (h *Hands) focusBrowserWindow(ctx context.Context) error {
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-	if h.Start != nil {
-		return h.Start("omarchy-launch-or-focus", "chromium|chrome|brave")
-	}
-	return nil
 }
 
 func (h *Hands) activeTab(ctx context.Context, focusedOnly bool) (string, error) {

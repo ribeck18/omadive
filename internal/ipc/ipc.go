@@ -31,13 +31,12 @@ type Reply struct {
 	Error   string  `json:"error,omitempty"`
 	Version string  `json:"version,omitempty"`
 	Status  *Status `json:"status,omitempty"`
-	Wake    *bool   `json:"wake,omitempty"`
+	Enabled *bool   `json:"enabled,omitempty"`
 }
 
 // Status is the daemon's public state.
 type Status struct {
 	State           string  `json:"state"`
-	Wake            bool    `json:"wake"`
 	Ready           bool    `json:"ready"`
 	Model           string  `json:"model"`
 	STT             string  `json:"stt,omitempty"`
@@ -50,8 +49,8 @@ type Status struct {
 	Error           string  `json:"error"`
 	Step            int     `json:"step"`
 	Since           int64   `json:"since"`
-	AlwaysOn        bool    `json:"always_on"` // listening without wake word or key
-	Hearing         bool    `json:"hearing"`   // always-on: speech in progress, not yet a command
+	AlwaysOn        bool    `json:"always_on"` // OpenRouter listening enabled
+	Hearing         bool    `json:"hearing"`   // speech in progress
 	Pill            Pill    `json:"pill"`
 }
 

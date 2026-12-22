@@ -23,8 +23,6 @@ type glidePointer struct {
 
 func (g *glidePointer) CursorPos() (float64, float64, error) { return g.h.CursorPos() }
 
-func (g *glidePointer) ClickUnmodified() error { return g.h.ClickUnmodified() }
-
 // A verified click needs to inspect the actual hovered control before the
 // companion is drawn over it. grim excludes the real hardware pointer.
 func (g *glidePointer) MoveUnpublished(x, y float64) error {

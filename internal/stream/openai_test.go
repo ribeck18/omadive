@@ -298,24 +298,22 @@ func TestOpenAIPlaybackCountsOnlyAudibleSamples(t *testing.T) {
 	}
 }
 
-func TestOpenAIManualPTTAndFollowUp(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{Model: "gpt-realtime-2.1", ManualPTT: true, VoiceReply: true})
+func TestOpenAIVoiceAndFollowUp(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{Model: "gpt-realtime-2.1", VoiceReply: true})
 	ctx := p.ctx
 	s := p.setup.Session
-	if !slices.Equal(s.Modalities, []string{"audio"}) || s.Audio.Output.Format.Rate != 24000 || string(s.Audio.Input.VAD) != "null" || s.Reasoning.Effort != "minimal" {
+	if !slices.Equal(s.Modalities, []string{"audio"}) || s.Audio.Output.Format.Rate != 24000 || s.Reasoning.Effort != "minimal" {
 		t.Fatalf("unexpected audio setup %+v", s)
 	}
-	p.must(p.StartTurn(ctx))
-	p.read("input_audio_buffer.clear")
+	checkOpenAIVAD(t, s.Audio.Input.VAD)
 	p.must(p.SendAudio(ctx, make([]byte, 640)))
-	p.must(p.EndTurn(ctx))
-	n := len(p.read("input_audio_buffer.append").Audio) + len(p.read("input_audio_buffer.append").Audio)
-	if n != 4800 {
-		t.Fatalf("short press uploaded %d bytes", n)
+	if n := len(p.read("input_audio_buffer.append").Audio); n != 960 {
+		t.Fatalf("speech packet uploaded %d bytes", n)
 	}
-	p.read("input_audio_buffer.commit")
-	p.read("response.create")
-	checkOpenAIVAD(t, p.read("session.update").Session.Audio.Input.VAD)
+	p.speechStart("q")
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"q"}`)
+	p.event(EventSpeechEnd)
+	p.send(`{"type":"response.created","response":{"id":"r"}}`)
 	p.send(`{"type":"conversation.item.input_audio_transcription.delta","item_id":"q","delta":"Go"}`)
 	p.send(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"q","transcript":"Go now"}`)
 	if e := p.event(EventTranscript); e.ID != "q" || e.Text != "Go" || e.Final {
@@ -332,14 +330,10 @@ func TestOpenAIManualPTTAndFollowUp(t *testing.T) {
 	if e := p.event(EventReply); e.Text != "Okay" {
 		t.Fatalf("unexpected reply %+v", e)
 	}
-	p.must(p.StartTurn(ctx))
-	p.read("response.cancel")
-	if got := string(p.read("session.update").Session.Audio.Input.VAD); got != "null" {
-		t.Fatalf("VAD not disabled on press: %s", got)
-	}
-	p.read("input_audio_buffer.clear")
-	p.must(p.EndTurn(ctx)) // no audio, no empty commit
-	checkOpenAIVAD(t, p.read("session.update").Session.Audio.Input.VAD)
+	p.speechStart("next")
+	p.send(`{"type":"response.done","response":{"id":"r","status":"cancelled"}}`)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"next"}`)
+	p.event(EventSpeechEnd)
 }
 
 func TestOpenAICancelAndReplace(t *testing.T) {

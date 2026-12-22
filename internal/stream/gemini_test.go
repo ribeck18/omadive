@@ -195,31 +195,26 @@ func TestGeminiResumeAfterGoAway(t *testing.T) {
 	}
 }
 
-func TestGeminiPTTWithVoiceAndThinking(t *testing.T) {
+func TestGeminiVADWithVoiceAndThinking(t *testing.T) {
 	g, peers := geminiServer(t, `{"setupComplete":{}}`)
-	s, err := g.Connect(t.Context(), SessionConfig{APIKey: geminiTestKey, Model: "models/gemini-4-live", ManualPTT: true, VoiceReply: true, Thinking: "low"})
+	s, err := g.Connect(t.Context(), SessionConfig{APIKey: geminiTestKey, Model: "models/gemini-4-live", VoiceReply: true, Thinking: "low"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	p := <-peers
-	for _, want := range []string{`"model":"models/gemini-4-live"`, `"thinkingLevel":"LOW"`, `"automaticActivityDetection":{"disabled":true}`} {
+	for _, want := range []string{`"model":"models/gemini-4-live"`, `"thinkingLevel":"LOW"`} {
 		if !strings.Contains(string(p.setup), want) {
 			t.Fatalf("missing %s in %s", want, p.setup)
 		}
 	}
-	if err := s.StartTurn(p.ctx); err != nil {
-		t.Fatal(err)
+	if strings.Contains(string(p.setup), `"disabled":true`) {
+		t.Fatal("automatic voice detection disabled")
 	}
-	p.expect(`{"realtimeInput":{"activityStart":{}}}`)
-	if err := s.EndTurn(p.ctx); err != nil {
-		t.Fatal(err)
-	}
-	p.expect(`{"realtimeInput":{"activityEnd":{}}}`)
 	if err := s.SendText(p.ctx, "type"); err != nil {
 		t.Fatal(err)
 	}
-	p.expect(`{"clientContent":{"turns":[{"role":"user","parts":[{"text":"type"}]}],"turnComplete":true}}`)
+	p.expect(`{"realtimeInput":{"text":"type"}}`)
 	if err := s.SendToolResult(p.ctx, "a", "click", "ok", true); err != nil {
 		t.Fatal(err)
 	}
@@ -267,9 +262,6 @@ func TestGeminiSilentFollowUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.expect(`{"contextUpdate":{"systemInstruction":{"parts":[{"text":"changed\nStay silent. Use the reply tool for messages to the user."}]}}}`)
-	if err := s.StartTurn(p.ctx); err != nil {
-		t.Fatal(err)
-	}
 	if err := s.SendAudio(p.ctx, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -280,10 +272,7 @@ func TestGeminiSilentFollowUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.expect(`{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"AQI="}}}`)
-	if err := s.EndTurn(p.ctx); err != nil {
-		t.Fatal(err)
-	}
-	p.expect(`{"realtimeInput":{"audioStreamEnd":true}}`)
+
 }
 
 func TestGeminiRejectsBadEvents(t *testing.T) {

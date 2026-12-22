@@ -2,7 +2,7 @@
 pkgname=omadive
 pkgver=0.1.0
 pkgrel=1
-pkgdesc='Voice computer-use agent for Omarchy (Hyprland): hold a key or say "Omadive" and it drives the desktop'
+pkgdesc='Continuous voice control for the Omarchy desktop (Hyprland)'
 arch=(x86_64)
 url='https://github.com/ribeck18/omadive'
 license=(Apache-2.0)

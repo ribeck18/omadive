@@ -40,9 +40,6 @@ func TestParseStreamTool(t *testing.T) {
 		if tc.op == "browser_type" && (a.Element == nil || *a.Element != 0 || !a.Submit) {
 			t.Errorf("missing element/submit: %+v", a)
 		}
-		if (tc.op == "browser_type" || tc.value == "hello\n") && !heldWhileSpeaking(a) {
-			t.Errorf("submit not held during speech: %+v", a)
-		}
 	}
 }
 
@@ -197,17 +194,6 @@ func BenchmarkParseStreamClick(b *testing.B) {
 	}
 }
 
-func TestHoldRiskyAliasesDuringSpeech(t *testing.T) {
-	for _, key := range []string{"Del", "ctrl_l+w", "cmd+w", "code:36", "ctrl_r+shift+s", "w+Ctrl", "Return+a", "F4+alt_r", "super_r+q"} {
-		if !heldWhileSpeaking(Action{Op: "key", Keys: key}) {
-			t.Errorf("%q could commit while speaking", key)
-		}
-	}
-	if !heldWhileSpeaking(Action{Op: "type", Text: "line\r"}) {
-		t.Error("carriage return could commit while speaking")
-	}
-}
-
 type failingRelease struct{ fakeKeys }
 
 func (k *failingRelease) Release(input.Button) error { return errors.New("release failed") }
@@ -231,7 +217,7 @@ func TestCancelledWindowStarts(t *testing.T) {
 		t.Fatal("started a detached program after takeback")
 		return nil
 	}}
-	if err := h.focusBrowserWindow(ctx); !errors.Is(err, ErrUserMoved) {
+	if err := h.openBrowserURL(ctx, "https://example.org"); !errors.Is(err, ErrUserMoved) {
 		t.Fatal(err)
 	}
 	if err := h.startWindow(ctx, "", "xdg-open", "example.org"); !errors.Is(err, ErrUserMoved) {

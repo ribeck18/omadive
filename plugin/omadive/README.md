@@ -8,7 +8,7 @@ One manifest, three kinds:
 | kind | entry | what it is |
 |---|---|---|
 | `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor, the reply card (`ReplyCard.qml`) and the floating pill (`Pill.qml`) |
-| `bar-widget` | `BarWidget.qml` | status glyph and popup (provider, stream health, transcript, reply, listening switches, Stop, Start) |
+| `bar-widget` | `BarWidget.qml` | status glyph and popup (provider, stream health, transcript, reply, listening switch, Stop, Start) |
 | `overlay` | `CommandBar.qml` | typed command bar |
 
 The service subscribes once (`{"v":1,"cmd":"subscribe"}`) and parses the pushed
@@ -16,15 +16,21 @@ NDJSON events; nothing polls a running daemon. While the daemon is down it
 reconnects with backoff (0.5 s doubling to 8 s). `OMADIVE_SOCKET` overrides the
 socket path (default `$XDG_RUNTIME_DIR/omadive/control.sock`).
 
-With Gemini or OpenAI a dot on the glyph marks a connected provider session.
-The tooltip and popup show its recent frame rate. A still screen can drop to
-0 FPS while the session is connected. **Always live** continuously shares
-the microphone and screen with the selected provider. In on-demand mode,
-only a triggered session connects. Click **Stop** or right-click the glyph
-to cancel a session. OpenRouter keeps its **Always listening** switch.
-If a switch is unavailable, the popup shows the daemon's reason for eight
-seconds or until the next command. Enabling **Wake word** without the
-optional wake model, for example, shows how to install it.
+Omadive listens continuously by default. A microphone icon means it's ready
+for speech. Click **Stop** or right-click the glyph to cancel the current task
+and pause listening. A crossed microphone shows the pause. You can still
+**Type a command**. Switch **Listen continuously** back on to resume.
+
+When the plugin is linked to a checkout, **Start** uses the newer executable
+from `bin/omadive` or `omadive` in that checkout. Packaged plugins and
+checkouts without a build use `omadive` from the shell's PATH.
+
+With Gemini or OpenAI, continuous listening shares the microphone and screen
+with the selected provider. A dot marks a connected provider session,
+including a typed request while listening is paused. The tooltip and popup
+show its recent frame rate. A still screen can drop to 0 FPS while the
+session is connected. If a command fails, the popup shows the daemon's
+reason for eight seconds or until the next command.
 
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`
@@ -127,14 +133,14 @@ behind until the next `omadive plugin install`.
 python3 tools/test-stream.py                  # offscreen live controls and status checks
 python3 tools/fake-daemon.py                 # prints OMADIVE_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
-python3 tools/fake-daemon.py --provider gemini --no-loop  # test Always live and Stop
+python3 tools/fake-daemon.py --provider gemini --no-loop  # test Listen continuously and Stop
 python3 tools/fake-daemon.py --hearing --character raindrop --palette ember --pill-position top-left
 python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout
 omarchy plugin validate .
 omarchy agent look plugin . --set forceState=listening forceLevel=0.7
 ```
 
-`forceState` (`idle`, `listening`, `transcribing`, `thinking`, `acting`,
+`forceState` (`idle`, `paused`, `connecting`, `listening`, `transcribing`, `thinking`, `acting`,
 `error`, `offline`) and `forceLevel` are preview hooks on the bar widget. The
 look tool can't draw the popup, glow, pill, reply card or command bar (they need
 layer shell); see them with the fake daemon running and the plugin enabled.

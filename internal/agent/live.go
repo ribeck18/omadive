@@ -105,19 +105,20 @@ type Session struct {
 	nextID   int
 	prevTask string
 	prevSay  string
-	prev     []string // previous partial's words, for the stable prefix
-	stableN  int      // words both of the last two partials agree on
+	latest   string
+	revision int             // increases on any transcript change, including same-length corrections
+	desktop  *desktopRequest // shared by local actions and the one acting tick
 
 	// what the committed history has told the model
-	sentN     int
-	sentText  string
-	sentFinal bool
-	lastShot  *screen.Shot // last frame in the history
+	sentRevision int
+	sentText     string
+	sentFinal    bool
+	lastShot     *screen.Shot // last frame in the history
 	// what ticks have asked about (in flight, or answered "wait")
-	askedN      int
-	askedFinal  bool
-	silentN     int  // words answered with "wait" since the last commit
-	silentFinal bool // the final transcript was answered with "wait"
+	askedRevision  int
+	askedFinal     bool
+	silentRevision int  // revision answered with "wait" since the last commit
+	silentFinal    bool // the final transcript was answered with "wait"
 
 	warmShot atomic.Pointer[screen.Shot] // frame written to the cache by prewarm
 	awaiting bool                        // waiting for the screen to respond to actions
@@ -132,7 +133,6 @@ type Session struct {
 	acted    bool // the model has run actions in this session
 	model    string
 	deep     bool
-	idle     int    // wait answers after the final transcript
 	doneFor  string // transcript the model already called done (while speaking)
 }
 
@@ -149,7 +149,7 @@ func (a *Agent) StartLive(ctx context.Context, opts LiveOptions) *Session {
 		system = a.system
 	}
 	s := &Session{
-		a: a, ctx: ctx, opts: opts, system: system,
+		a: a, ctx: ctx, opts: opts, system: system, desktop: newDesktopRequest(ctx),
 		prevTask: a.lastTask, prevSay: a.lastSay,
 		inSig: make(chan struct{}, 1), done: make(chan struct{}), quit: make(chan struct{}),
 		claimSig: make(chan struct{}, 1), tickDone: make(chan tickResult, 8), screenCh: make(chan lookResult, 1),
@@ -233,6 +233,7 @@ func (s *Session) cause() error {
 }
 
 func (s *Session) run() {
+	defer s.desktop.cancel()
 	defer func() {
 		for _, t := range s.inflight {
 			t.cancel()
@@ -253,10 +254,6 @@ func (s *Session) run() {
 	if s.opts.Prewarm {
 		go s.prewarm(ctx)
 	}
-	maxTicks := s.a.Settings.MaxSteps * 3
-	if maxTicks <= 0 {
-		maxTicks = 75
-	}
 	for {
 		if err := s.cause(); err != nil {
 			s.err = err
@@ -267,7 +264,7 @@ func (s *Session) run() {
 		if s.res.Done || s.err != nil {
 			return
 		}
-		recheck := s.maybeStart(ctx, heard, final)
+		s.maybeStart(ctx, heard, final)
 		if s.res.Done || s.err != nil {
 			return
 		}
@@ -275,10 +272,6 @@ func (s *Session) run() {
 			if s.res.Say == "" {
 				s.res.Done = true
 			}
-			return
-		}
-		if s.timing.Ticks >= maxTicks {
-			s.err = fmt.Errorf("stopped after %d steps", s.timing.Ticks)
 			return
 		}
 
@@ -289,19 +282,18 @@ func (s *Session) run() {
 			s.inMu.Lock()
 			q := liveQuiet - time.Since(s.heardAt)
 			s.inMu.Unlock()
-			if recheck == 0 || q < recheck {
-				recheck = max(q, time.Millisecond)
-			}
-		}
-		if recheck > 0 {
-			tm = time.NewTimer(recheck)
+			tm = time.NewTimer(q)
 			timer = tm.C
 		}
 		select {
 		case <-ctx.Done():
 		case <-s.inSig:
 		case <-s.claimSig:
-			s.cancelOthers()
+			s.ownMu.Lock()
+			if s.owner != nil {
+				s.cancelOthersLocked()
+			}
+			s.ownMu.Unlock()
 		case r := <-s.tickDone:
 			s.finishTick(ctx, r)
 		case l := <-s.screenCh:
@@ -310,7 +302,7 @@ func (s *Session) run() {
 			}
 		case <-timer:
 			s.inMu.Lock()
-			quiet := quietWait && time.Since(s.heardAt) >= liveQuiet
+			quiet := time.Since(s.heardAt) >= liveQuiet
 			s.inMu.Unlock()
 			if quiet {
 				// The final transcript got lost somewhere: go with what we have.
@@ -344,15 +336,12 @@ func (s *Session) active() []*tickRun {
 	return out
 }
 
-// tickGap is the least time between two overlapping ticks: a newer tick
-// only goes out when it knows meaningfully more than the one in flight.
-const tickGap = 300 * time.Millisecond
-
-// maybeStart starts a tick when there is something new to tell the model.
-// It returns when to check again (0: on the next event).
-func (s *Session) maybeStart(ctx context.Context, heard string, final bool) time.Duration {
+// Ask immediately on the first words and on corrections. At most two
+// ticks overlap, and only the winner can act. Keep the newest partial while
+// both slots are busy.
+func (s *Session) maybeStart(ctx context.Context, heard string, final bool) {
 	if s.claimed() != nil || s.awaiting {
-		return 0 // a tick is acting, or the screen is about to show its effect
+		return
 	}
 	look := s.lookShot != nil
 	switch {
@@ -360,25 +349,22 @@ func (s *Session) maybeStart(ctx context.Context, heard string, final bool) time
 	case final && !s.askedFinal:
 		if s.alreadyDone(heard) || s.localOnly(heard, final) {
 			s.res.Done = true
-			return 0
+			return
 		}
-	case !final && s.stableN > s.askedN && s.stableN >= 2:
+	case !final && s.revision > s.askedRevision:
 	default:
-		return 0
+		return
 	}
-	act := s.active()
-	if n := len(act); n > 0 {
-		urgent := look || final
-		if wait := tickGap - time.Since(act[n-1].started); wait > 0 && !urgent {
-			return wait
+	if look || final {
+		if !s.cancelSilent() {
+			return
 		}
-		if n >= 2 {
-			if !urgent {
-				return 0
-			}
-			act[0].cancel() // make room for the final transcript
-			act[0].cancelled = true
-		}
+	} else if len(s.active()) >= 2 {
+		return
+	}
+	if maxTicks := s.a.Settings.MaxSteps * 3; maxTicks > 0 && s.timing.Ticks >= maxTicks {
+		s.err = fmt.Errorf("stopped after %d steps", s.timing.Ticks)
+		return
 	}
 	shot := s.lookShot
 	if shot == nil {
@@ -386,7 +372,6 @@ func (s *Session) maybeStart(ctx context.Context, heard string, final bool) time
 	}
 	s.lookShot = nil
 	s.startTick(ctx, shot, heard, final)
-	return 0
 }
 
 func (s *Session) claimed() *tickRun {
@@ -399,6 +384,9 @@ func (s *Session) claimed() *tickRun {
 func (s *Session) claim(t *tickRun) bool {
 	s.ownMu.Lock()
 	defer s.ownMu.Unlock()
+	if t.cancelled {
+		return false
+	}
 	if s.owner == nil {
 		s.owner = t
 		select {
@@ -410,11 +398,10 @@ func (s *Session) claim(t *tickRun) bool {
 	return s.owner == t
 }
 
-// cancelOthers cancels every tick in flight but the acting one.
-func (s *Session) cancelOthers() {
-	own := s.claimed()
+// cancelOthersLocked cancels every unclaimed tick before another can act.
+func (s *Session) cancelOthersLocked() {
 	for _, t := range s.inflight {
-		if t != own && !t.cancelled {
+		if t != s.owner && !t.cancelled {
 			t.cancel()
 			t.cancelled = true
 		}
@@ -423,25 +410,23 @@ func (s *Session) cancelOthers() {
 
 // cancelSilent cancels the ticks in flight (none has acted): they don't know
 // about something that just happened, e.g. a local action.
-func (s *Session) cancelSilent() {
-	if s.claimed() != nil {
-		return
+func (s *Session) cancelSilent() bool {
+	s.ownMu.Lock()
+	defer s.ownMu.Unlock()
+	if s.owner != nil {
+		return false
 	}
-	for _, t := range s.inflight {
-		if !t.cancelled {
-			t.cancel()
-			t.cancelled = true
-		}
-	}
+	s.cancelOthersLocked()
 	s.recomputeAsked()
+	return true
 }
 
 // recomputeAsked rolls the "asked" marks back to what the history and the
 // ticks still in flight cover, so cancelled ticks' words are asked again.
 func (s *Session) recomputeAsked() {
-	s.askedN, s.askedFinal = max(s.sentN, s.silentN), s.sentFinal || s.silentFinal
+	s.askedRevision, s.askedFinal = max(s.sentRevision, s.silentRevision), s.sentFinal || s.silentFinal
 	for _, t := range s.active() {
-		s.askedN = max(s.askedN, t.stableN)
+		s.askedRevision = max(s.askedRevision, t.revision)
 		s.askedFinal = s.askedFinal || t.final
 	}
 }
@@ -459,28 +444,21 @@ func normWords(s string) []string {
 	return ws
 }
 
-// absorb updates the stable prefix and runs local fast paths.
+// absorb updates the transcript and runs local fast paths.
 func (s *Session) absorb(heard string, final bool) {
-	words := normWords(heard)
-	if final {
-		s.stableN = len(words)
-	} else {
-		n := 0
-		for n < len(words) && n < len(s.prev) && words[n] == s.prev[n] {
-			n++
+	if heard != s.latest {
+		if s.latest != "" && !strings.HasPrefix(heard, s.latest) {
+			s.cancelSilent() // a correction supersedes any unclaimed response
 		}
-		if n > s.stableN {
-			s.stableN = n
-		}
-		s.prev = words
+		s.latest = heard
+		s.revision++
 	}
 	if s.localRan || s.acted || heard == "" || s.claimed() != nil {
 		return
 	}
 	// A leading clause handled without a model, the moment it is complete:
-	// "open up Gmail in Chrome and ..." opens Gmail right away.
-	stable := stablePrefix(heard, s.stableN)
-	kind, act, whole := matchLocalClause(stable, final, s.a.Hands.Apps)
+	// "open up Gmail in the browser and ..." opens Gmail right away.
+	kind, act, whole := matchLocalClause(heard, final, s.a.Hands.Apps)
 	switch kind {
 	case LocalStop:
 		if final {
@@ -491,7 +469,10 @@ func (s *Session) absorb(heard string, final bool) {
 	default:
 		return
 	}
-	s.localRan, s.localAct = true, act
+	if !s.cancelSilent() {
+		return
+	}
+	s.localRan = true
 	s.a.emit(Event{Kind: "state", State: "acting", Step: 0})
 	s.a.emit(Event{Kind: "action", Op: act.Op, Summary: act.Summary()})
 	s.mark(func(t *LiveTiming) {
@@ -499,14 +480,18 @@ func (s *Session) absorb(heard string, final bool) {
 			t.FirstAction = time.Now()
 		}
 	})
-	s.cancelSilent() // ticks in flight don't know about this action
-	out, err := s.a.Hands.Exec(s.ctx, act, nil)
+	revision := uint64(s.revision)
+	if final {
+		revision = 0
+	}
+	out, err := s.desktop.execClassic(s.ctx, s.a, act, nil, heard, revision)
 	s.slowOp, s.actedAt = true, time.Now()
 	s.a.Hands.Rebaseline()
 	if err != nil {
 		s.notes = append(s.notes, fmt.Sprintf("Omadive already tried %q for you: ERROR %v", act.Line(), err))
 		return
 	}
+	s.localAct = act
 	s.notes = append(s.notes, fmt.Sprintf("Already done for you (don't repeat it): %s -> %s", act.Line(), out))
 	if whole && final {
 		s.res.Done = true
@@ -534,21 +519,9 @@ func (s *Session) alreadyDone(heard string) bool {
 	return s.doneFor != "" && strings.Join(normWords(heard), " ") == s.doneFor && !s.awaiting && s.lookShot == nil
 }
 
-// stablePrefix returns heard cut to its first n words (keeping the text).
-func stablePrefix(heard string, n int) string {
-	locs := wordRe.FindAllStringIndex(heard, -1)
-	if n >= len(locs) {
-		return heard
-	}
-	if n <= 0 {
-		return ""
-	}
-	return heard[:locs[n-1][1]]
-}
-
 var (
 	reClause  = regexp.MustCompile(`(?i)^(.+?)(?:\s*[,;]\s*|\s+(?:and then|and|then)\s+)\S`)
-	reBrowser = regexp.MustCompile(`(?i)\s+(?:in|on|with|using)\s+(?:the\s+|my\s+)?(?:google\s+)?(?:chrome|chromium|browser|brave|firefox)\b.*$`)
+	reBrowser = regexp.MustCompile(`(?i)\s+(?:in|on|with|using)\s+(?:the\s+|my\s+)?(?:web\s+)?browser[.!?]*$`)
 )
 
 // matchLocalClause runs MatchLocal on the first clause of text. whole says
@@ -566,7 +539,12 @@ func matchLocalClause(text string, final bool, apps []App) (LocalKind, Action, b
 	} else if !final {
 		return LocalNone, Action{}, false
 	}
-	clause = reBrowser.ReplaceAllString(clause, "")
+	// A named browser, profile or account needs the model's context.
+	// A generic browser request must not launch a same-named desktop app.
+	if reBrowser.MatchString(clause) {
+		clause = reBrowser.ReplaceAllString(clause, "")
+		apps = nil
+	}
 	k, a := MatchLocal(clause, apps)
 	if k == LocalStop && !whole {
 		return LocalNone, Action{}, false
@@ -604,57 +582,43 @@ func (s *Session) preferWarm(shot *screen.Shot) *screen.Shot {
 	return shot
 }
 
-// awaitScreen waits for the screen to respond to the last actions: the
-// first frame that differs from what the model saw, once it stops changing.
-// It gives up after a while (some actions show nothing), and returns early
-// when the user finishes talking, so the model hears about it at once.
-func (s *Session) awaitScreen(ctx context.Context, base *screen.Shot, actedAt time.Time, slow, sentFinal bool) *screen.Shot {
+// Return the first changed frame or a new instruction. Don't poll an
+// unchanged cached frame in a busy loop while a page loads.
+func (s *Session) awaitScreen(ctx context.Context, base *screen.Shot, actedAt time.Time, slow, sentFinal bool, sentText string) *screen.Shot {
 	limit := 1200 * time.Millisecond
 	if slow {
 		limit = 2500 * time.Millisecond
 	}
-	deadline := actedAt.Add(limit)
-	var changed *screen.Shot
-	settleBy := time.Time{}
+	ctx, cancel := context.WithDeadline(ctx, actedAt.Add(limit))
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	after := actedAt
 	for {
-		cctx, cancel := context.WithDeadline(ctx, time.Now().Add(2*time.Second))
-		after := actedAt
-		if changed != nil {
-			after = changed.StartedAt.Add(time.Millisecond)
-		}
-		shot, err := s.watcher.After(cctx, after)
-		cancel()
+		shot, err := s.watcher.After(ctx, after)
 		if err != nil {
 			return s.watcher.Latest()
 		}
-		now := time.Now()
-		switch {
-		case changed == nil && screen.Changed(base, shot, s.opts.Ignore...):
-			changed, settleBy = shot, now.Add(600*time.Millisecond)
-		case changed != nil && !screen.Changed(changed, shot, s.opts.Ignore...):
-			return shot // stopped changing
-		case changed != nil:
-			changed = shot
-			if now.After(settleBy) {
-				return shot
-			}
-		case now.After(deadline):
+		heard, final := s.input()
+		if heard != sentText || final != sentFinal || screen.Changed(base, shot, s.opts.Ignore...) {
 			return shot
 		}
-		if _, final := s.input(); changed == nil && final != sentFinal && now.After(actedAt.Add(300*time.Millisecond)) {
+		select {
+		case <-ctx.Done():
 			return shot
+		case after = <-ticker.C:
 		}
 	}
 }
 
 // startAwait looks for the screen's response to the last actions in the
 // background; the loop gets it on screenCh.
-func (s *Session) startAwait(ctx context.Context) {
+func (s *Session) startAwait(ctx context.Context, t *tickRun) {
 	s.lookGen++
-	gen, base, at, slow, sf := s.lookGen, s.lastShot, s.actedAt, s.slowOp, s.sentFinal
+	gen, base, at, slow := s.lookGen, t.coords, s.actedAt, s.slowOp
 	s.awaiting = true
 	go func() {
-		shot := s.awaitScreen(ctx, base, at, slow, sf)
+		shot := s.awaitScreen(ctx, base, at, slow, t.final, t.heard)
 		select {
 		case s.screenCh <- lookResult{gen, shot}:
 		case <-s.quit:
@@ -678,7 +642,7 @@ func (s *Session) prewarm(ctx context.Context) {
 	}
 	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, _ = s.a.complete(wctx, s.model, false, msgs, nil, llm.Handler{}, 1)
+	_, _ = s.a.complete(wctx, s.a.Settings.Model, false, msgs, nil, llm.Handler{}, 1)
 }
 
 func imagePart(shot *screen.Shot, cache bool) llm.Part {
@@ -694,12 +658,13 @@ func imagePart(shot *screen.Shot, cache bool) llm.Part {
 // tickRun is one model call in flight.
 type tickRun struct {
 	id        int
-	started   time.Time
 	cancel    context.CancelFunc
-	cancelled bool // loop goroutine only
+	cancelled bool // written under ownMu by the loop, checked under ownMu by claim
 	heard     string
 	final     bool
-	stableN   int
+	revision  int
+	model     string
+	deep      bool
 	shot      *screen.Shot // the new frame it shows (nil: screen unchanged)
 	coords    *screen.Shot // frame its coordinates refer to
 	user      llm.Message
@@ -709,7 +674,7 @@ type tickRun struct {
 
 type tickOutcome struct {
 	acted    int
-	held     []string
+	failed   bool
 	done     bool
 	wait     bool
 	escalate bool
@@ -724,7 +689,7 @@ type tickResult struct {
 	reply   string
 	out     *llm.Result
 	err     error
-	claimed bool // it wrote something that needs keeping (it acted, spoke, held or finished)
+	claimed bool // it wrote something that needs keeping (it acted, spoke or finished)
 	lost    bool // another tick claimed first
 }
 
@@ -823,13 +788,13 @@ func (s *Session) startTick(ctx context.Context, shot *screen.Shot, heard string
 	tctx, cancel := context.WithCancel(ctx)
 	s.nextID++
 	t := &tickRun{
-		id: s.nextID, started: time.Now(), cancel: cancel,
-		heard: heard, final: final, stableN: s.stableN,
+		id: s.nextID, cancel: cancel, model: s.model, deep: s.deep,
+		heard: heard, final: final, revision: s.revision,
 		shot: newShot, coords: coords, user: user,
 		nNotes: len(s.notes), nResults: len(s.results),
 	}
 	s.inflight = append(s.inflight, t)
-	s.askedN, s.askedFinal = max(s.askedN, s.stableN), s.askedFinal || final
+	s.askedRevision, s.askedFinal = max(s.askedRevision, s.revision), s.askedFinal || final
 	s.mark(func(tm *LiveTiming) { tm.Ticks++ })
 	step := s.timing.Ticks
 	s.a.emit(Event{Kind: "step", Step: step, Model: s.model})
@@ -860,15 +825,12 @@ func (s *Session) runTick(ctx context.Context, t *tickRun, msgs []llm.Message, s
 	go func() {
 		defer close(execDone)
 		for pl := range queue {
-			if r.lost {
+			if r.lost || oc.failed || ctx.Err() != nil {
 				continue
 			}
 			switch pl.kind {
 			case lineNone, lineWait:
 				oc.wait = oc.wait || pl.kind == lineWait
-				continue
-			case lineBad:
-				r.results = append(r.results, "ignored line: "+pl.text)
 				continue
 			case lineAction:
 				if pl.act.Op == "wait" {
@@ -890,6 +852,10 @@ func (s *Session) runTick(ctx context.Context, t *tickRun, msgs []llm.Message, s
 				r.claimed = true
 			}
 			switch pl.kind {
+			case lineBad:
+				oc.failed = true
+				r.results = append(r.results, "ERROR: "+pl.text)
+				continue
 			case lineDone:
 				oc.done = true
 				continue
@@ -904,13 +870,6 @@ func (s *Session) runTick(ctx context.Context, t *tickRun, msgs []llm.Message, s
 				continue
 			}
 			act := pl.act
-			if len(oc.held) > 0 || (!t.final && heldWhileSpeaking(act)) {
-				oc.held = append(oc.held, act.Line())
-				continue
-			}
-			if ctx.Err() != nil {
-				continue
-			}
 			if pause > 0 {
 				select {
 				case <-time.After(pause):
@@ -932,18 +891,23 @@ func (s *Session) runTick(ctx context.Context, t *tickRun, msgs []llm.Message, s
 				ev.X, ev.Y = &gx, &gy
 			}
 			s.a.emit(ev)
-			out, err := s.a.Hands.Exec(ctx, act, t.coords)
+			revision := uint64(t.id)
+			if t.final {
+				revision = 0
+			}
+			out, err := s.desktop.execClassic(ctx, s.a, act, t.coords, t.heard, revision)
 			if err != nil {
+				oc.failed = true
 				r.results = append(r.results, fmt.Sprintf("%s: ERROR %v", act.Line(), err))
 			} else {
 				r.results = append(r.results, fmt.Sprintf("%s: %s", act.Line(), out))
 			}
 			switch act.Op {
-			case "launch", "open_url", "browser_navigate", "omarchy":
+			case "launch", "open_url", "browser_navigate", "browser_new_window", "omarchy":
 				oc.opSlow = true
 			}
 			switch act.Op {
-			case "key", "launch", "omarchy", "open_url", "browser_navigate", "shell":
+			case "key", "launch", "omarchy", "open_url", "browser_navigate", "browser_new_window", "shell":
 				s.a.Hands.Rebaseline()
 			}
 		}
@@ -955,7 +919,7 @@ func (s *Session) runTick(ctx context.Context, t *tickRun, msgs []llm.Message, s
 			queue <- parseLine(l)
 		}
 	}}
-	out, err := s.a.complete(ctx, s.model, s.deep, msgs, nil, h, 1024)
+	out, err := s.a.complete(ctx, t.model, t.deep, msgs, nil, h, 1024)
 	if err == nil {
 		if l := split.Flush(); l != "" {
 			queue <- parseLine(l)
@@ -981,6 +945,8 @@ func (s *Session) finishTick(ctx context.Context, r tickResult) {
 	}
 	s.ownMu.Lock()
 	if s.owner == t {
+		// A fast response can finish before the claim notification arrives.
+		s.cancelOthersLocked()
 		s.owner = nil
 	}
 	s.ownMu.Unlock()
@@ -1004,18 +970,17 @@ func (s *Session) finishTick(ctx context.Context, r tickResult) {
 		// Only "wait" (or nothing usable): drop it, so the history and the
 		// prompt cache stay as they were.
 		s.mark(func(tm *LiveTiming) { tm.Wasted++ })
-		s.silentN = max(s.silentN, t.stableN)
+		s.silentRevision = max(s.silentRevision, t.revision)
 		s.silentFinal = s.silentFinal || t.final
 		s.recomputeAsked()
-		if t.final && len(s.active()) == 0 {
-			// After the final transcript "wait" means something is still
-			// loading: look again when the screen changes, a few times.
-			s.idle++
-			if !r.oc.wait || s.idle >= 3 {
-				return // settled: nothing (more) to do
+		if len(s.active()) == 0 {
+			// Ignore ambient speech that never caused an action. Once
+			// working, wait for a page rather than giving up mid-task.
+			if !r.oc.wait || (!s.acted && !s.localRan) || s.awaiting {
+				return
 			}
 			s.actedAt = time.Now()
-			s.startAwait(ctx)
+			s.startAwait(ctx, t)
 		}
 		return
 	}
@@ -1032,17 +997,17 @@ func (s *Session) finishTick(ctx context.Context, r tickResult) {
 	s.history = append(s.history, t.user, llm.Message{Role: "assistant", Content: reply, ReasoningDetails: reasoning})
 	s.notes = s.notes[min(t.nNotes, len(s.notes)):]
 	s.results = s.results[min(t.nResults, len(s.results)):]
-	s.sentText, s.sentFinal, s.sentN = t.heard, t.final, t.stableN
+	s.sentText, s.sentFinal, s.sentRevision = t.heard, t.final, t.revision
 	if t.shot != nil {
 		s.lastShot = t.shot
 	}
-	s.silentN, s.silentFinal = 0, false
+	s.silentRevision, s.silentFinal = 0, false
 	s.recomputeAsked()
 
 	oc := r.oc
 	results := r.results
-	if len(oc.held) > 0 {
-		results = append(results, fmt.Sprintf("HELD until the user finishes speaking (write them again then if still wanted): %s", strings.Join(oc.held, "; ")))
+	if oc.failed {
+		results = append(results, "The batch stopped at the first error. Inspect this screen and recover the remaining steps.")
 	}
 	s.results = append(s.results, results...)
 	if len(oc.say) > 0 {
@@ -1053,17 +1018,16 @@ func (s *Session) finishTick(ctx context.Context, r tickResult) {
 	}
 	if oc.acted > 0 {
 		s.actedAt, s.slowOp, s.acted = time.Now(), oc.opSlow, true
-		s.idle = 0
 	}
 	switch {
-	case len(oc.held) > 0:
-		// A trailing done cannot finish commands that still need a final tick.
+	case oc.failed:
 		s.doneFor = ""
+		s.lookShot = s.frame(ctx) // use the latest state even if no pixels changed
 	case oc.done && t.final:
 		s.res.Done = true // finished: no need to look at the result
 	case oc.done:
 		s.doneFor = strings.Join(normWords(t.heard), " ")
 	case oc.acted > 0 || oc.escalate:
-		s.startAwait(ctx)
+		s.startAwait(ctx, t)
 	}
 }
