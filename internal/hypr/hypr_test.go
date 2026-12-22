@@ -16,6 +16,8 @@ func TestBindCombo(t *testing.T) {
 		{Bind{Modmask: 0, Key: "XF86AudioMute"}, "XF86AudioMute"},
 		{Bind{Modmask: 64 | 4 | 8 | 1, Key: "SPACE"}, "SUPER+CTRL+ALT+SHIFT+SPACE"},
 		{Bind{Modmask: 8, Key: "F4"}, "ALT+F4"},
+		{Bind{Modmask: 64, Key: "SUPER + code:20"}, "SUPER+code:20"},
+		{Bind{Modmask: 64, Keycode: 20}, "SUPER+code:20"},
 	}
 	for _, tt := range tests {
 		if got := tt.b.Combo(); got != tt.want {

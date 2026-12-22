@@ -229,6 +229,7 @@ func (c *Client) Clients() ([]Window, error) {
 type Bind struct {
 	Modmask     int    `json:"modmask"`
 	Key         string `json:"key"`
+	Keycode     int    `json:"keycode"`
 	Description string `json:"description"`
 	Dispatcher  string `json:"dispatcher"`
 	Arg         string `json:"arg"`
@@ -238,8 +239,8 @@ type Bind struct {
 	Repeat      bool   `json:"repeat"`
 }
 
-// Combo formats the bind as e.g. "SUPER+SHIFT+B".
-func (b Bind) Combo() string {
+// Modifiers returns the canonical Hyprland names for a binding's mask.
+func (b Bind) Modifiers() []string {
 	var parts []string
 	if b.Modmask&64 != 0 {
 		parts = append(parts, "SUPER")
@@ -253,8 +254,21 @@ func (b Bind) Combo() string {
 	if b.Modmask&1 != 0 {
 		parts = append(parts, "SHIFT")
 	}
-	parts = append(parts, b.Key)
-	return strings.Join(parts, "+")
+	return parts
+}
+
+// Combo formats the bind as e.g. "SUPER+SHIFT+B".
+func (b Bind) Combo() string {
+	key := b.Key
+	// Lua code: bindings can report the entire display chord or only
+	// the separate XKB keycode. The mask already supplies the modifiers.
+	if i := strings.LastIndex(key, " + "); i >= 0 {
+		key = key[i+3:]
+	}
+	if key == "" && b.Keycode > 0 {
+		key = fmt.Sprintf("code:%d", b.Keycode)
+	}
+	return strings.Join(append(b.Modifiers(), key), "+")
 }
 
 // Binds lists registered keybinds.
