@@ -27,6 +27,18 @@ func Locate(ctx context.Context, shot *screen.Shot, label string) (nx, ny float6
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
+	if shot == nil {
+		return 0, 0, ErrNotFound
+	}
+	return LocateIn(ctx, shot, label, image.Rect(0, 0, shot.Width, shot.Height))
+}
+
+// LocateIn limits recognition to a region in image pixels. Coordinates
+// returned to the caller remain normalized across the entire monitor.
+func LocateIn(ctx context.Context, shot *screen.Shot, label string, area image.Rectangle) (nx, ny float64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	label = normalize(label)
 	if shot == nil || label == "" || len(label) > 96 {
 		return 0, 0, ErrNotFound
@@ -34,6 +46,13 @@ func Locate(ctx context.Context, shot *screen.Shot, label string) (nx, ny float6
 	gray := luminance(shot)
 	if gray == nil {
 		return 0, 0, ErrNotFound
+	}
+	area = area.Intersect(gray.Bounds())
+	if area.Empty() {
+		return 0, 0, ErrNotFound
+	}
+	gray = &image.Gray{
+		Pix: gray.Pix[gray.PixOffset(area.Min.X, area.Min.Y):], Stride: gray.Stride, Rect: area.Sub(area.Min),
 	}
 	boxes := candidates(gray, utf8.RuneCountInString(label))
 	if err := ctx.Err(); err != nil {
@@ -54,6 +73,7 @@ func Locate(ctx context.Context, shot *screen.Shot, label string) (nx, ny float6
 	if duplicates[rect] {
 		return 0, 0, ErrAmbiguous
 	}
+	rect = rect.Add(area.Min)
 	return float64(rect.Min.X+rect.Max.X) * 500 / float64(shot.Width), float64(rect.Min.Y+rect.Max.Y) * 500 / float64(shot.Height), nil
 }
 

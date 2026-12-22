@@ -7,10 +7,11 @@ arch=(x86_64)
 url='https://github.com/ribeck18/omadive'
 license=(Apache-2.0)
 # pipewire-audio: pw-record. gcc-libs: libstdc++ / libgcc_s for the bundled sherpa-onnx and onnxruntime.
-depends=(glibc gcc-libs pipewire-audio wtype grim hyprland)
+depends=(glibc gcc-libs pipewire-audio wtype grim hyprland tesseract tesseract-data-eng)
 makedepends=(go git)
 optdepends=(
   'libsecret: keep provider API keys in the Secret Service'
+  'python-dbus: use focused AT-SPI controls when available'
   'chromium: faster browser control through DevTools (--remote-debugging-port=9222)'
 )
 install=omadive.install

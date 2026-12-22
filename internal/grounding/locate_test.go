@@ -201,6 +201,16 @@ func TestLocateSynthetic(t *testing.T) {
 		}
 	})
 
+	t.Run("TwoTiledApps", func(t *testing.T) {
+		shot := synthetic(t, []string{"-size", "1280x720", "xc:white", "-font", "Liberation-Sans", "-pointsize", "18", "-annotate", "+45+120", "Compose", "-annotate", "+800+440", "Compose"})
+		if _, _, err := Locate(t.Context(), shot, "Compose"); !errors.Is(err, ErrAmbiguous) {
+			t.Fatalf("full desktop should be ambiguous, got %v", err)
+		}
+		x, y, err := LocateIn(t.Context(), shot, "Compose", image.Rect(650, 90, 1280, 700))
+		if err != nil || x < 620 || x > 695 || y < 590 || y > 615 {
+			t.Fatalf("focused tile got %g,%g: %v", x, y, err)
+		}
+	})
 	t.Run("RejectPartialAction", func(t *testing.T) {
 		for _, size := range []string{"14", "28"} {
 			args := []string{"-size", "640x480", "xc:white", "-font", "Liberation-Sans", "-fill", "black", "-pointsize", size, "-annotate", "+55+160", "Send later"}
