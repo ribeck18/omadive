@@ -105,6 +105,13 @@ func (c *Client) MoveCursor(x, y float64) error {
 	return c.Dispatch(fmt.Sprintf("hl.dsp.cursor.move({x=%d,y=%d})", round(x), round(y)))
 }
 
+// ClickUnmodified sends a single ordinary left click at the current pointer.
+// Hyprland masks held modifiers for this event without releasing the user's
+// push-to-talk keys or invoking a Super + mouse window-manager binding.
+func (c *Client) ClickUnmodified() error {
+	return c.Dispatch(`hl.dsp.send_shortcut({mods="",key="mouse:272"})`)
+}
+
 func round(f float64) int {
 	if f < 0 {
 		return int(f - 0.5)

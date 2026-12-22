@@ -83,6 +83,7 @@ type Action struct {
 	Label       string `json:"-"` // exact control name, resolved on the live desktop
 	Icon        string `json:"-"` // visual description for a separate close-up check
 	focusedOnly bool
+	unmodified  bool         // early voice click while the push-to-talk keys may be down
 	Button      input.Button `json:"-"`
 	Count       int          `json:"-"`
 	DX, DY      int          `json:"-"`
@@ -180,6 +181,13 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 			sleepCtx(ctx, 12*time.Millisecond) // let the pointer-enter reach the app
 			if err := context.Cause(ctx); err != nil {
 				return "", err
+			}
+		}
+		if a.unmodified && btn == input.Left && n == 1 {
+			// Super + Alt can turn a uinput click into a different action.
+			// Never retry a failed dispatch via another input device.
+			if p, ok := h.Pointer.(interface{ ClickUnmodified() error }); ok {
+				return "ok", p.ClickUnmodified()
 			}
 		}
 		return "ok", keys.Click(btn, n)

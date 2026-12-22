@@ -169,7 +169,8 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 	current := func() bool {
 		if w != nil {
 			now, err := r.window()
-			if err != nil || now.Address != w.Address || now.PID != w.PID || now.At != w.At || now.Size != w.Size {
+			if err != nil || now.Address != w.Address || now.PID != w.PID || now.At != w.At || now.Size != w.Size ||
+				now.Class != w.Class || now.Title != w.Title {
 				return false
 			}
 		}
@@ -209,6 +210,7 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		return nil
 	}
 	a.X, a.Y, a.Normalized = &x, &y, true
+	a.unmodified = j.early
 	if _, err := r.Hands.exec(ctx, a, before, checkHover); err != nil {
 		return "", err
 	}

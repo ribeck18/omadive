@@ -73,7 +73,7 @@ func (p *missPointer) CursorPos() (float64, float64, error) {
 }
 
 func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
-	for _, mode := range []string{"verified", "rejected", "moved", "warped-wrong", "wrong-window", "overlay", "lost-focus"} {
+	for _, mode := range []string{"verified", "rejected", "moved", "warped-wrong", "wrong-window", "overlay", "lost-focus", "tab-switch"} {
 		t.Run(mode, func(t *testing.T) {
 			r := newStreamRig()
 			v := iconCheckRig{r, `{"match":true}`}
@@ -117,6 +117,9 @@ func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
 				if mode == "lost-focus" && calls > 1 {
 					w.Address = "b"
 				}
+				if mode == "tab-switch" && calls > 1 {
+					w.Title = "different tab in same window"
+				}
 				return w, nil
 			}
 			r.s.IgnoreTarget = func(*screen.Shot, float64, float64) bool { return mode == "overlay" }
@@ -135,6 +138,39 @@ func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
 				t.Fatal(result, r.keys.log)
 			}
 		})
+	}
+}
+
+type hotkeyPointer struct {
+	fakePointer
+	clicks int
+	err    error
+}
+
+func (p *hotkeyPointer) ClickUnmodified() error {
+	p.clicks++
+	return p.err
+}
+
+func TestClickWhileHoldingPushToTalk(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		r := newStreamRig()
+		p := &hotkeyPointer{}
+		if fail {
+			p.err = errors.New("uncertain dispatch")
+		}
+		r.s.Hands.Pointer = p
+		x, y := 120.0, 200.0
+		a := Action{Op: "click", Label: "Compose", X: &x, Y: &y, Count: 1, unmodified: true}
+		_, err := r.s.Hands.exec(t.Context(), a, r.Latest(), func() error {
+			if p.clicks != 0 {
+				t.Error("clicked before checking hover")
+			}
+			return nil
+		})
+		if err != p.err || p.clicks != 1 || len(r.keys.log) != 0 {
+			t.Errorf("wanted one unmodified click, got %d, other inputs %v, err %v", p.clicks, r.keys.log, err)
+		}
 	}
 }
 
