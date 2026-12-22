@@ -149,7 +149,7 @@ func (r *streamRun) partial(text string) (stop bool) {
 			name, rest, more := strings.Cut(m[1], " start ")
 			// "Google" by itself is also the first word of Drive,
 			// Calendar, Docs, etc. Wait for the next word or a boundary.
-			if index == len(parts)-1 && !more && (name == "google" || name == "microsoft") {
+			if index == len(parts)-1 && !more && ambiguousBrand(name) {
 				return false
 			}
 			if a, ok := r.openSpoken(name); ok {
@@ -195,6 +195,10 @@ func (r *streamRun) partial(text string) (stop bool) {
 	}
 	r.plans <- p
 	return false
+}
+
+func ambiguousBrand(name string) bool {
+	return name == "google" || name == "microsoft"
 }
 
 func explicitDraft(part string) bool {
@@ -381,7 +385,9 @@ func (r *streamRun) acceptProposal(p planAnswer) {
 	named := strings.Contains(words, " "+target+" ")
 	switch p.op {
 	case "open":
-		if named && navVerb.MatchString(p.text) {
+		// A preview must not truncate a longer product name like
+		// "Google Drive" to the first word and launch a different site.
+		if named && !ambiguousBrand(target) && navVerb.MatchString(p.text) {
 			if a, ok := r.openSpoken(p.target); ok {
 				r.offerEarly(a)
 			}

@@ -13,6 +13,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ribeck18/omadive/internal/accessibility"
 	"github.com/ribeck18/omadive/internal/cdp"
@@ -58,15 +59,44 @@ func (r *streamRun) groundedClick(j *streamJob) (out string, err error) {
 	}
 	// A new window can take a moment to appear. Retry only read-only
 	// lookups that definitively found no control, and never after input.
-	deadline := j.request.lastVisual.Add(2200 * time.Millisecond)
 	for {
 		out, err = r.clickOnce(j)
+		deadline := j.request.lastVisual.Add(2200 * time.Millisecond)
+		// A cold browser launch can take longer than a UI transition.
+		// Only spend that extra time while the user is still talking.
+		if j.early && len(j.request.progress) == 1 && j.request.hasLaunch() && !j.request.handoffPending.Load() {
+			deadline = j.request.lastVisual.Add(5 * time.Second)
+		}
 		if !(errors.Is(err, grounding.ErrNotFound) || errors.Is(err, cdp.ErrLabelNotFound)) ||
 			time.Now().After(deadline) || j.ctx.Err() != nil {
 			return out, err
 		}
 		sleepCtx(j.ctx, 90*time.Millisecond)
 	}
+}
+
+func (d *desktopRequest) hasLaunch() bool {
+	return len(d.progress) != 0 && (d.progress[0].Op == "open_url" || d.progress[0].Op == "launch")
+}
+
+// Normal windows lack CDP's URL check. Before provisional input, require
+// evidence the requested app or site has focus. If the title does not
+// identify it, leave the next decision to the full audio turn.
+func showsLaunch(w *hypr.Window, launch Action) bool {
+	name := launch.App
+	if launch.Op == "open_url" {
+		name, _, _ = strings.Cut(strings.TrimPrefix(launch.URL, "www."), ".")
+		if launch.URL == "mail.google.com" {
+			name = "gmail"
+		}
+	}
+	words := func(text string) string {
+		return strings.Join(strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}), " ")
+	}
+	key := words(name)
+	return key != "" && strings.Contains(" "+words(w.Class+" "+w.Title)+" ", " "+key+" ")
 }
 
 func browserWindow(w *hypr.Window) bool {
@@ -104,13 +134,24 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 	}
 	w, err := r.window()
 	if err != nil {
+		if j.early && j.request.hasLaunch() {
+			return "", grounding.ErrNotFound
+		}
 		return "", err
 	}
 	// Avoid activating a similarly named control on the previous screen
 	// while a launch is still in progress.
-	gmail := j.request.expectedSite == "mail.google.com"
-	if gmail && w != nil && !strings.Contains(normalize(w.Class+" "+w.Title), "gmail") {
-		return "", grounding.ErrNotFound
+	if w != nil {
+		switch {
+		case j.early && j.request.hasLaunch():
+			if !showsLaunch(w, j.request.progress[0]) {
+				return "", grounding.ErrNotFound
+			}
+		case j.request.expectedSite == "mail.google.com":
+			if !showsLaunch(w, Action{Op: "open_url", URL: j.request.expectedSite}) {
+				return "", grounding.ErrNotFound
+			}
+		}
 	}
 	if a.Label != "" && a.Count == 1 && a.Button == input.Left {
 		if b := r.Hands.Browser; b != nil && browserWindow(w) && b.Available(ctx) {

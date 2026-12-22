@@ -9,8 +9,10 @@ import (
 	"image/jpeg"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/ribeck18/omadive/internal/grounding"
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
@@ -31,6 +33,59 @@ func TestNamedClickAlwaysDropsCoordinates(t *testing.T) {
 		if _, err := ParseStreamTool(bad.name, []byte(bad.data)); err == nil {
 			t.Fatalf("accepted %q", bad.data)
 		}
+	}
+}
+
+func TestEarlyClickWaitsForLaunchedWindow(t *testing.T) {
+	for _, tc := range []struct {
+		action       Action
+		title, label string
+	}{
+		{Action{Op: "open_url", URL: "mail.google.com"}, "Inbox - Gmail", "Compose"},
+		{Action{Op: "open_url", URL: "github.com"}, "Settings - GitHub", "Settings"},
+		{Action{Op: "launch", App: "Files"}, "Home - Files", "Downloads"},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newStreamRig()
+				start := time.Now()
+				r.s.FocusedWindow = func() (*hypr.Window, error) {
+					w := &hypr.Window{Address: "same", Class: "chromium", Title: "Previously open tab", Size: [2]int{2560, 1440}}
+					if time.Since(start) >= 3*time.Second {
+						w.Title = tc.title
+					}
+					return w, nil
+				}
+				lookup := errors.New("reached intended window")
+				r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+					if time.Since(start) < 3*time.Second {
+						t.Fatal("looked for a control in the previous window")
+					}
+					return nil, lookup
+				}
+				request := newDesktopRequest(t.Context())
+				defer request.cancel()
+				request.lastVisual = start
+				request.expectedSite = tc.action.URL
+				request.progress = []Action{tc.action}
+				run := streamRun{StreamSession: &r.s}
+				job := &streamJob{ctx: request.ctx, request: request, early: true, action: Action{Op: "click", Label: tc.label, Count: 1}}
+				if _, err := run.groundedClick(job); !errors.Is(err, lookup) {
+					t.Fatalf("gave up after %s: %v", time.Since(start), err)
+				}
+				// A final handoff must not be held up by the extended
+				// grace period when the new page never appeared.
+				request.handoffPending.Store(true)
+				request.lastVisual = time.Now().Add(-3 * time.Second)
+				r.s.FocusedWindow = func() (*hypr.Window, error) {
+					return &hypr.Window{Address: "old", Title: "Wrong page", Size: [2]int{500, 500}}, nil
+				}
+				start = time.Now()
+				if _, err := run.groundedClick(job); !errors.Is(err, grounding.ErrNotFound) || time.Since(start) > 0 {
+					t.Fatalf("delayed final response by %s: %v", time.Since(start), err)
+				}
+			})
+		})
 	}
 }
 

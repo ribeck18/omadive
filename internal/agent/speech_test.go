@@ -212,6 +212,8 @@ func TestOutOfBandSpeechProposalRequiresSpokenDestination(t *testing.T) {
 func TestRejectStaleOrUnspokenProposals(t *testing.T) {
 	for _, tc := range []struct{ asked, now, op, target string }{
 		{"Take me to Google", "Take me to Google Drive", "open", "Google"},
+		{"Take me to Google Drive", "", "open", "Google"},
+		{"Take me to Google", "", "open", "Google"},
 		{"Get GitHub ready", "", "open", "Gmail"},
 		{"How do I open Gmail?", "", "open", "Gmail"},
 		{"Tell Bob to open Gmail", "", "open", "Gmail"},
