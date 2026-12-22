@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,9 @@ type previewState struct {
 	wait map[string]chan previewResult
 	// Only the socket reader touches ids. Keep filtering late responses
 	// after the caller has stopped waiting, including after a new utterance.
-	ids map[string]string
+	ids    map[string]string
+	recent [64]string
+	next   int
 }
 
 type previewResult struct {
@@ -46,6 +49,11 @@ const previewPrefix = "omadive_check_"
 func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Only small crops and short speech prefixes belong on the preview
+	// path, which shares the microphone's WebSocket.
+	if len(req.JPEG) > 160<<10 || len(req.Text) > 4096 {
+		return nil, errors.New("preview exceeds input limit")
 	}
 	p := &s.previewState
 	id := previewPrefix + strconv.FormatUint(p.seq.Add(1), 10)
@@ -70,7 +78,7 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 	}
 	// A cancelled write closes coder/websocket. Bind the write to the
 	// socket's lifetime so interrupting a preview cannot lose final audio.
-	err := s.send(s.ctx, map[string]any{
+	msg := map[string]any{
 		"type": "response.create", "event_id": id,
 		"response": map[string]any{
 			"conversation": "none", "output_modalities": []string{"text"},
@@ -82,10 +90,16 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 				"description": req.Tool.Description, "parameters": req.Tool.Parameters,
 			}},
 		},
-	})
-	if err != nil {
-		return nil, err
 	}
+	// The main reader must stay responsive even when network backpressure
+	// stalls an optional write. The caller can abandon the reply immediately.
+	go func() {
+		if ctx.Err() == nil {
+			if err := s.send(s.ctx, msg); err != nil {
+				p.resolve(id, previewResult{err: err})
+			}
+		}
+	}()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -107,7 +121,7 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 // with exactly one matching call may supply a provisional answer.
 func (s *openAISession) handlePreview(b []byte) bool {
 	p := &s.previewState
-	if p.seq.Load() == 0 || (len(p.ids) == 0 && !bytes.Contains(b, []byte(previewPrefix))) {
+	if p.seq.Load() == 0 || (len(p.ids) == 0 && !bytes.Contains(b, []byte(previewPrefix)) && !bytes.Contains(b, []byte("response.done"))) {
 		return false
 	}
 	var e struct {
@@ -148,6 +162,9 @@ func (s *openAISession) handlePreview(b []byte) bool {
 		p.ids[r.ID] = id
 		return true
 	case "response.done":
+		if r.ID != "" && slices.Contains(p.recent[:], r.ID) {
+			return true
+		}
 		if known := p.ids[r.ID]; known != "" {
 			id = known
 			delete(p.ids, r.ID)
@@ -155,6 +172,8 @@ func (s *openAISession) handlePreview(b []byte) bool {
 		if !strings.HasPrefix(id, previewPrefix) {
 			return false
 		}
+		p.recent[p.next] = r.ID
+		p.next = (p.next + 1) % len(p.recent)
 		if r.Status == "completed" && len(r.Output) == 1 {
 			out := r.Output[0]
 			if out.Type == "function_call" && (out.Status == "completed" || out.Status == "") {
@@ -164,11 +183,15 @@ func (s *openAISession) handlePreview(b []byte) bool {
 	default:
 		return p.ids[e.ResponseID] != ""
 	}
+	p.resolve(id, result)
+	return true
+}
+
+func (p *previewState) resolve(id string, result previewResult) {
 	p.mu.Lock()
 	if ch := p.wait[id]; ch != nil {
 		delete(p.wait, id)
 		ch <- result
 	}
 	p.mu.Unlock()
-	return true
 }

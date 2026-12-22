@@ -72,6 +72,20 @@ func TestPreviewFailureOrLateCallCannotAuthorizeTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.send(fmt.Sprintf(`{"type":"response.done","response":{"id":"late","metadata":{"omadive_check":%q},"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"shell","arguments":"{}"}]}}`, id))
+	// Replayed completions can omit metadata. Still never treat their
+	// output as belonging to the foreground conversation.
+	p.send(`{"type":"response.done","response":{"id":"late","status":"completed","output":[{"type":"function_call","call_id":"bad","name":"shell","arguments":"{}"}]}}`)
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"ok"}`)
 	p.event(EventSpeechStart)
+}
+
+func TestRejectOversizedPreviewBeforeWriting(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{})
+	_, err := p.Session.(Previewer).Preview(t.Context(), PreviewRequest{JPEG: make([]byte, 1<<20)})
+	if err == nil {
+		t.Fatal("unexpected full-size image on preview path")
+	}
+	p.must(p.SendText(t.Context(), "hello"))
+	p.read("conversation.item.create")
+	p.read("response.create")
 }

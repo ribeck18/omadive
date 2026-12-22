@@ -48,6 +48,7 @@ const (
 type Event struct {
 	Kind         EventKind
 	ID, Name     string          // tool call ID and function name
+	Turn         uint64          // manual speech generation, 1-based per session, 0 when unreported
 	Args         json.RawMessage // complete arguments for one call
 	MoreInBatch  bool            // more tool calls follow in the same provider response
 	IDs          []string        // cancelled calls, empty cancels all pending calls

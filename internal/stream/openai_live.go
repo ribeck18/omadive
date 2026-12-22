@@ -25,14 +25,18 @@ type openAISpeech struct {
 	workers  sync.WaitGroup
 	turn     *openAILiveTurn
 	warm     bool
+	ready    bool // start boundary has reached the executor's event queue
+	held     Event
 
 	// VAD notification arrives after the first audio packets. Retain enough
 	// recent audio to start with the beginning of the instruction.
-	history [][]byte
-	bytes   int
-	written int64 // 24 kHz PCM bytes since connection, including short-PTT padding
+	history    bytes.Buffer
+	written    int64 // 24 kHz PCM bytes since connection, including short-PTT padding
+	vadSince   int64 // VAD from before the last manual/typed request is stale
+	lastCommit int64 // fallback boundary for servers without audio_start_ms
 
 	vadID, supersededVAD string
+	manualTurn           uint64
 	manualCommits        int // manual commit acknowledgements arrive in order
 	awaitingManual       bool
 	finalID              string // consumable once by FinalizeSpeech
@@ -50,12 +54,12 @@ func (l *openAISpeech) stop() {
 		l.turn.cancel()
 		l.turn = nil
 	}
-	l.history, l.bytes = nil, 0
 }
 
 func (l *openAISpeech) reset() {
 	l.stop()
 	l.warm = false
+	l.ready, l.held = false, Event{}
 	if l.vadID != "" {
 		l.supersededVAD, l.vadID = l.vadID, ""
 	}
@@ -73,26 +77,28 @@ func (s *openAISession) beginVAD(id string, startMS *int64) bool {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	l := &s.speech
-	if id == "" || s.manual {
+	const bytesPerMS = 24000 * 2 / 1000
+	// A VAD notification sent before the press can arrive after release.
+	// Do not let it invalidate the pending manual commit.
+	if id == "" || s.manual || l.awaitingManual || startMS != nil && *startMS < l.vadSince/bytesPerMS {
 		l.supersededVAD = id
 		return false
 	}
 	// audio_start_ms is relative to the start of all audio written to this
 	// session, including VAD prefix padding. Never interpret just the tail
 	// of an utterance after an unusually late VAD notification.
-	prefix := bytes.Join(l.history, nil)
 	l.reset()
 	l.vadID = id
+	first := l.written - int64(l.history.Len())
+	start := max(first, l.lastCommit)
 	if startMS != nil {
-		const bytesPerMS = 24000 * 2 / 1000
-		start := *startMS * bytesPerMS
-		first := l.written - int64(len(prefix))
+		start = *startMS * bytesPerMS
 		if *startMS < 0 || *startMS > l.written/bytesPerMS || start < first {
 			s.publishLive(Event{Kind: EventLiveUnavailable, ID: id, Err: errors.New("speech start outside live transcription buffer")})
 			return true
 		}
-		prefix = prefix[start-first:]
 	}
+	prefix := bytes.Clone(l.history.Bytes()[start-first:])
 	s.beginSpeech(id, prefix)
 	return true
 }
@@ -125,6 +131,18 @@ func (s *openAISession) beginSpeech(id string, prefix []byte) {
 	})
 }
 
+// ASR can return before the main reader has finished interrupting an old
+// response. Release the latest cumulative update only after SpeechStart.
+// The prewarmed manual connection similarly waits for the first StartTurn.
+func (s *openAISession) speechReady() {
+	l := &s.speech
+	l.ready = true
+	if l.held.Kind != 0 {
+		s.publishLive(l.held)
+		l.held = Event{}
+	}
+}
+
 // Under audioMu, so the end boundary cannot overtake a provisional event.
 // Cumulative partials may be skipped if the executor is already saturated.
 // Blocking here could stall the main audio stream or the final handoff.
@@ -132,9 +150,26 @@ func (s *openAISession) publishLive(e Event) {
 	if s.ctx.Err() != nil {
 		return
 	}
+	l := &s.speech
+	if !l.ready {
+		l.held = e
+		return
+	}
+	if e.ID == "" {
+		e.Turn = l.manualTurn
+	}
+	// Leave room for an ASR failure even during a flood of partials.
+	if e.Kind == EventLiveTranscript && len(s.events) >= cap(s.events)-1 {
+		return
+	}
 	select {
 	case s.events <- e:
 	default:
+		if e.Kind == EventLiveUnavailable {
+			// Primary events filled the channel. Deliver the tagged failure
+			// without holding up the microphone, even if the turn has ended.
+			l.workers.Go(func() { s.emit(e) })
+		}
 	}
 }
 
@@ -142,6 +177,16 @@ func (s *openAISession) publishLive(e Event) {
 func (s *openAISession) feedSpeech(data []byte) {
 	l := &s.speech
 	l.written += int64(len(data))
+	if !s.manual {
+		// Keep recording even during an active VAD turn. The next utterance
+		// may already be in flight when the previous commit reaches us.
+		const maxBytes = 2 * 24000 * 2
+		packet := data[max(0, len(data)-maxBytes):]
+		if extra := l.history.Len() + len(packet) - maxBytes; extra > 0 {
+			l.history.Next(extra)
+		}
+		l.history.Write(packet)
+	}
 	if t := l.turn; t != nil {
 		select {
 		case t.pcm <- data:
@@ -151,47 +196,35 @@ func (s *openAISession) feedSpeech(data []byte) {
 			l.stop()
 			s.publishLive(Event{Kind: EventLiveUnavailable, ID: t.id, Err: errors.New("live transcription stalled")})
 		}
-	} else if !s.manual && l.vadID == "" {
-		const maxBytes = 2 * 24000 * 2
-		l.history = append(l.history, data)
-		l.bytes += len(data)
-		for l.bytes > maxBytes {
-			if extra := l.bytes - maxBytes; extra < len(l.history[0]) {
-				l.history[0] = l.history[0][extra:]
-				l.bytes = maxBytes
-				break
-			}
-			l.bytes -= len(l.history[0])
-			l.history[0] = nil
-			l.history = l.history[1:]
-		}
 	}
 }
 
-func (s *openAISession) commitSpeech(id string) bool {
+func (s *openAISession) commitSpeech(id string) (uint64, bool) {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	l := &s.speech
+	var turn uint64
 	switch {
 	case id == "":
-		return false
+		return 0, false
 	case id == l.vadID:
 		l.stop()
 		l.vadID = ""
 	case id == l.supersededVAD:
 		l.supersededVAD = ""
-		return false
+		return 0, false
 	case l.manualCommits > 0:
 		l.manualCommits--
 		if !l.awaitingManual || l.manualCommits > 0 {
-			return false
+			return 0, false
 		}
+		turn = l.manualTurn
 		l.awaitingManual = false
 	default:
-		return false
+		return 0, false
 	}
-	l.finalID = id
-	return true
+	l.finalID, l.lastCommit = id, l.written
+	return turn, true
 }
 
 // FinalizeSpeech is the explicit response barrier in live mode. The executor
@@ -232,8 +265,12 @@ func (t *openAILiveTurn) run(endpoint, key string, prefix []byte, publish func(s
 	err = configureOpenAI(setup, conn, map[string]any{
 		"type": "transcription",
 		"audio": map[string]any{"input": map[string]any{
-			"format":         map[string]any{"type": "audio/pcm", "rate": 24000},
-			"transcription":  map[string]string{"model": "gpt-live-transcribe", "delay": "minimal"},
+			"format": map[string]any{"type": "audio/pcm", "rate": 24000},
+			"transcription": map[string]any{
+				"model": "gpt-live-transcribe", "delay": "minimal",
+				"prompt":   "Spoken desktop instructions to Omadive on Omarchy Linux. The speaker can open apps or websites, click controls, compose email, and dictate text.",
+				"keywords": []string{"Omadive", "Omarchy", "Hyprland", "Chromium", "Gmail", "GitHub", "Firefox", "YouTube"},
+			},
 			"turn_detection": nil,
 		}},
 	})

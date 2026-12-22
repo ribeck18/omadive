@@ -207,11 +207,14 @@ func (s *openAISession) StartTurn(ctx context.Context) error {
 	}
 	s.pcm, s.buffer = pcm24{}, 0
 	if s.live {
+		s.speech.manualTurn++
+		s.speech.history.Reset()
 		if !s.speech.warm {
 			s.speech.reset()
 			s.beginSpeech("", nil)
 		}
 		s.speech.warm = false
+		s.speechReady()
 	}
 	return s.send(ctx, map[string]string{"type": "input_audio_buffer.clear"})
 }
@@ -249,6 +252,9 @@ func (s *openAISession) EndTurn(ctx context.Context) error {
 		}
 	}
 	// Hands-free follow-ups use server VAD until the next press.
+	if s.live {
+		s.speech.vadSince = s.speech.written
+	}
 	return s.setManual(ctx, false)
 }
 
@@ -358,6 +364,8 @@ func (s *openAISession) SendText(ctx context.Context, text string) error {
 		s.audioMu.Lock()
 		defer s.audioMu.Unlock()
 		s.speech.reset()
+		s.speech.history.Reset()
+		s.speech.vadSince = s.speech.written
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -483,6 +491,13 @@ func (s *openAISession) handle(b []byte) error {
 		s.mu.Unlock()
 		item, played := s.playback.interrupt(time.Now())
 		s.emit(Event{Kind: EventSpeechStart, ID: e.ItemID})
+		if s.live {
+			s.audioMu.Lock()
+			if s.speech.vadID == e.ItemID {
+				s.speechReady()
+			}
+			s.audioMu.Unlock()
+		}
 		if item != "" {
 			return s.send(s.ctx, map[string]any{
 				"type": "conversation.item.truncate", "item_id": item,
@@ -490,12 +505,17 @@ func (s *openAISession) handle(b []byte) error {
 			})
 		}
 	case "input_audio_buffer.committed":
-		if s.live && !s.commitSpeech(e.ItemID) {
-			return nil
+		end := Event{Kind: EventSpeechEnd, ID: e.ItemID}
+		if s.live {
+			var accepted bool
+			end.Turn, accepted = s.commitSpeech(e.ItemID)
+			if !accepted {
+				return nil
+			}
 		}
 		// Both server VAD and manual PTT commit an item before generation.
 		// Its transcript is asynchronous and may arrive after the tool calls.
-		s.emit(Event{Kind: EventSpeechEnd, ID: e.ItemID})
+		s.emit(end)
 	case "conversation.item.input_audio_transcription.delta":
 		s.emit(Event{Kind: EventTranscript, ID: e.ItemID, Text: e.Delta})
 	case "conversation.item.input_audio_transcription.completed":
