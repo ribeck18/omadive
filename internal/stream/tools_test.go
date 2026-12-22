@@ -54,3 +54,24 @@ func TestSystemPromptIncludesLiveConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIDesktopClickSchema(t *testing.T) {
+	for _, p := range []string{"openai", "gemini", "openai"} {
+		set := map[string]ToolDecl{}
+		for _, d := range DesktopTools(p) {
+			set[d.Name] = d
+		}
+		_, icons := set["click_icon"]
+		props := set["click"].Parameters["properties"].(map[string]any)
+		if p == "openai" {
+			if !icons || props["x"] != nil || props["y"] != nil || props["label"] == nil {
+				t.Fatal(props)
+			}
+			if fields := set["browser"].Parameters["properties"].(map[string]any); fields["element"] != nil || fields["js"] != nil {
+				t.Fatal(fields)
+			}
+		} else if icons || props["label"] != nil || props["x"] == nil {
+			t.Fatal(props)
+		}
+	}
+}

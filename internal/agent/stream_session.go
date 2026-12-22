@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
 )
@@ -26,6 +27,8 @@ type AudioChunk struct {
 // arrived. Providers don't report which frame the model looked at.
 type StreamTiming struct {
 	ID, Name                string
+	Targeting               string // method only, never the label or coordinates
+	Early                   bool   // dispatched from live speech
 	FrameStarted, FrameSent time.Time
 	Received, Executed      time.Time
 	Err                     error
@@ -45,6 +48,10 @@ type StreamSession struct {
 	ResumeActive  bool              // reuse only for a resumed provider session
 	MaxSteps      int               // per request, zero for unlimited
 	Allow         func(Action) bool // optional further restriction, e.g. click-only benchmark
+	GroundClicks  bool              // require verified control labels or independently checked icons
+	CaptureLabel  func(context.Context, hypr.Monitor) (*screen.Shot, error)
+	FocusedWindow func() (*hypr.Window, error)
+	IgnoreTarget  func(*screen.Shot, float64, float64) bool
 	OnStream      func(stream.Event)
 	OnEvent       func(Event)
 	OnFrame       func(*screen.Shot)
@@ -70,6 +77,10 @@ type streamBatch struct {
 
 type streamJob struct {
 	batch                      *streamBatch
+	request                    *desktopRequest
+	early                      bool
+	pressPossible              bool
+	finalize                   string
 	ctx                        context.Context
 	timing                     StreamTiming
 	action                     Action
@@ -83,11 +94,16 @@ type streamJob struct {
 
 type streamRun struct {
 	*StreamSession
-	last                  atomic.Pointer[sentFrame]
-	speaking              atomic.Bool
-	first, fresh, restart chan struct{}
-	jobs, results         chan *streamJob
-	finished              chan string
+	last          atomic.Pointer[sentFrame]
+	speaking      atomic.Bool
+	first, fresh  chan struct{}
+	restart       chan bool // true for PTT, false for text
+	plans         chan planRequest
+	proposals     chan planAnswer
+	request       *desktopRequest // dispatch owns the current pointer
+	speech        *speechTurn     // dispatch only
+	jobs, results chan *streamJob
+	finished      chan string
 }
 
 // Run returns the cause of takeback, cancellation, or a transport failure.
@@ -104,11 +120,12 @@ func (s *StreamSession) Run(parent context.Context) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	r := &streamRun{
 		StreamSession: s,
-		first:         make(chan struct{}), fresh: make(chan struct{}, 1), restart: make(chan struct{}),
+		first:         make(chan struct{}), fresh: make(chan struct{}, 1), restart: make(chan bool),
+		plans: make(chan planRequest, 1), proposals: make(chan planAnswer, 1),
 		jobs: make(chan *streamJob, 64), results: make(chan *streamJob, 64), finished: make(chan string, 64),
 	}
 	var wg sync.WaitGroup
-	for _, pump := range []func(context.Context) error{r.audio, r.frames, r.execute, r.respond} {
+	for _, pump := range []func(context.Context) error{r.audio, r.frames, r.execute, r.respond, r.plan} {
 		wg.Go(func() {
 			if err := pump(ctx); err != nil {
 				cancel(err)
@@ -132,7 +149,7 @@ func (r *streamRun) audio(ctx context.Context) error {
 			if chunk.Start {
 				r.speaking.Store(true)
 				select {
-				case r.restart <- struct{}{}:
+				case r.restart <- true:
 				case <-ctx.Done():
 					return ctx.Err()
 				}
@@ -223,7 +240,7 @@ func (r *streamRun) frames(ctx context.Context) error {
 				return context.Canceled
 			}
 			select {
-			case r.restart <- struct{}{}:
+			case r.restart <- false:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -244,13 +261,18 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 	events := r.Session.Events()
 	pending := make(map[string]context.CancelFunc)
 	var transcript, transcriptID, reply, speechID string
+	var manualTurn uint64
 	var hadTool, inSpeech, finishing bool
 	batch := new(streamBatch)
 	active := r.ResumeActive
+	r.request = newDesktopRequest(ctx)
+	defer func() { r.request.cancel() }()
 	// Never restore permission from an incomplete utterance. We may
 	// have lost its final words, including an instruction to cancel.
-	defer func() { r.ResumeActive = active && !inSpeech && !r.speaking.Load() }()
+	defer func() { r.ResumeActive = active && !inSpeech && r.speech == nil && !r.speaking.Load() }()
 	reset := func(authorized bool) {
+		r.request.cancel()
+		r.request, r.speech = newDesktopRequest(ctx), nil
 		for _, stop := range pending {
 			stop()
 		}
@@ -261,9 +283,16 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-r.restart:
+		case manual := <-r.restart:
 			reset(true)
+			speechID = ""
 			inSpeech = false
+			if manual {
+				manualTurn++
+				r.beginSpeech("")
+			}
+		case proposal := <-r.proposals:
+			r.acceptProposal(proposal)
 		case id := <-r.finished:
 			pending[id]()
 			delete(pending, id)
@@ -275,18 +304,58 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			if !ok {
 				return io.EOF
 			}
+			if e.Turn != 0 && e.Turn != manualTurn {
+				continue // queued before the next StartTurn
+			}
+			if r.speech != nil && (e.Kind == stream.EventLiveTranscript || e.Kind == stream.EventSpeechEnd || e.Kind == stream.EventLiveUnavailable) {
+				if r.speech.id == "" && e.Turn == 0 || r.speech.id != "" && (e.ID != r.speech.id || e.Turn != 0) {
+					continue // stale VAD during a press, or a late manual acknowledgement
+				}
+			}
 			frame, received := r.last.Load(), time.Now()
 			// Cancel desktop work before calling out to the UI. Restoring
 			// the cursor via compositor IPC can itself take some time.
 			switch e.Kind {
 			case stream.EventSpeechStart:
+				if r.speech != nil && r.speech.id == "" {
+					continue // delayed VAD from before a manual press
+				}
 				reset(false)
 				speechID, inSpeech, r.seenVAD = e.ID, true, true
+				r.beginSpeech(speechID)
+			case stream.EventLiveTranscript:
+				if !r.speechMatches(e.ID) {
+					continue
+				}
+				if r.partial(e.Text) {
+					return context.Canceled
+				}
+			case stream.EventLiveUnavailable:
+				if r.speechMatches(e.ID) {
+					r.speech.cancel()
+				}
 			case stream.EventSpeechEnd:
+				if e.Turn != 0 {
+					if r.speech == nil || r.speaking.Load() {
+						continue
+					}
+					if e.ID == "" {
+						reset(false)
+						r.emit(Event{Kind: "done"})
+						continue
+					}
+					speechID = e.ID
+				}
 				if inSpeech && speechID == e.ID {
 					inSpeech, active = false, true
 				}
+				if err := r.finishSpeech(ctx, e.ID); err != nil {
+					return err
+				}
 			case stream.EventTranscript:
+				if e.ID != "" && (r.speech != nil && r.speech.id == "" || speechID != "" && speechID != e.ID) {
+					continue
+				}
 				if e.Final || transcriptID != e.ID {
 					transcript = e.Text
 				} else {
@@ -295,6 +364,9 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				transcriptID = e.ID
 				if kind, _ := MatchLocal(transcript, nil); kind == LocalStop {
 					return context.Canceled
+				}
+				if e.Final && r.request.stopEarly != nil && speechHold.MatchString(speechDictation.Split(transcript, 2)[0]) {
+					r.request.stopEarly()
 				}
 				// Item transcriptions can arrive after the corresponding
 				// response. Only VAD or PTT authorizes these turns. Untagged
@@ -307,6 +379,9 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				}
 			case stream.EventToolCancel:
 				if len(e.IDs) == 0 {
+					if r.speech != nil || r.request.handoffPending.Load() {
+						continue
+					}
 					reset(false)
 				}
 				for _, id := range e.IDs {
@@ -331,7 +406,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				r.emit(Event{Kind: "reply", Text: reply})
 			case stream.EventTurnEnd:
 				// A provider turn can end in the middle of a sequence of tools.
-				if active && !hadTool && !inSpeech && !r.speaking.Load() {
+				if active && !hadTool && !inSpeech && !r.speaking.Load() && r.speech == nil && !r.request.handoffPending.Load() {
 					// Even a silent final turn must release the desktop.
 					// Drain any pending cancellation before handing back.
 					reset(false)
@@ -359,20 +434,24 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				r.recent[r.next] = e.ID
 				r.next = (r.next + 1) % len(r.recent)
 				hadTool = true
-				j := r.prepare(e, frame, received, active, inSpeech || r.speaking.Load())
+				j := r.prepare(e, frame, received, active && r.speech == nil && !r.request.handoffPending.Load(), inSpeech || r.speaking.Load())
 				if j.complete {
 					active = false
 				}
 				j.batch, j.more = group, e.MoreInBatch
 				j.ctx, pending[e.ID] = context.WithCancel(ctx)
-				r.jobs <- j // bounded by pending, including work already in flight
+				select {
+				case r.jobs <- j:
+				default:
+					return errors.New("stream: desktop queue full")
+				}
 			}
 		}
 	}
 }
 
 func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time, active, speaking bool) *streamJob {
-	j := &streamJob{timing: StreamTiming{ID: e.ID, Name: e.Name, Received: received}}
+	j := &streamJob{request: r.request, timing: StreamTiming{ID: e.ID, Name: e.Name, Received: received}}
 	if frame != nil {
 		j.shot = frame.shot
 		j.timing.FrameStarted, j.timing.FrameSent = frame.shot.StartedAt, frame.at
@@ -386,6 +465,7 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 	if j.timing.Err != nil {
 		return j
 	}
+	j.action.focusedOnly = r.GroundClicks
 	switch {
 	case speaking && (heldWhileSpeaking(j.action) || j.action.Op == "reply" || j.action.Op == "done"):
 		j.timing.Err = errors.New("wait until the user finishes speaking")
@@ -411,6 +491,14 @@ func (r *streamRun) execute(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case j := <-r.jobs:
+			if j.finalize != "" {
+				if j.ctx.Err() == nil {
+					if err := r.handoff(ctx, j); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			if j.ctx.Err() == nil {
 				if j.batch.failed && j.timing.Err == nil {
 					j.timing.Err = errors.New("skipped after earlier action failed or was cancelled")
@@ -419,6 +507,9 @@ func (r *streamRun) execute(ctx context.Context) error {
 			}
 			if j.timing.Err != nil || j.ctx.Err() != nil {
 				j.batch.failed = true
+			}
+			if j.early {
+				continue // report these once, via the final audio handoff
 			}
 			select {
 			case r.results <- j:
@@ -432,11 +523,17 @@ func (r *streamRun) execute(ctx context.Context) error {
 func (r *streamRun) perform(j *streamJob) {
 	a := j.action
 	t := &j.timing
-	if t.Err == nil && a.X != nil {
+	if t.Err == nil && a.X != nil && a.Icon == "" {
 		// A queued call must never jump to a different output after focus moves.
 		if latest := r.Screen.Latest(); j.shot == nil || latest == nil || latest.Monitor != j.shot.Monitor {
 			t.Err = errors.New("screen changed monitors or is not ready")
 		}
+	}
+	if !j.complete && !j.early && j.request.clicks.blocked != nil {
+		// A failed lookup is not permission to start guessing or to type
+		// into whatever had focus. Allow the model one clarification turn.
+		t.Err = j.request.clicks.blocked
+		j.complete, j.terminal = true, true
 	}
 	if j.complete {
 		say := a.Text
@@ -447,6 +544,8 @@ func (r *streamRun) perform(j *streamJob) {
 			r.emit(Event{Kind: "reply", Text: say})
 		}
 		j.result = "ok"
+	} else if t.Err == nil && j.request.alreadyPerformed(a) {
+		j.result = "Already performed during this utterance. Continue from the current screen. Do not repeat."
 	} else if t.Err == nil {
 		r.emit(Event{Kind: "state", State: "acting", Step: j.step})
 		ev := Event{Kind: "action", Op: a.Op, Summary: a.Summary()}
@@ -455,9 +554,40 @@ func (r *streamRun) perform(j *streamJob) {
 		}
 		r.emit(ev)
 		started := time.Now()
-		j.result, t.Err = r.Hands.Exec(j.ctx, a, j.shot)
+		switch {
+		case a.Op == "click" && (r.GroundClicks || a.Label != "" || a.Icon != ""):
+			j.result, t.Err = r.groundedClick(j)
+		case r.GroundClicks && (a.Op == "browser_click" || a.Op == "browser_type" || a.Op == "browser_eval"):
+			t.Err = errors.New("use click with the exact control label and type into a verified field")
+		default:
+			j.result, t.Err = r.Hands.Exec(j.ctx, a, j.shot)
+		}
 		j.visual = t.Err == nil && a.Op != "browser_elements" && a.Op != "browser_eval" && a.Op != "shell"
 		if j.visual {
+			if j.early {
+				j.request.progress = append(j.request.progress, a)
+			} else {
+				j.request.changedSinceSpeech = true
+			}
+			if r.GroundClicks && a.Op == "click" {
+				// OCR and close-up verification may span several frames.
+				// A frame received during lookup cannot show this click.
+				started = time.Now()
+			}
+			j.request.lastVisual = started
+			switch a.Op {
+			case "open_url", "browser_navigate", "launch":
+				j.request.expectedSite = ""
+				if site, ok := strings.CutPrefix(actionIdentity(a), "site "); ok {
+					j.request.expectedSite = site
+				}
+			case "key":
+				j.request.expectedSite = ""
+			case "click":
+				if !j.early {
+					j.request.expectedSite = ""
+				}
+			}
 			j.batch.visualAt = started
 		}
 	}

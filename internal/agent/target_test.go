@@ -1,0 +1,145 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/jpeg"
+	"strings"
+	"testing"
+
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/stream"
+)
+
+func TestNamedClickAlwaysDropsCoordinates(t *testing.T) {
+	a, err := ParseStreamTool("click", []byte(`{"x":888,"y":12,"label":" Compose "}`))
+	if err != nil || a.Label != "Compose" || a.X != nil || a.Y != nil || a.Count != 1 || a.Summary() != "click Compose" {
+		t.Fatalf("%+v %v", a, err)
+	}
+	for _, bad := range []struct{ name, data string }{
+		{"click", `{"x":23,"y":14,"label":""}`},
+		{"click", `{"label":" \n "}`},
+		{"click_icon", `{"label":"Send","x":450,"y":128}`},
+		{"click_icon", `{"target":"pencil"}`},
+		{"click_icon", `{"target":"pencil","x":1001,"y":12}`},
+	} {
+		if _, err := ParseStreamTool(bad.name, []byte(bad.data)); err == nil {
+			t.Fatalf("accepted %q", bad.data)
+		}
+	}
+}
+
+func TestMissPreventsFurtherInputAcrossBatches(t *testing.T) {
+	r := newStreamRig()
+	r.s.GroundClicks = true
+	r.s.Hands.TypeText = func(context.Context, string) error { t.Error("typed into wrong field"); return nil }
+	r.run(t, true)
+	r.events <- call("wrong", "click", clickArgs)
+	r.expect(t, "wrong false ERROR")
+	r.events <- call("again", "click_icon", `{"target":"pen","x":300,"y":400}`)
+	r.events <- call("type", "type", `{"text":"private"}`)
+	r.expect(t, "again true ERROR", "type true ERROR")
+	if len(r.keys.log) > 0 {
+		t.Fatal(r.keys.log)
+	}
+	if x, y, _ := r.ptr.CursorPos(); x != 0 || y != 0 {
+		t.Fatal("hovered an unverified point")
+	}
+}
+
+type iconCheckRig struct {
+	*streamRig
+	answer string
+}
+
+func (s iconCheckRig) Preview(_ context.Context, req stream.PreviewRequest) (json.RawMessage, error) {
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(req.JPEG))
+	if err != nil || req.Tool.Name != "verify" || cfg.Width != 384 || cfg.Height != 224 || !strings.Contains(req.Text, "pencil") {
+		return nil, errors.New("bad preview context")
+	}
+	return json.RawMessage(s.answer), nil
+}
+
+type missPointer struct{ fakePointer }
+
+func (p *missPointer) CursorPos() (float64, float64, error) {
+	x, y, e := p.fakePointer.CursorPos()
+	return x + 13, y, e
+}
+
+func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
+	for _, mode := range []string{"verified", "rejected", "moved", "warped-wrong", "wrong-window", "overlay", "lost-focus"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newStreamRig()
+			v := iconCheckRig{r, `{"match":true}`}
+			if mode == "rejected" {
+				v.answer = `{"match":false}`
+			}
+			if mode == "warped-wrong" {
+				r.s.Hands.Pointer = &missPointer{}
+			}
+			base := *r.Latest()
+			base.Width, base.Height = 320, 180
+			render := func(shade byte) *screen.Shot {
+				s := base
+				img := image.NewGray(image.Rect(0, 0, s.Width, s.Height))
+				for i := range img.Pix {
+					img.Pix[i] = shade
+				}
+				var b bytes.Buffer
+				if err := jpeg.Encode(&b, img, nil); err != nil {
+					t.Fatal(err)
+				}
+				s.JPEG = b.Bytes()
+				return &s
+			}
+			before, after := render(170), render(10)
+			n := 0
+			r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				n++
+				if mode == "moved" && n > 1 {
+					return after, nil
+				}
+				return before, nil
+			}
+			calls := 0
+			r.s.FocusedWindow = func() (*hypr.Window, error) {
+				calls++
+				w := &hypr.Window{Address: "a", At: [2]int{-2560, 100}, Size: [2]int{2560, 1440}}
+				if mode == "wrong-window" {
+					w.Size[0] = 200
+				}
+				if mode == "lost-focus" && calls > 1 {
+					w.Address = "b"
+				}
+				return w, nil
+			}
+			r.s.IgnoreTarget = func(*screen.Shot, float64, float64) bool { return mode == "overlay" }
+			r.s.Session = v
+			r.s.GroundClicks = true
+			r.run(t, true)
+			r.events <- call("i", "click_icon", `{"target":"pencil","x":500,"y":500}`)
+			result := streamRead(t, r.writes)
+			if mode == "verified" {
+				if !strings.Contains(result, "verified click dispatched") || len(r.keys.log) != 1 {
+					t.Fatal(result, r.keys.log)
+				}
+				return
+			}
+			if !strings.Contains(result, "ERROR") || len(r.keys.log) > 0 {
+				t.Fatal(result, r.keys.log)
+			}
+		})
+	}
+}
+
+func TestDifferentPageIsNotDuplicateLaunch(t *testing.T) {
+	d := desktopRequest{progress: []Action{{Op: "open_url", URL: "mail.google.com"}}}
+	if d.alreadyPerformed(Action{Op: "open_url", URL: "https://mail.google.com/mail/u/2/#inbox/messageID"}) {
+		t.Fatal("suppressed deep link")
+	}
+}

@@ -33,19 +33,38 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 	}
 	a := Action{Op: name}
 	switch name {
-	case "click":
+	case "click", "click_icon":
 		var p struct {
-			X, Y   *float64
-			Button string
-			Count  *int
+			X, Y          *float64
+			Label, Target *string
+			Button        string
+			Count         *int
 		}
 		if err := decode(&p); err != nil {
 			return Action{}, err
 		}
-		if !validPoint(p.X, p.Y) {
-			return Action{}, fmt.Errorf("click needs x,y in 0..1000")
+		a.Op = "click"
+		if name == "click" && p.Label != nil {
+			a.Label = strings.TrimSpace(*p.Label)
+			if !validTarget(a.Label) || p.Target != nil {
+				return Action{}, fmt.Errorf("click needs one exact visible label")
+			}
+			// Never reuse model coordinates for a named target.
+		} else {
+			if !validPoint(p.X, p.Y) || p.Label != nil {
+				return Action{}, fmt.Errorf("%s needs x,y in 0..1000", name)
+			}
+			if name == "click_icon" {
+				if p.Target == nil || !validTarget(strings.TrimSpace(*p.Target)) {
+					return Action{}, fmt.Errorf("click_icon needs a visual description")
+				}
+				a.Icon = strings.TrimSpace(*p.Target)
+			} else if p.Target != nil {
+				return Action{}, fmt.Errorf("click needs label")
+			}
+			a.X, a.Y = p.X, p.Y
 		}
-		a.X, a.Y, a.Normalized = p.X, p.Y, true
+		a.Normalized = true
 		a.Count = 1
 		switch p.Button {
 		case "", "left":
@@ -174,4 +193,8 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 
 func validPoint(x, y *float64) bool {
 	return x != nil && *x >= 0 && *x <= 1000 && y != nil && *y >= 0 && *y <= 1000
+}
+
+func validTarget(s string) bool {
+	return s != "" && len(s) <= 192 && !strings.ContainsAny(s, "\x00\r\n")
 }
