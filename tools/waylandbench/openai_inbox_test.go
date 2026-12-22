@@ -19,24 +19,29 @@ import (
 	"github.com/ribeck18/omadive/internal/stream"
 )
 
-// TestOpenAIInbox explicitly opts into one billable request. Never inherit
+// TestOpenAIInbox explicitly opts into one short billable trial. Never inherit
 // a real display, profile, microphone, launch command or desktop input device.
 func TestOpenAIInbox(t *testing.T) {
 	mode := os.Getenv("OMADIVE_OPENAI_INBOX")
 	switch mode {
 	case "":
-		t.Skip("set OMADIVE_OPENAI_INBOX to ptt, vad or typed for a billable test")
-	case "ptt", "vad", "typed":
+		t.Skip("set OMADIVE_OPENAI_INBOX to ptt, browser, vad or typed for a billable test")
+	case "ptt", "vad", "typed", "browser":
 	default:
 		t.Fatal("invalid OMADIVE_OPENAI_INBOX mode")
 	}
-	voice, manual := mode != "typed", mode == "ptt"
+	newWindow := mode == "browser"
+	voice, manual := mode != "typed", mode == "ptt" || newWindow
+	path := "testdata/command.opus"
+	if newWindow {
+		path = "testdata/browser.opus"
+	}
 	var pcm []byte
 	if voice {
 		// Fixed AI-generated voice fixture. Decode at the microphone's rate.
 		var err error
 		pcm, err = exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error",
-			"-i", "testdata/command.opus", "-t", "10", "-ac", "1", "-ar", "16000", "-f", "s16le", "-").Output()
+			"-i", path, "-t", "12", "-ac", "1", "-ar", "16000", "-f", "s16le", "-").Output()
 		if err != nil || len(pcm) == 0 {
 			t.Fatalf("decoding synthetic audio with ffmpeg: %v", err)
 		}
@@ -51,34 +56,24 @@ func TestOpenAIInbox(t *testing.T) {
 	}
 	mon := hypr.Monitor{Name: "HEADLESS-1", Width: 5120, Height: 2880, Scale: 2, Focused: true}
 	ptr, browser, id := desktopPage(t, mon, "testdata/inbox.html", "")
-	ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	var opened, released, committed, clicked atomic.Bool
-	var partials atomic.Int64
+	var released, committed, clickRequested, clicked atomic.Bool
+	var partials, responses atomic.Int64
 	var start time.Time
 	elapsed := func() time.Duration { return time.Since(start).Round(time.Millisecond) }
-	open := func() error {
-		if opened.Load() {
-			return errors.New("duplicate launch")
-		}
+	fixture := &fixtureBrowser{virtualPointer: ptr, showInbox: func() error {
 		if _, err := browser.Eval(ctx, id, "showInbox(false)"); err != nil {
 			return err
 		}
-		opened.Store(true)
 		if voice {
 			t.Log(elapsed(), "inbox visible")
 		}
 		return nil
-	}
-	hands := &agent.Hands{FastMode: true, Pointer: ptr, Keys: ptr, Start: func(name string, args ...string) error {
-		if !voice || name != "xdg-open" || len(args) != 1 || strings.TrimSuffix(args[0], "/") != "https://mail.google.com" {
-			return errors.New("unexpected launch")
-		}
-		return open()
 	}}
 	text := make(chan string, 1)
 	if !voice {
-		if err := open(); err != nil {
+		if err := fixture.open(); err != nil {
 			t.Fatal(err)
 		}
 		text <- "Click the Compose button in my email."
@@ -98,6 +93,7 @@ func TestOpenAIInbox(t *testing.T) {
 			playSpeech(ctx, audio, pcm, manual, func() {
 				released.Store(true)
 				t.Log(elapsed(), "end of fixture audio")
+				cancel()
 			})
 		}
 	}
@@ -105,9 +101,12 @@ func TestOpenAIInbox(t *testing.T) {
 		start = time.Now()
 		go play()
 	}
+	// Deliberately offer a competing mail app shortcut. The new-window
+	// instruction must take precedence over the apparent shortcut.
+	prompt := stream.DesktopPrompt("SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor", "theme list — List installed themes", "My usual email service is Gmail.")
 	session, err := (stream.OpenAI{}).Connect(ctx, stream.SessionConfig{
 		APIKey: key, Model: cfg.OpenAIModel, LiveTranscription: voice, ManualPTT: manual,
-		SystemPrompt: stream.SystemPrompt("", ""), Tools: stream.DesktopTools("openai"),
+		SystemPrompt: prompt, Tools: stream.DesktopTools("openai"),
 	})
 	if err != nil {
 		if manual {
@@ -121,29 +120,35 @@ func TestOpenAIInbox(t *testing.T) {
 		t.Log(elapsed(), "main socket ready")
 	}
 	loop := agent.StreamSession{
-		Session: session, Screen: capture, Hands: hands, Audio: audio, Text: text, GroundClicks: true, MaxSteps: 2,
-		FocusedWindow: func() (*hypr.Window, error) {
-			w := &hypr.Window{Address: "fixture", Class: "chromium", Size: [2]int{2560, 1440}}
-			if opened.Load() {
-				w.Title = "Inbox - Gmail"
-			}
-			return w, nil
-		},
+		Session: session, Screen: capture, Hands: fixture.hands(), Audio: audio, Text: text, GroundClicks: true,
+		MaxSteps: 3, FocusedWindow: fixture.focus,
 		CaptureLabel: func(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
 			return screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
 		},
 		Allow: func(a agent.Action) bool {
-			if committed.Load() || released.Load() {
+			if committed.Load() || released.Load() || clickRequested.Load() {
 				return false
 			}
-			return voice && a.Op == "open_url" && a.URL == "mail.google.com" ||
-				a.Op == "click" && strings.EqualFold(a.Label, "compose") && a.Count == 1 && a.Button == 0
+			switch a.Op {
+			case "browser_new_window":
+				return voice && (a.URL == "" || a.URL == "about:blank" || gmailURL(a.URL))
+			case "open_url", "browser_navigate":
+				return voice && (!newWindow || fixture.newWindow.Load()) && gmailURL(a.URL)
+			case "click":
+				return (!newWindow || fixture.newWindow.Load()) && strings.EqualFold(a.Label, "compose") && a.Count == 1 && a.Button == 0 && !clickRequested.Swap(true)
+			}
+			return false
 		},
 		OnTiming: func(m agent.StreamTiming) {
 			t.Log(elapsed(), m.Name, m.Targeting, "early", m.Early, "error", m.Err)
-			if m.Name != "click" || m.Err != nil {
+			if m.Err != nil {
+				cancel()
 				return
 			}
+			if m.Name != "click" {
+				return
+			}
+			defer cancel()
 			// The input write can precede delivery to Chromium.
 			if _, err := browser.Eval(ctx, id, "firstClick"); err != nil {
 				t.Error(err)
@@ -156,28 +161,28 @@ func TestOpenAIInbox(t *testing.T) {
 			}
 			clicked.Store(true)
 			t.Log(elapsed(), "one trusted click, draft visible")
-			if !voice {
-				cancel()
-			}
 		},
 		OnStream: func(e stream.Event) {
 			switch e.Kind {
 			case stream.EventLiveTranscript:
-				partials.Add(1)
+				if partials.Add(1) <= 12 {
+					t.Log(elapsed(), "synthetic transcript", e.Text)
+				}
 			case stream.EventLiveUnavailable, stream.EventError:
 				t.Error(e.Err)
 				cancel()
 			case stream.EventSpeechEnd:
 				committed.Store(true)
-				t.Log(elapsed(), "speech committed")
+				cancel()
 			case stream.EventToolCall:
-				// Observe the first proposed continuation, never execute it.
-				t.Log(elapsed(), "main response proposed", e.Name)
-				if voice || e.Name != "click" {
+				t.Log(elapsed(), "revision", e.Live, "proposed", e.Name, string(e.Args))
+				if voice && e.Live == 0 || !voice && e.Name != "click" {
 					cancel()
 				}
 			case stream.EventTurnEnd:
-				if voice {
+				// A live turn end precedes execution and the next partial.
+				// Bound spend even if the model repeatedly yields.
+				if voice && (e.Live == 0 || responses.Add(1) > 10) {
 					cancel()
 				}
 			}
@@ -190,14 +195,14 @@ func TestOpenAIInbox(t *testing.T) {
 	err = loop.Run(ctx)
 	cancel()
 	<-feedDone
-	t.Log(elapsed(), "partials", partials.Load())
-	if !errors.Is(err, context.Canceled) || !clicked.Load() || voice && (partials.Load() == 0 || !committed.Load() || !released.Load()) {
+	t.Log(elapsed(), "partials", partials.Load(), "live responses", responses.Load())
+	if !errors.Is(err, context.Canceled) || !clicked.Load() || voice && partials.Load() == 0 {
 		t.Fatalf("incomplete %s trial, draft=%t commit=%t, session error %v", mode, clicked.Load(), committed.Load(), err)
 	}
 }
 
-// Feed microphone-sized chunks in real time. In VAD mode follow the spoken
-// command with silence so the provider has to detect both boundaries.
+// Feed microphone-sized chunks in real time. Stop before a release or
+// trailing silence could trigger an ordinary post-speech response.
 func playSpeech(ctx context.Context, audio chan<- agent.AudioChunk, pcm []byte, manual bool, end func()) {
 	send := func(a agent.AudioChunk) bool {
 		select {
@@ -213,30 +218,17 @@ func playSpeech(ctx context.Context, audio chan<- agent.AudioChunk, pcm []byte, 
 	pcm = append(make([]byte, 4800), pcm...) // 150 ms pre-roll
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
-	for silence := 0; silence < 70; {
+	for len(pcm) > 0 {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 		}
-		if len(pcm) > 0 {
-			n := min(800, len(pcm))
-			if !send(agent.AudioChunk{PCM: pcm[:n]}) {
-				return
-			}
-			pcm = pcm[n:]
-			continue
-		}
-		if silence == 0 {
-			end()
-			if manual {
-				send(agent.AudioChunk{End: true})
-				return
-			}
-		}
-		if !send(agent.AudioChunk{PCM: make([]byte, 800)}) {
+		n := min(800, len(pcm))
+		if !send(agent.AudioChunk{PCM: pcm[:n]}) {
 			return
 		}
-		silence++
+		pcm = pcm[n:]
 	}
+	end()
 }
