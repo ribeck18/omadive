@@ -71,7 +71,7 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Error("unbounded handshake")
 				}
-				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || !sc.VoiceReply || len(sc.Tools) == 0 || sc.SystemPrompt == "" {
+				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || sc.VoiceReply != (name == "gemini") || len(sc.Tools) == 0 || sc.SystemPrompt == "" {
 					t.Error("unexpected direct session parameters")
 				}
 				return nil
@@ -217,12 +217,12 @@ func TestLiveIPC(t *testing.T) {
 }
 
 func TestDirectStatus(t *testing.T) {
-	s := &ipc.Status{Provider: "openai", Model: "gpt-realtime", AlwaysLive: true, StreamConnected: true, StreamFPS: 4.5}
+	s := &ipc.Status{Provider: "openai", Model: "gpt-6.1-terra", AlwaysLive: true, StreamConnected: true, StreamFPS: 4.5}
 	var b bytes.Buffer
 	if err := printStatus(&b, s, false); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"openai", "gpt-realtime", "always-live", "connected", "stream fps", "4.5"} {
+	for _, want := range []string{"openai", "gpt-6.1-terra", "always-live", "connected", "stream fps", "4.5"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q in %q", want, b.String())
 		}

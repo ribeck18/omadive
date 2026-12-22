@@ -52,7 +52,7 @@ example, a still desktop can produce this status.
 {
   "state": "idle",
   "ready": true,
-  "model": "gpt-realtime",
+  "model": "gpt-6.1-terra",
   "provider": "openai",
   "always_live": true,
   "stream_connected": true,

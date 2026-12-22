@@ -25,8 +25,8 @@ When the plugin is linked to a checkout, **Start** uses the newer executable
 from `bin/omadive` or `omadive` in that checkout. Packaged plugins and
 checkouts without a build use `omadive` from the shell's PATH.
 
-With Gemini or OpenAI, continuous listening shares the microphone and screen
-with the selected provider. A dot marks a connected provider session,
+Continuous listening shares microphone audio with Gemini or OpenAI. Gemini
+receives screen changes. OpenAI receives screenshots with action requests. A dot marks a connected provider session,
 including a typed request while listening is paused. The tooltip and popup
 show its recent frame rate. A still screen can drop to 0 FPS while the
 session is connected. If a command fails, the popup shows the daemon's

@@ -303,6 +303,11 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			if !ok {
 				return io.EOF
 			}
+			select {
+			case <-e.Obsolete:
+				continue
+			default:
+			}
 			if r.speech != nil && e.ID != r.speech.id && (e.Kind == stream.EventLiveTranscript || e.Kind == stream.EventSpeechEnd || e.Kind == stream.EventLiveUnavailable) {
 				continue // late event from a superseded utterance
 			}

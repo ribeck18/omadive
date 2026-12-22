@@ -4,7 +4,7 @@ December 21, 2026 · Local branch `codex/direct-streaming`
 
 > **Historical results.** These measurements predate continuous listening by
 > default, immediate transcript scheduling, tab recovery and the revised click
-> path. They describe the earlier build. See the [current setup and controls](../README.md)
+> path. They predate the move to Terra and do not measure its performance. See the [current setup and controls](../README.md)
 > and [architecture](ARCHITECTURE.md) for today's behavior.
 
 ## What changed in that build

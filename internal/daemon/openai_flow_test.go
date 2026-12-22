@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,10 +56,17 @@ type flowMessage struct {
 	Type    string
 	Audio   []byte
 	Session struct {
-		Instructions string
-		Tools        []stream.ToolDecl
+		Type  string
+		Audio struct {
+			Input struct{ Transcription struct{ Model string } }
+		}
 	}
-	Item struct {
+}
+
+type flowRequest struct {
+	Instructions, Model string
+	Tools               []stream.ToolDecl
+	Input               []struct {
 		Type, Output string
 		CallID       string `json:"call_id"`
 		Content      []struct {
@@ -66,10 +74,7 @@ type flowMessage struct {
 			ImageURL string `json:"image_url"`
 		}
 	}
-	Response struct {
-		Metadata     map[string]string
-		Conversation string
-	}
+	respond chan string
 }
 
 // Drive the real daemon, audio pumps, two OpenAI sockets and desktop executor.
@@ -110,11 +115,11 @@ func TestDirectOpenAIFlowWhileSpeaking(t *testing.T) {
 	feed()
 	p.call("2", "type", `{"text":"Copper Sky"}`, first, 2)
 	p.call("3", "done", `{}`, first, 3)
-	p.until("function_call_output")
+
 	p.speak(more)
 	p.call("4", "type", `{"text":"\nTuesday","submit":true}`, first+more, 3)
-	p.call("5", "done", `{}`, first+more, 4)
-	p.until("function_call_output")
+	p.next(first+more, 4).respond <- `{"status":"completed","output":[]}`
+	p.audio()
 	if p.samples < 4800 {
 		t.Fatal("microphone audio did not reach the primary session while working")
 	}
@@ -129,14 +134,11 @@ func TestDirectOpenAIFlowWhileSpeaking(t *testing.T) {
 		}
 	}
 	p.send(p.primary, `{"type":"input_audio_buffer.committed","item_id":"full"}`)
-	// The final model sees the full audio and mistakenly proposes repeating
-	// the title under a new call ID. A call-ID cache alone cannot prevent it.
-	p.call("repeat", "type", `{"text":"Copper Sky"}`, "", 4)
-	if r := p.until("response.create").Response; r.Metadata["omadive_live"] != "" || r.Conversation == "none" {
-		t.Fatal("final audio did not continue the same conversation")
-	}
-	p.send(p.primary, `{"type":"response.created","response":{"id":"final"}}`)
-	p.send(p.primary, `{"type":"response.done","response":{"id":"final","status":"completed","output":[]}}`)
+	p.send(p.primary, `{"type":"conversation.item.input_audio_transcription.completed","item_id":"full","transcript":"A scratch note titled Copper Sky please with a line for Tuesday and a newline"}`)
+	// Propose the same title under a new call ID. A call-ID cache alone cannot prevent it.
+	p.call("repeat", "type", `{"text":"Copper Sky"}`, first+more, 4)
+	r := p.next(first+more, 4)
+	r.respond <- `{"status":"completed","output":[]}`
 	for f.d.snapshot().State != "idle" {
 		select {
 		case <-p.ctx.Done():
@@ -161,19 +163,20 @@ func TestDirectOpenAIFlowWhileSpeaking(t *testing.T) {
 }
 
 type flowServer struct {
-	t                  *testing.T
-	ctx                context.Context
-	primary, asr       *websocket.Conn
-	images             [4][]byte
-	result, transcript string
-	frame, samples     int
-	revision           uint64
+	t            *testing.T
+	ctx          context.Context
+	primary, asr *websocket.Conn
+	images       [4][]byte
+	prompt       string
+	results      []string
+	requests     chan flowRequest
+	samples      int
 }
 
 func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	p := &flowServer{t: t, ctx: ctx}
+	p := &flowServer{t: t, ctx: ctx, prompt: prompt, requests: make(chan flowRequest, 1)}
 	// Distinct, full-size JPEGs catch accidental use of a small preview budget.
 	rng := rand.New(rand.NewPCG(1, 2))
 	for i := range p.images {
@@ -194,7 +197,31 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 	}
 
 	main, side := make(chan *websocket.Conn, 1), make(chan *websocket.Conn, 1)
+	var first atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/responses" {
+			var r flowRequest
+			if err := json.NewDecoder(req.Body).Decode(&r); err != nil {
+				t.Error(err)
+				return
+			}
+			r.respond = make(chan string, 1)
+			select {
+			case p.requests <- r:
+			case <-ctx.Done():
+				return
+			}
+			select {
+			case data := <-r.respond:
+				fmt.Fprint(w, data)
+			case <-ctx.Done():
+			case <-req.Context().Done():
+			}
+			return
+		}
+		if req.URL.Query().Get("intent") != "transcription" {
+			t.Error("expected transcription-only WebSocket")
+		}
 		c, err := websocket.Accept(w, req, nil)
 		if err != nil {
 			t.Error(err)
@@ -203,7 +230,7 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 		defer c.CloseNow()
 		c.SetReadLimit(1 << 20)
 		ch := main
-		if req.URL.Query().Get("intent") == "transcription" {
+		if first.Swap(true) {
 			ch = side
 		}
 		select {
@@ -214,7 +241,7 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 	}))
 	t.Cleanup(server.Close)
 	t.Cleanup(cancel)
-	f.d.direct.provider = stream.OpenAI{URL: server.URL}
+	f.d.direct.provider = stream.OpenAI{URL: server.URL, ResponsesURL: server.URL + "/v1/responses"}
 	connect := func(ch chan *websocket.Conn) *websocket.Conn {
 		t.Helper()
 		select {
@@ -223,8 +250,9 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 			if m.Type != "session.update" {
 				t.Fatalf("expected configuration, got %q", m.Type)
 			}
-			if ch == main && (m.Session.Instructions != prompt || len(m.Session.Tools) != len(stream.DesktopTools("openai"))) {
-				t.Fatal("primary missing shortcuts, command catalog or desktop tools")
+			model := m.Session.Audio.Input.Transcription.Model
+			if m.Session.Type != "transcription" || ch == main && model != "gpt-transcribe" || ch == side && model != "gpt-live-transcribe" {
+				t.Fatal("unexpected audio setup", model)
 			}
 			p.send(c, `{"type":"session.updated"}`)
 			return c
@@ -240,7 +268,7 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 	f.d.direct.mu.Lock()
 	f.m.feed(strings.Repeat("aa", 1600))
 	f.d.direct.mu.Unlock()
-	p.until("input_audio_buffer.append")
+	p.audio()
 	p.send(p.primary, `{"type":"input_audio_buffer.speech_started","item_id":"full","audio_start_ms":0}`)
 	p.asr = connect(side)
 	return p
@@ -274,64 +302,53 @@ func (p *flowServer) speak(words string) {
 	p.send(p.asr, fmt.Sprintf(`{"type":"conversation.item.input_audio_transcription.delta","item_id":"audio","delta":%q}`, words))
 }
 
-func (p *flowServer) until(want string) flowMessage {
+func (p *flowServer) audio() {
+	m := p.read(p.primary)
+	if m.Type != "input_audio_buffer.append" {
+		p.t.Fatalf("unexpected audio event %s", m.Type)
+	}
+	p.samples += len(m.Audio) / 2
+}
+
+func (p *flowServer) next(speech string, wantFrame int) flowRequest {
 	p.t.Helper()
-	for {
-		m := p.read(p.primary)
-		switch m.Type {
-		case "input_audio_buffer.append":
-			p.samples += len(m.Audio) / 2
-			if want == m.Type {
-				return m
+	var r flowRequest
+	select {
+	case r = <-p.requests:
+	case <-p.ctx.Done():
+		p.t.Fatal("missing Terra decision")
+	}
+	if r.Model != "gpt-6.1-terra" || r.Instructions != p.prompt || len(r.Tools) != len(stream.DesktopTools("openai")) {
+		p.t.Fatal("missing model, instructions or tools")
+	}
+	var text string
+	images, outputs := 0, 0
+	for _, item := range r.Input {
+		if item.Type == "function_call_output" {
+			if outputs >= len(p.results) || item.CallID != p.results[outputs] || item.Output == "" || strings.HasPrefix(item.Output, "ERROR") {
+				p.t.Fatalf("unexpected tool result %s: %s", item.CallID, item.Output)
 			}
-		case "conversation.item.create":
-			for _, part := range m.Item.Content {
-				if part.ImageURL != "" {
-					if p.frame >= len(p.images) || part.ImageURL != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(p.images[p.frame]) {
-						p.t.Fatalf("unexpected desktop frame %d", p.frame)
-					}
-					p.frame++
-				} else {
-					p.transcript = part.Text
+			outputs++
+		}
+		for _, part := range item.Content {
+			if part.ImageURL != "" {
+				if part.ImageURL != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(p.images[wantFrame-1]) {
+					p.t.Fatalf("expected frame %d", wantFrame)
 				}
+				images++
 			}
-			if m.Item.Type == "function_call_output" {
-				if m.Item.CallID != p.result || m.Item.Output == "" || strings.HasPrefix(m.Item.Output, "ERROR") {
-					p.t.Fatalf("expected result for %q, got %q: %s", p.result, m.Item.CallID, m.Item.Output)
-				}
-				p.result = ""
-				if want == "function_call_output" {
-					return m
-				}
-			}
-		case "response.create", "input_audio_buffer.commit":
-			if m.Type != want || p.result != "" {
-				p.t.Fatalf("expected %s, got %s with pending output %q", want, m.Type, p.result)
-			}
-			return m
+			text += part.Text
 		}
 	}
+	if images != 1 || !strings.Contains(text, speech) || outputs != len(p.results) {
+		p.t.Fatalf("expected %d results and one frame, got %d results and %d frames, text %s", len(p.results), outputs, images, text)
+	}
+	return r
 }
 
 func (p *flowServer) call(id, name, args, speech string, wantFrame int) {
 	p.t.Helper()
-	r := p.until("response.create").Response
-	rev := r.Metadata["omadive_live"]
-	if r.Conversation == "none" || p.frame != wantFrame || !strings.Contains(p.transcript, speech) {
-		p.t.Fatalf("call %s: revision %q, conversation %q, frames %d, instruction %q", id, rev, r.Conversation, p.frame, p.transcript)
-	}
-	p.result = id
-	header := fmt.Sprintf(`"id":"r%s"`, id)
-	if speech != "" {
-		n, err := strconv.ParseUint(rev, 10, 64)
-		if err != nil || n <= p.revision {
-			p.t.Fatalf("expected live revision after %d, got %q", p.revision, rev)
-		}
-		p.revision = n
-		header += fmt.Sprintf(`,"metadata":{"omadive_live":%q}`, rev)
-	} else if rev != "" {
-		p.t.Fatalf("still live after speech end, revision %q", rev)
-	}
-	p.send(p.primary, `{"type":"response.created","response":{`+header+`}}`)
-	p.send(p.primary, fmt.Sprintf(`{"type":"response.done","response":{%s,"status":"completed","output":[{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}]}}`, header, id, name, args))
+	r := p.next(speech, wantFrame)
+	p.results = append(p.results, id)
+	r.respond <- fmt.Sprintf(`{"status":"completed","output":[{"type":"function_call","call_id":%q,"name":%q,"arguments":%q}]}`, id, name, args)
 }

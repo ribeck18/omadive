@@ -142,7 +142,7 @@ func Default() Config {
 	return Config{
 		Provider:         Providers[0],
 		GeminiModel:      "gemini-4-live",
-		OpenAIModel:      "gpt-realtime",
+		OpenAIModel:      "gpt-6.1-terra",
 		AlwaysLive:       true,
 		StreamFPSMax:     5,
 		FastCursor:       true,
@@ -235,6 +235,10 @@ func decode(text string) (Config, error) {
 	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
 	c.GeminiModel = strings.TrimSpace(c.GeminiModel)
 	c.OpenAIModel = strings.TrimSpace(c.OpenAIModel)
+	// Previous versions wrote a conversational model into generated configs.
+	if strings.HasPrefix(c.OpenAIModel, "gpt-realtime") {
+		c.OpenAIModel = Default().OpenAIModel
+	}
 	if err := c.validate(); err != nil {
 		return Config{}, err
 	}

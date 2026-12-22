@@ -1,6 +1,6 @@
 # Native Wayland click benchmark
 
-This opt-in Linux integration test runs the [15 × 15 click sprint](../../cmd/clickbench/index.html) on a private headless Sway desktop. It uses a disposable Chromium profile, a virtual pointer on that compositor and local WebSocket servers. No API keys, physical input devices or visible windows are needed.
+This opt-in Linux integration test runs the [15 × 15 click sprint](../../cmd/clickbench/index.html) on a private headless Sway desktop. It uses a disposable Chromium profile, a virtual pointer on that compositor and local HTTP and WebSocket servers. No API keys, physical input devices or visible windows are needed.
 
 Run as a regular user with `sway` and `chromium` on PATH. Sway must support `ext-image-copy-capture-v1` with shared memory and `wlr-virtual-pointer-v1`. The test needs permission to open private Unix sockets and listen on loopback. Sway 1.12 with the software renderer works.
 
@@ -39,7 +39,7 @@ The first speech case adds words during inference and simulates a new browser wi
 
 ## Optional live OpenAI inbox trial
 
-`TestOpenAIInbox` is a **billable** test. It skips unless `OMADIVE_OPENAI_INBOX` explicitly selects one mode. It uses the configured OpenAI key and Realtime model, a fresh private display and the synthetic inbox above. Voice modes need FFmpeg to decode the [Gmail recording](testdata/command.opus) or the [new browser recording](testdata/browser.opus). Both use AI-generated speech with OpenAI's Marin voice. The normal offline benchmark flag alone never enables this test.
+`TestOpenAIInbox` is a **billable** test. It skips unless `OMADIVE_OPENAI_INBOX` explicitly selects one mode. It uses the configured OpenAI key and Responses model, a fresh private display and the synthetic inbox above. Voice modes need FFmpeg to decode the [Gmail recording](testdata/command.opus) or the [new browser recording](testdata/browser.opus). Both use AI-generated speech with OpenAI's Marin voice. The normal offline benchmark flag alone never enables this test.
 
 ```sh
 # Choose one. Each invocation opens a separate provider session.
@@ -50,4 +50,4 @@ OMADIVE_OPENAI_INBOX=typed go test -count=1 -v -run '^TestOpenAIInbox$' ./tools/
 
 The original recording asks for Gmail, a new email to John Doe, the subject “Hello World”, a Python script and finally a send. The `browser` recording starts with “Open a new browser and go to my email” and continues with a draft request. The model receives a synthetic webmail preference and competing browser and email app shortcuts. Browser mode must open a new window and navigate in it. The harness simulates browser launches and address-bar navigation to `mail.google.com`. A fallback through `xdg-open` after opening the new window fails the test. Only a single left click on Compose can reach the page. The test ends as soon as it sees the trusted click and visible draft. It limits actions and live responses and has a 15-second timeout. The typed trial starts with the inbox visible and requests just the Compose click. No real microphone, personal shortcuts, physical input devices, mail accounts or desktop frames enter the experiment.
 
-The voice clock starts at the first of 150 ms of leading silence. Both voice modes start with the main socket connected and use server speech detection. Both must produce live transcript updates, a trusted Compose click and a visible draft **before playback ends**. This measures speech and click timing including network delays. Gmail's actual page load time and physical Hyprland input remain outside this test.
+The voice clock starts at the first of 150 ms of leading silence. Both voice modes start with the final transcription socket connected and use server speech detection. Both must produce live transcript updates, a trusted Compose click and a visible draft **before playback ends**. This measures speech and click timing including network delays. Gmail's actual page load time and physical Hyprland input remain outside this test.

@@ -383,7 +383,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	cfg := &r.d.cfg
 	s, err := r.provider.Connect(ctx, stream.SessionConfig{
 		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.DesktopTools(cfg.Provider),
-		VoiceReply: cfg.VoiceReply, Thinking: "minimal", ResumeHandle: *resume,
+		VoiceReply: cfg.Provider == "gemini" && cfg.VoiceReply, ResumeHandle: *resume,
 		LiveTranscription: cfg.Provider == "openai" && r.continuous,
 	})
 	if err != nil {
@@ -427,8 +427,11 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		})
 	}
 	defer disarm()
-	player := voice.NewPlayback(r.ctx)
-	defer player.Close()
+	var player *voice.Playback
+	if cfg.Provider == "gemini" && cfg.VoiceReply {
+		player = voice.NewPlayback(r.ctx)
+		defer player.Close()
+	}
 	var transcript, captionID string
 	loop := &r.loop
 	if *resume == "" {
@@ -461,7 +464,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			*resume = e.ResumeHandle
 			rotated = e.Kind == stream.EventGoAway
 		case stream.EventAudioOut:
-			if cfg.VoiceReply {
+			if player != nil {
 				player.WritePCM(e.Audio)
 			}
 		case stream.EventSpeechStart, stream.EventToolCancel:
@@ -469,7 +472,9 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 				return
 			}
 			disarm()
-			player.Interrupt()
+			if player != nil {
+				player.Interrupt()
+			}
 			r.d.endDrive()
 			r.d.setState("idle", nil)
 			transcript = ""
@@ -485,7 +490,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			r.mu.Unlock()
 			r.d.setState("thinking", nil)
 		case stream.EventLiveUnavailable:
-			log.Printf("stream %s live transcription unavailable, retaining final audio: %v", cfg.Provider, e.Err)
+			log.Printf("stream %s live transcription unavailable, waiting for final transcription: %v", cfg.Provider, e.Err)
 		case stream.EventLiveTranscript:
 			r.d.server.Publish(ipc.Event{Type: "transcript", Text: e.Text})
 			r.d.setState("", func(st *ipc.Status) { st.Transcript = e.Text })
@@ -552,6 +557,9 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	}
 	err = loop.Run(ctx)
 	if completed.Load() {
+		if player == nil {
+			return false, nil
+		}
 		drain, stop := context.WithTimeout(r.ctx, 12*time.Second)
 		defer stop()
 		if err := player.Drain(drain); err != nil && r.ctx.Err() == nil {

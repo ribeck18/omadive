@@ -13,7 +13,7 @@ go run ./cmd/clickbench -provider local,local-openai -seed 20261221 -csv /tmp/om
 
 The default is one minute at 5 FPS. The page records trusted clicks anywhere in its viewport. Only hits within the fixed window count toward the 150 hits/min goal. Timing starts at first target activation and includes the first capture and model turn. Browser startup and provider handshakes happen before the clock starts. Use `-seed` to replay the same sequence, `-duration` for a shorter smoke test, `-fps` for a different sampling limit and `-min-cpm` to set the pass threshold. The command exits nonzero on errors or below-threshold runs.
 
-Both local controls use a pixel detector on the JPEG. The detector receives no DOM state, seed or target coordinates. `local` exercises Gemini's WebSocket message format on loopback. `local-openai` exercises the OpenAI format, including explicit requests for the next response. These measure the local software path. They omit remote inference, network latency and provider rate limits.
+Both local controls use a pixel detector on the JPEG. The detector receives no DOM state, seed or target coordinates. `local` exercises Gemini's WebSocket message format on loopback. `local-openai` exercises the OpenAI Responses API over HTTP, including explicit requests for the next response. These measure the local software path. They omit remote inference, network latency and provider rate limits.
 
 Add `-local-delay 300ms` to test how much inference and network delay the loop can tolerate. The local server waits after each detection before returning a tool call. The model column includes this delay. This controlled experiment cannot predict a particular model’s speed or accuracy.
 

@@ -92,7 +92,7 @@ fast_cursor = false
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.Direct() || c.Provider != "openai" || c.ProviderModel() != "gpt-realtime" ||
+	if !c.Direct() || c.Provider != "openai" || c.ProviderModel() != "gpt-6.1-terra" ||
 		c.StreamFPSMax != 8 || c.StreamFPSIdle != 0.5 ||
 		!c.AlwaysLive || !c.VoiceReply || c.FastCursor || c.DesktopContext != "Use the office profile for mail." {
 		t.Fatal("streaming settings were not applied")
@@ -251,5 +251,18 @@ func TestUpdateRespectsTOMLScopeAndRefusesInvalidFiles(t *testing.T) {
 	text, err = os.ReadFile(p)
 	if err != nil || string(text) != malformed {
 		t.Fatal("malformed file changed")
+	}
+}
+
+func TestOpenAIUsesResponsesModel(t *testing.T) {
+	for _, model := range []string{"gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-2025-08-28", "gpt-6.1-terra", "gpt-6-luna"} {
+		cfg, err := decode("provider = \"openai\"\nopenai_model = \"" + model + "\"")
+		want := "gpt-6.1-terra"
+		if model == "gpt-6-luna" {
+			want = model
+		}
+		if err != nil || cfg.ProviderModel() != want {
+			t.Fatalf("%s: got %s, %v", model, cfg.ProviderModel(), err)
+		}
 	}
 }

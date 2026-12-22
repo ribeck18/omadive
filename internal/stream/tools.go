@@ -47,7 +47,7 @@ func Tools() []ToolDecl {
 }
 
 // DesktopTools adds focused browser operations for direct providers and
-// named controls for Realtime while retaining the pointer and CDP tools.
+// named controls for Terra while retaining the pointer and CDP tools.
 func DesktopTools(provider string) []ToolDecl {
 	tools := Tools()
 	for i := range tools {

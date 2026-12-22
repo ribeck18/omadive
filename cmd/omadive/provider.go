@@ -129,9 +129,9 @@ func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSessio
 	fmt.Println("Actions including typing, submissions and commands can run while you speak.")
 	if cfg.Direct() {
 		if cfg.Provider == "openai" {
-			fmt.Println("OpenAI also receives speech over a live transcription connection. The desktop model sees evolving text, focused window titles and action results.")
+			fmt.Println("OpenAI transcribes speech on live and final transcription connections. The desktop model receives text, screenshots, focused window titles and action results. No voice replies.")
 			fmt.Println("Unlabeled controls send a 384 × 224 close-up to OpenAI to check the click location.")
-			fmt.Println("Live transcription and repeated model responses can add API charges.")
+			fmt.Println("The setup check sends synthetic text. Setup, transcription and desktop requests can incur API charges.")
 		}
 		if fps := stream.FrameRate(cfg.Provider, cfg.StreamFPSMax); fps < cfg.StreamFPSMax {
 			fmt.Printf("%s limits live video to %g FPS.\n", cfg.Provider, fps)
@@ -204,15 +204,15 @@ func setupKey(in *bufio.Reader, cfg *config.Config, validate validateSession) er
 }
 
 // Confirm the server accepts this model and the daemon's tool schema.
-// The handshake sends no live desktop or microphone data.
+// OpenAI checks the schema with a synthetic, billable text request.
 func checkKey(cfg config.Config, key string, validate validateSession) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	var err error
 	if cfg.Direct() {
 		err = validate(ctx, cfg.Provider, stream.SessionConfig{
-			APIKey: key, Model: cfg.ProviderModel(), VoiceReply: cfg.VoiceReply,
-			Thinking: "minimal", SystemPrompt: stream.SystemPrompt("", ""), Tools: stream.DesktopTools(cfg.Provider),
+			APIKey: key, Model: cfg.ProviderModel(), VoiceReply: cfg.Provider == "gemini" && cfg.VoiceReply,
+			SystemPrompt: stream.SystemPrompt("", ""), Tools: stream.DesktopTools(cfg.Provider),
 		})
 	} else {
 		_, err = llm.New(cfg.BaseURL, key).Warm(ctx)

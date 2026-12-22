@@ -121,7 +121,7 @@ func measure(ctx context.Context, name string, seed uint32, duration time.Durati
 		} else {
 			server := clickbench.NewOpenAIDetector(delay)
 			defer server.Close()
-			provider = stream.OpenAI{URL: server.URL}
+			provider = stream.OpenAI{ResponsesURL: server.URL}
 		}
 		opts.APIKey, opts.Model = "local", "loopback-lime-detector"
 	} else {

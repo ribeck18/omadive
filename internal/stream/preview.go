@@ -2,13 +2,8 @@ package stream
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"strconv"
-	"strings"
-	"sync"
-	"sync/atomic"
 )
 
 // Previewer asks a single question without adding the input or answer to
@@ -25,141 +20,25 @@ type PreviewRequest struct {
 	Tool         ToolDecl
 }
 
-type previewState struct {
-	seq  atomic.Uint64
-	mu   sync.Mutex
-	wait map[string]chan previewResult
-	// Reader-only. The session retires completed response IDs on both paths.
-	ids map[string]string
-}
-
-type previewResult struct {
-	name string
-	args json.RawMessage
-	err  error
-}
-
-const previewPrefix = "omadive_check_"
-
+// A verification call has a separate request body with no conversation,
+// desktop actions or tool continuation. Its output never enters Events.
 func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.RawMessage, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	// Keep verification crops small on the microphone's WebSocket.
 	if len(req.JPEG) > 160<<10 || len(req.Text) > 4096 {
 		return nil, errors.New("preview exceeds input limit")
 	}
-	p := &s.previewState
-	id := previewPrefix + strconv.FormatUint(p.seq.Add(1), 10)
-	ch := make(chan previewResult, 1)
-	p.mu.Lock()
-	if p.wait == nil {
-		p.wait = make(map[string]chan previewResult)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	body := s.client.request(req.Instructions, "low", []ToolDecl{req.Tool})
+	body.Input = []any{userMessage(req.Text, imageURL(req.JPEG))}
+	body.ToolChoice = "required"
+	out, err := s.client.do(ctx, body)
+	if err != nil {
+		return nil, err
 	}
-	p.wait[id] = ch
-	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		delete(p.wait, id)
-		p.mu.Unlock()
-	}()
-
-	content := []map[string]string{{"type": "input_text", "text": req.Text}}
-	if len(req.JPEG) != 0 {
-		content = append(content, map[string]string{
-			"type": "input_image", "image_url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(req.JPEG),
-		})
+	if len(out.calls) != 1 || out.calls[0].Name != req.Tool.Name {
+		return nil, errors.New("unexpected preview response")
 	}
-	// A cancelled write closes coder/websocket. Bind the write to the
-	// socket's lifetime so interrupting a preview cannot lose final audio.
-	msg := map[string]any{
-		"type": "response.create", "event_id": id,
-		"response": map[string]any{
-			"conversation": "none", "output_modalities": []string{"text"},
-			"metadata":     map[string]string{"omadive_check": id},
-			"instructions": req.Instructions, "max_output_tokens": 96,
-			"input": []any{map[string]any{"type": "message", "role": "user", "content": content}},
-			"tools": []any{map[string]any{
-				"type": "function", "name": req.Tool.Name,
-				"description": req.Tool.Description, "parameters": req.Tool.Parameters,
-			}},
-		},
-	}
-	// The main reader must stay responsive even when network backpressure
-	// stalls an optional write. The caller can abandon the reply immediately.
-	go func() {
-		if ctx.Err() == nil {
-			if err := s.send(s.ctx, msg); err != nil {
-				p.resolve(id, previewResult{err: err})
-			}
-		}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-s.ctx.Done():
-		return nil, s.ctx.Err()
-	case result := <-ch:
-		if result.err != nil {
-			return nil, result.err
-		}
-		if result.name != req.Tool.Name || !json.Valid(result.args) {
-			return nil, errors.New("no verified preview result")
-		}
-		return result.args, nil
-	}
-}
-
-// Realtime interleaves default and out-of-band response events. Match the
-// server's response ID after response.created. Only completed responses
-// with exactly one matching call may supply a provisional answer.
-func (s *openAISession) handlePreview(e *openAIEvent) bool {
-	p := &s.previewState
-	r := &e.Response
-	id := r.Metadata.Check
-	var result previewResult
-	switch e.Type {
-	case "error":
-		id = e.Error.EventID
-		if !strings.HasPrefix(id, previewPrefix) {
-			return false
-		}
-		result.err = errors.New("OpenAI preview rejected: " + e.Error.Code)
-	case "response.created":
-		if !strings.HasPrefix(id, previewPrefix) || r.ID == "" {
-			return false
-		}
-		if p.ids == nil {
-			p.ids = make(map[string]string)
-		}
-		p.ids[r.ID] = id
-		return true
-	case "response.done":
-		if known := p.ids[r.ID]; known != "" {
-			id = known
-			delete(p.ids, r.ID)
-		}
-		if !strings.HasPrefix(id, previewPrefix) {
-			return false
-		}
-		if r.Status == "completed" && len(r.Output) == 1 {
-			out := r.Output[0]
-			if out.Type == "function_call" && (out.Status == "completed" || out.Status == "") {
-				result.name, result.args = out.Name, json.RawMessage(out.Arguments)
-			}
-		}
-	default:
-		return p.ids[e.ResponseID] != ""
-	}
-	p.resolve(id, result)
-	return true
-}
-
-func (p *previewState) resolve(id string, result previewResult) {
-	p.mu.Lock()
-	if ch := p.wait[id]; ch != nil {
-		delete(p.wait, id)
-		ch <- result
-	}
-	p.mu.Unlock()
+	return out.calls[0].Args, nil
 }

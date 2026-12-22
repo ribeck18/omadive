@@ -42,7 +42,7 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 
 lock = threading.Lock()
 subscribers = []
-models = {"openrouter": "anthropic/claude-haiku-5.5", "gemini": "gemini-4-live", "openai": "gpt-realtime"}
+models = {"openrouter": "anthropic/claude-haiku-5.5", "gemini": "gemini-4-live", "openai": "gpt-6.1-terra"}
 direct = args.provider != "openrouter"
 switch = "always_live" if direct else "always_on"
 status = {"state": "idle", "ready": True, "model": models[args.provider],

@@ -43,7 +43,7 @@ func checkLiveVAD(t *testing.T, raw []byte) {
 		Interrupt bool  `json:"interrupt_response"`
 	}
 	if err := json.Unmarshal(raw, &v); err != nil || v.Type != "server_vad" ||
-		v.Create == nil || *v.Create || !v.Interrupt {
+		v.Create != nil || v.Interrupt {
 		t.Fatalf("VAD must await the executor handoff, got %s", raw)
 	}
 }
@@ -81,14 +81,27 @@ func TestOpenAILiveCumulativeTranscription(t *testing.T) {
 	final := p.Session.(SpeechFinalizer)
 	p.must(final.FinalizeSpeech(ctx, "stale", "wrong record"))
 	p.must(final.FinalizeSpeech(ctx, "first", "Opened Gmail; started draft"))
-	item := p.read("conversation.item.create").Item
-	if item.Type != "message" || len(item.Content) != 1 || !strings.Contains(item.Content[0].Text, "started draft") {
-		t.Fatalf("missing completed actions %+v", item)
+	p.final("first", "Open Gmail")
+	r := p.next()
+	if !strings.Contains(r.body, "started draft") {
+		t.Fatal("missing progress")
 	}
-	p.read("response.create")
+	r.respond <- emptyResponse
+	p.event(EventTurnEnd)
 	p.must(final.FinalizeSpeech(ctx, "first", "replay"))
-	p.must(p.UpdateContext(ctx, "next"))
-	p.read("session.update") // duplicate finalization must be a no-op
+	select {
+	case <-p.requests:
+		t.Fatal("repeated finalization")
+	default:
+	}
+}
+
+func (p *openAIPeer) final(id, text string) {
+	p.t.Helper()
+	p.send(fmt.Sprintf(`{"type":"conversation.item.input_audio_transcription.completed","item_id":%q,"transcript":%q}`, id, text))
+	if e := p.event(EventTranscript); !e.Final || e.Text != text {
+		p.t.Fatal(e)
+	}
 }
 
 func TestOpenAILiveVADPreRollAndExplicitHandoff(t *testing.T) {
@@ -118,9 +131,14 @@ func TestOpenAILiveVADPreRollAndExplicitHandoff(t *testing.T) {
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"a"}`)
 	p.event(EventSpeechEnd)
 	p.must(p.UpdateContext(p.ctx, "handoff"))
-	p.read("session.update") // no implicit response
+	p.final("a", "Open Gmail")
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
-	p.read("response.create")
+	r := p.next()
+	if !strings.Contains(r.body, "handoff") {
+		t.Fatal("missing updated instructions")
+	}
+	r.respond <- emptyResponse
+	p.event(EventTurnEnd)
 
 	p.must(p.SendAudio(p.ctx, bytes.Repeat([]byte{8, 8}, 320)))
 	second := p.read("input_audio_buffer.append").Audio
@@ -140,20 +158,12 @@ func TestOpenAILiveVADPreRollAndExplicitHandoff(t *testing.T) {
 
 func TestOpenAILiveWaitsForSpeechStart(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
-	s := p.Session.(*openAISession)
-	func() {
-		// A tool result can still be writing while the ASR socket starts.
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		p.send(`{"type":"input_audio_buffer.speech_started","item_id":"a"}`)
-		p.transcription("")
-		s.audioMu.Lock()
-		defer s.audioMu.Unlock()
-		s.publishLive(Event{Kind: EventLiveTranscript, ID: "a", Text: "stop"})
-	}()
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"a"}`)
+	side := p.transcription(liveAck)
+	side.send(`{"type":"conversation.item.input_audio_transcription.delta","delta":"open"}`)
 	p.event(EventSpeechStart)
-	if e := p.event(EventLiveTranscript); e.Text != "stop" || e.ID != "a" {
-		t.Fatalf("lost early VAD partial %+v", e)
+	if e := p.event(EventLiveTranscript); e.ID != "a" || e.Text != "open" {
+		t.Fatal(e)
 	}
 }
 
@@ -247,7 +257,9 @@ func TestOpenAILateVADDoesNotInterpretTruncatedAudio(t *testing.T) {
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"late"}`)
 	p.event(EventSpeechEnd)
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "late", ""))
-	p.read("response.create")
+	p.final("late", "Full instruction")
+	p.next().respond <- emptyResponse
+	p.event(EventTurnEnd)
 }
 
 func TestOpenAILiveFailureStillUsesFullAudio(t *testing.T) {
@@ -263,11 +275,17 @@ func TestOpenAILiveFailureStillUsesFullAudio(t *testing.T) {
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"full"}`)
 	p.event(EventSpeechEnd)
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "full", ""))
-	p.read("response.create")
+	select {
+	case <-p.requests:
+		t.Fatal("acted before final transcript")
+	default:
+	}
 	p.send(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"full","transcript":"Open Gmail"}`)
 	if e := p.event(EventTranscript); !e.Final || e.Text != "Open Gmail" {
 		t.Fatalf("lost final transcript %+v", e)
 	}
+	p.next().respond <- emptyResponse
+	p.event(EventTurnEnd)
 }
 
 func TestOpenAILiveSupersededSpeech(t *testing.T) {
@@ -291,7 +309,11 @@ func TestOpenAILiveSupersededSpeech(t *testing.T) {
 	p.transcription("")
 	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "new", "stale record"))
 	p.must(p.UpdateContext(p.ctx, "interrupt"))
-	p.read("session.update")
+	select {
+	case <-p.requests:
+		t.Fatal("acted on prior turn")
+	default:
+	}
 }
 
 func TestOpenAILiveEmptyAndDuplicateSpeechBoundaries(t *testing.T) {
@@ -316,11 +338,10 @@ func TestOpenAILiveTypedRequestSupersedesDelayedSpeech(t *testing.T) {
 	p.read("input_audio_buffer.append")
 	side := p.transcription(liveAck)
 	p.must(p.SendText(p.ctx, "type this"))
-	p.read("conversation.item.create")
-	p.read("response.create")
+	r := p.next()
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"late","audio_start_ms":0}`)
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"late"}`)
-	p.send(`{"type":"response.done","response":{"id":"typed","status":"completed"}}`)
+	r.respond <- emptyResponse
 	p.event(EventTurnEnd)
 	p.must(p.SendAudio(p.ctx, bytes.Repeat([]byte{7, 7}, 320)))
 	main := p.read("input_audio_buffer.append").Audio

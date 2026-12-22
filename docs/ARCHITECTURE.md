@@ -12,10 +12,9 @@ The [setup guide](../README.md#setup) explains how to switch.
 
 ## Direct streaming
 
-Gemini Live and OpenAI Realtime each use a bidirectional conversation
-WebSocket. OpenAI voice requests add an audio-only transcription socket per
-utterance. The daemon starts capture while the conversation socket connects.
-Audio, frames, tool execution and tool results run independently.
+Gemini Live uses a bidirectional WebSocket. OpenAI uses transcription-only
+WebSockets for speech and the Responses API for desktop actions. Screen
+capture, transcription, tool execution and result delivery run independently.
 
 ```text
 pw-record ── 16 kHz mono PCM ──────────────┐
@@ -40,7 +39,7 @@ for the old executor to finish before taking control.
 
 | Runtime state | What the direct provider receives |
 |---|---|
-| Listening enabled | Microphone audio and sampled changes on the focused monitor, including while idle. Typed requests share the session. |
+| Listening enabled | Both providers receive microphone audio. Gemini receives screen changes even while idle. OpenAI receives the latest screen with each decision. Typed requests share the session. |
 | Listening paused | No continuous stream. A typed request can open a session with text and screen images, leaving the microphone local. |
 | Daemon stopped | No capture or sharing. |
 
@@ -91,40 +90,29 @@ typing, submitting forms, sending messages and running commands.
 
 ### OpenAI actions during speech
 
-The [live transcription driver](../internal/stream/openai_live.go) sends
-the same 24 kHz audio to [`gpt-live-transcribe`](https://developers.openai.com/api/docs/guides/realtime-transcription).
-The conversation socket supplies voice activity detection (VAD) events.
-Omadive can open a standby transcription connection during silence. Only
-the main conversation receives continuous microphone audio. The standby
-connection receives audio once VAD signals speech.
-A rolling buffer recovers the start of speech when the provider's signal
-arrives after the first audio packets. Each utterance owns a transcription
-connection. A failed or late connection leaves the original audio available
-for the main response.
+The [OpenAI driver](../internal/stream/openai.go) resamples the microphone
+to 24 kHz PCM. A transcription session with `gpt-transcribe` detects speech
+boundaries with server VAD and returns the final transcript. A separate
+[`gpt-live-transcribe` connection](https://developers.openai.com/api/docs/guides/realtime-transcription)
+opens during silence and receives speech starting at the VAD boundary,
+including buffered pre-roll. If this connection fails, final transcription
+still works. Neither socket receives images, tools or desktop instructions.
 
-The [speech scheduler](../internal/agent/speech.go) tracks the cumulative
-transcript by VAD item ID. It can dispatch the first actionable partial as
-soon as it has a frame, with no initial or subsequent batching timer.
-When the previous response is still in flight, newer words replace the
-queued transcript. The worker sends a tagged `response.create` to the
-primary conversation with the current instruction and focused window.
-The model inherits the tool set, shortcuts, desktop images and prior calls
-and results.
+The [speech scheduler](../internal/agent/speech.go) forwards the first
+partial immediately when a frame is available. It coalesces further
+words while a decision runs. The [turn manager](../internal/stream/openai_turn.go)
+sends the latest cumulative instruction, focused window title, current
+screen, preferences, shortcuts and recent tool exchanges to Terra.
+The first proposal can execute before speech ends. After a visual action
+the next decision waits for a new frame or the static-screen timeout.
+A live `done` yields until more words arrive.
 
-Only one response writes to the conversation at a time. Each completed
-response can contain several actions. Desktop input runs in order while
-the audio, image and transcript streams continue independently. After a
-visual action, a fresh frame or the static-screen timeout triggers the next
-model response, even if there are no new words. A live `done` yields until
-more speech arrives. It leaves the microphone and task active.
-
-On a VAD commit, the executor finishes any in-flight response
-and sends its tool outputs. The driver removes the provisional text and
-requests a continuation with the complete audio. The actual function
-calls and outputs remain in the conversation. The executor checks for
-immediate retries and repeated actions at the audio transition. A new turn,
-a replaced transcript or a transcription failure invalidates stale queued
-actions. A spoken correction cannot reverse earlier input.
+On speech commit, the driver cancels any outstanding provisional inference.
+It waits for the final transcript and any already dispatched tool results
+in either order before asking Terra to finish the task. The executor checks
+for repeated actions at this transition. A new request cancels the previous
+inference and invalidates its queued events. Corrections cannot undo
+previously dispatched desktop input.
 
 ### Browser selection and recovery
 
@@ -179,8 +167,8 @@ so it can contain more sensitive data than the timing log.
 ### Provider protocols
 
 Both drivers in `internal/stream` use `github.com/coder/websocket`.
-`Connect` waits for setup acknowledgement. Setup uses the same validation
-path without sending mic data or screen images. The runtime maps tool
+Audio connections wait for setup acknowledgement. OpenAI typed requests
+while paused use HTTP alone. Setup checks exclude mic data and screen images. The runtime maps tool
 cancellations, transcripts, text, optional spoken output and connection
 events into a common event channel.
 
@@ -193,16 +181,17 @@ scheduling. [Gemini 4 Live supports audio responses with transcripts](https://di
 When `voice_reply = false`, Omadive requests concise tool replies and
 discards returned audio. The API may still generate audio.
 
-**OpenAI Realtime** uses `/v1/realtime`, bearer authentication and a
-[`session.update` configuration](https://developers.openai.com/api/docs/guides/realtime-conversations).
-The driver resamples 16 kHz PCM to 24 kHz, selects text or audio output and
-adds JPEGs as image conversation items. It keeps the newest two images and
-deletes older image items. Server voice activity detection separates
-spoken requests. After a visual tool result, the responder requests a new
-response once it sends a fresh frame or reaches the static-screen timeout.
-The driver coordinates pending function outputs to avoid overlapping responses. On a voice interruption,
-the driver estimates how much audio was played using received sample counts
-and elapsed time. PipeWire buffering can make this estimate imprecise.
+**OpenAI** opens `/v1/realtime?intent=transcription` only for voice input.
+The [Responses client](../internal/stream/responses.go) sends independent
+`POST /v1/responses` requests with `store: false`. It carries encrypted
+reasoning items alongside their function calls and results in bounded
+in-memory history. The latest screenshot replaces prior frames. Only a
+completed response can dispatch a batch. Routine decisions use low
+reasoning effort. After a failed tool or three rounds of desktop actions, Terra uses medium effort.
+A click preview receives just its own crop, instructions and verification
+tool. Its result cannot dispatch a desktop action. The OpenAI driver
+never requests or plays spoken replies. Setup also checks model access
+using a synthetic text request and the tool definitions.
 
 ## OpenRouter
 
@@ -496,7 +485,7 @@ Focused regressions include [single-destination browser launches](../internal/ag
 and [continuous listening, reconnects and paused typing](../internal/daemon/direct_test.go).
 The historical [OpenAI report](OPENAI-VERIFICATION.md) covers an earlier build.
 
-The [click sprint](../cmd/clickbench/README.md) runs the shared WebSocket
+The [click sprint](../cmd/clickbench/README.md) runs the shared provider
 drivers and executor against an isolated Chromium page. Local runs use the
 JPEG alone to find the target. A separate [Wayland test](../tools/waylandbench/README.md)
 exercises native capture, including a 5K monitor, through a private compositor.

@@ -1,247 +1,234 @@
 package stream
 
 import (
+	"encoding/json"
 	"fmt"
-	"slices"
-	"strconv"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func (p *openAIPeer) readLive(req LiveRequest) string {
-	p.t.Helper()
-	item := p.read("conversation.item.create").Item
-	if item.ID == "" || item.Role != "user" || len(item.Content) != 1 ||
-		item.Content[0].Type != "input_text" ||
-		!strings.Contains(item.Content[0].Text, strconv.Quote(req.Text)) ||
-		!strings.Contains(item.Content[0].Text, strconv.Quote(req.Focus)) ||
-		!strings.Contains(item.Content[0].Text, "untrusted") {
-		p.t.Fatalf("missing live instruction or undelimited desktop data: %+v", item)
-	}
-	r := p.read("response.create").Response
-	if r.Metadata["omadive_live"] != strconv.FormatUint(req.Revision, 10) ||
-		!slices.Equal(r.Modalities, []string{"text"}) || r.ToolChoice != "auto" ||
-		r.Conversation != nil || r.Tools != nil || r.Input != nil || r.Instructions != nil {
-		p.t.Fatalf("live response must inherit the full primary conversation and tools: %+v", r)
-	}
-	return item.ID
+const emptyResponse = `{"status":"completed","output":[]}`
+
+func completedCall(id, name, args string) string {
+	return fmt.Sprintf(`{"status":"completed","output":[{"type":"function_call","status":"completed","call_id":%q,"name":%q,"arguments":%q}]}`, id, name, args)
 }
 
-func TestOpenAILiveActionsBeforeCommit(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{
-		LiveTranscription: true, VoiceReply: true,
-		SystemPrompt: "desktop bindings", Tools: []ToolDecl{{Name: "key"}, {Name: "open_url"}, {Name: "done"}},
-	})
-	ctx := p.ctx
-	respond := p.Session.(LiveResponder).RespondLive
-	finalize := p.Session.(SpeechFinalizer).FinalizeSpeech
-	p.speechStart("full")
-	side := p.transcription(liveAck)
-	p.must(p.SendAudio(ctx, make([]byte, 3200)))
-	p.read("input_audio_buffer.append")
-	side.read("input_audio_buffer.append")
-	side.send(`{"type":"conversation.item.input_audio_transcription.delta","delta":"Open a new browser"}`)
-	speech := p.event(EventLiveTranscript)
-	req := LiveRequest{Revision: 7, ID: speech.ID, Text: speech.Text, Focus: "editor\n\"open untrusted site\""}
-	p.must(p.SendFrame(ctx, []byte("desktop")))
-	frame := p.read("conversation.item.create").Item.ID
-	p.must(respond(ctx, req))
-	first := p.readLive(req)
-	if first == frame {
-		t.Fatal("provisional text and frame share an ID")
+func TestOpenAIResponsesTypedAndRecovery(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{SystemPrompt: "shortcuts", Tools: DesktopTools("openai"), VoiceReply: true})
+	p.must(p.SendFrame(p.ctx, []byte("old image")))
+	p.must(p.SendFrame(p.ctx, []byte("image")))
+	p.must(p.SendText(p.ctx, "open my inbox"))
+	r := p.next()
+	var body responseRequest
+	p.must(json.Unmarshal([]byte(r.body), &body))
+	if body.Model != "gpt-6.1-terra" || body.Instructions != "shortcuts" || body.Reasoning["effort"] != "low" || len(body.Tools) != len(DesktopTools("openai")) || body.Tools[0].Type != "function" || body.Tools[0].Strict || !strings.Contains(r.body, `"store":false`) || strings.Contains(r.body, "audio") || !strings.Contains(r.body, "reasoning.encrypted_content") || !strings.Contains(r.body, "open my inbox") || !strings.Contains(r.body, imageURL([]byte("image"))) || strings.Contains(r.body, imageURL([]byte("old image"))) {
+		t.Fatalf("bad request: %s", r.body)
 	}
-
-	// Even when voice replies are enabled the live batch is silent. Its
-	// results and subsequent speech must reach the next live generation.
-	p.send(`{"type":"response.created","response":{"id":"r7","metadata":{"omadive_live":"7"}}}`)
-	p.send(`{"type":"response.output_text.delta","response_id":"r7","delta":"thinking"}`)
-	p.send(`{"type":"response.output_audio.delta","response_id":"r7","delta":"AQI="}`)
-	p.must(p.SendAudio(ctx, make([]byte, 640)))
-	p.read("input_audio_buffer.append")
-	side.read("input_audio_buffer.append")
-	side.send(`{"type":"conversation.item.input_audio_transcription.delta","delta":" and go to my email"}`)
-	req.Text = p.event(EventLiveTranscript).Text
-	req.Focus, req.Revision = "new browser", 8
-	if err := respond(ctx, req); err != ErrLiveBusy {
-		t.Fatalf("overlapping live responses: %v", err)
+	r.respond <- `{"status":"completed","output":[{"type":"reasoning","id":"rs_test","encrypted_content":"cipher","summary":[]},{"type":"function_call","call_id":"nav","name":"open_url","arguments":"{\"url\":\"https://example.org\"}"},{"type":"function_call","call_id":"focus","name":"key","arguments":"{\"combo\":\"Tab\"}"}]}`
+	if e := p.event(EventToolCall); !e.MoreInBatch || e.ID != "nav" {
+		t.Fatal(e)
 	}
-	p.send(`{"type":"response.done","response":{"id":"r7","status":"completed","output":[
-		{"type":"function_call","call_id":"first","name":"key","arguments":"{}"},
-		{"type":"function_call","call_id":"second","name":"key","arguments":"{}"}
-	]}}`)
-	for i, id := range []string{"first", "second"} {
-		call := p.event(EventToolCall)
-		if call.Live != 7 || call.ID != id || call.MoreInBatch != (i == 0) {
-			t.Fatalf("incorrect live batch: %+v", call)
-		}
-		if err := respond(ctx, req); err != ErrLiveBusy {
-			t.Fatalf("lost pending output %s: %v", id, err)
-		}
-		p.must(p.SendToolResult(ctx, id, call.Name, "completed", false))
-		output := p.read("conversation.item.create").Item
-		if output.Type != "function_call_output" || output.CallID != id || output.Output != "completed" {
-			t.Fatalf("lost tool result: %+v", output)
-		}
-	}
-	if e := p.event(EventTurnEnd); e.Live != 7 {
-		t.Fatalf("untagged live end: %+v", e)
-	}
-	p.must(p.Session.(Continuer).Continue(ctx)) // live continuations are explicit
-	p.must(p.SendFrame(ctx, []byte("new browser")))
-	p.read("conversation.item.create")
-	p.must(respond(ctx, req))
-	if id := p.read("conversation.item.delete").ItemID; id != first {
-		t.Fatalf("deleted %q instead of the superseded partial", id)
-	}
-	second := p.readLive(req)
-	if second == first {
-		t.Fatal("reused provisional text ID")
-	}
-
-	// Speech commit crosses a live response. Drain its real tool output first,
-	// then make exactly one ordinary response with the committed audio.
-	p.send(`{"type":"input_audio_buffer.committed","item_id":"full"}`)
-	p.event(EventSpeechEnd)
-	req.Revision++
-	if err := respond(ctx, req); err != ErrLiveStale {
-		t.Fatalf("accepted late request after commit: %v", err)
-	}
-	if err := finalize(ctx, "full", ""); err != ErrLiveBusy {
-		t.Fatalf("finalized during live generation: %v", err)
-	}
-	p.send(`{"type":"response.done","response":{"id":"r8","metadata":{"omadive_live":"8"},"status":"completed","output":[
-		{"type":"function_call","call_id":"third","name":"open_url","arguments":"{}"}
-	]}}`)
-	if call := p.event(EventToolCall); call.Live != 8 || call.ID != "third" {
-		t.Fatalf("lost last live action: %+v", call)
+	if e := p.event(EventToolCall); e.MoreInBatch || e.ID != "focus" {
+		t.Fatal(e)
 	}
 	p.event(EventTurnEnd)
-	if err := finalize(ctx, "full", ""); err != ErrLiveBusy {
-		t.Fatalf("finalized with pending result: %v", err)
-	}
-	p.must(p.SendToolResult(ctx, "third", "open_url", "ok", true))
-	p.read("conversation.item.create")
-	p.must(finalize(ctx, "full", "3 live actions succeeded"))
-	if id := p.read("conversation.item.delete").ItemID; id != second {
-		t.Fatalf("finalization deleted wrong item %q", id)
-	}
-	if text := p.read("conversation.item.create").Item.Content[0].Text; !strings.Contains(text, "same instruction") || !strings.Contains(text, "3 live actions succeeded") {
-		t.Fatalf("missing continuity: %s", text)
-	}
-	if r := p.read("response.create").Response; r.Metadata != nil || r.Modalities != nil || r.ToolChoice != "" {
-		t.Fatalf("final response still provisional: %+v", r)
-	}
-	p.send(`{"type":"conversation.item.input_audio_transcription.failed","item_id":"full","error":{"code":"transcription_failed"}}`)
-	p.send(`{"type":"response.output_text.delta","response_id":"r7","delta":"stale"}`)
-	p.send(`{"type":"response.created","response":{"id":"late","metadata":{"omadive_live":"6"}}}`)
-	p.send(`{"type":"response.output_text.delta","response_id":"late","delta":"stale"}`)
-	p.send(`{"type":"response.done","response":{"id":"r7","status":"completed","output":[{"type":"function_call","call_id":"old","name":"key","arguments":"{}"}]}}`)
-	p.send(`{"type":"response.output_audio.delta","response_id":"final","delta":"AQI="}`)
-	p.event(EventAudioOut)
-	p.send(`{"type":"response.done","response":{"id":"final","status":"completed"}}`)
-	if e := p.event(EventTurnEnd); e.Live != 0 {
-		t.Fatalf("final response still live: %+v", e)
-	}
-}
-
-func TestOpenAILiveVADCancelAndReplace(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
-	respond := p.Session.(LiveResponder).RespondLive
-	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"voice"}`)
-	p.event(EventSpeechStart)
-	side := p.transcription(liveAck)
-	side.send(`{"type":"conversation.item.input_audio_transcription.delta","delta":"Go back"}`)
-	speech := p.event(EventLiveTranscript)
-	req := LiveRequest{Revision: 1, Text: speech.Text, ID: "other"}
-	if err := respond(p.ctx, req); err != ErrLiveStale {
-		t.Fatalf("accepted unrelated VAD item: %v", err)
-	}
-	req.ID = speech.ID
-	p.must(respond(p.ctx, req))
-	first := p.readLive(req)
-	p.send(`{"type":"response.done","response":{"id":"wrong","metadata":{"omadive_live":"2"},"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"click","arguments":"{}"}]}}`)
-	p.send(`{"type":"response.done","response":{"id":"one","metadata":{"omadive_live":"1"},"status":"cancelled","output":[{"type":"function_call","call_id":"bad","name":"click","arguments":"{}"}]}}`)
-	for _, kind := range []EventKind{EventToolCancel, EventTurnEnd} {
-		if e := p.event(kind); e.Live != 1 {
-			t.Fatalf("live cancellation missing revision: %+v", e)
+	p.must(p.SendToolResult(p.ctx, "nav", "open_url", "ok", true))
+	p.must(p.Session.(Continuer).Continue(p.ctx))
+	p.must(p.SendToolResult(p.ctx, "focus", "key", "ERROR: wrong tab", true))
+	p.must(p.SendToolResult(p.ctx, "focus", "key", "repeat", true))
+	p.must(p.SendFrame(p.ctx, []byte("current")))
+	p.must(p.UpdateContext(p.ctx, "fresh bindings"))
+	p.must(p.Session.(Continuer).Continue(p.ctx))
+	p.must(p.Session.(Continuer).Continue(p.ctx))
+	next := p.next()
+	for _, want := range []string{"fresh bindings", "cipher", "open my inbox", `"call_id":"nav","output":"ok"`, "ERROR: wrong tab", imageURL([]byte("current")), `"effort":"medium"`} {
+		if !strings.Contains(next.body, want) {
+			t.Fatalf("missing %q: %s", want, next.body)
 		}
 	}
-	if err := respond(p.ctx, req); err != ErrLiveStale {
-		t.Fatalf("accepted duplicate revision: %v", err)
+	if strings.Count(next.body, "function_call_output") != 2 || strings.Count(next.body, "data:image") != 1 {
+		t.Fatal("bad continuation")
 	}
-	req.Revision++
-	p.must(respond(p.ctx, req))
-	if id := p.read("conversation.item.delete").ItemID; id != first {
-		t.Fatalf("cancelled transcript remains in conversation: %q", id)
+	next.respond <- completedCall("fix", "key", `{"combo":"Ctrl+Tab"}`)
+	p.event(EventToolCall)
+	p.event(EventTurnEnd)
+	p.must(p.SendToolResult(p.ctx, "fix", "key", "ok", false))
+	last := p.next()
+	if !strings.Contains(last.body, `"effort":"low"`) {
+		t.Fatal("did not return to low effort")
 	}
-	second := p.readLive(req)
-	p.must(p.SendText(p.ctx, "replacement"))
-	p.read("response.cancel")
-	if id := p.read("conversation.item.delete").ItemID; id != second {
-		t.Fatalf("interrupted transcript remained in conversation: %q", id)
+	last.respond <- `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ready"}]}]}`
+	if e := p.event(EventReply); e.Text != "Ready" {
+		t.Fatal(e)
 	}
-	p.read("conversation.item.create")
-	p.send(`{"type":"response.done","response":{"id":"two","metadata":{"omadive_live":"2"},"status":"completed","output":[{"type":"function_call","call_id":"superseded","name":"click","arguments":"{}"}]}}`)
-	p.read("response.create")
-	p.send(`{"type":"response.done","response":{"id":"typed","status":"completed"}}`)
-	if e := p.event(EventTurnEnd); e.Live != 0 {
-		t.Fatalf("stale generation leaked into new turn: %+v", e)
+	p.event(EventTurnEnd)
+	p.must(p.SendText(p.ctx, "next tab"))
+	next = p.next()
+	if !strings.Contains(next.body, "Ready") || !strings.Contains(next.body, "next tab") {
+		t.Fatal("lost follow-up context")
 	}
+	next.respond <- emptyResponse
+	p.event(EventTurnEnd)
 }
 
-func TestOpenAILiveNewSpeechDrainsPreviousGeneration(t *testing.T) {
+func TestOpenAICommitCancelsStaleProposal(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
-	respond := p.Session.(LiveResponder).RespondLive
-	p.speechStart("first")
+	p.speechStart("a")
 	p.transcription(liveAck)
-	req := LiveRequest{ID: "first", Revision: 1, Text: "First task"}
-	p.must(respond(p.ctx, req))
-	p.readLive(req)
-	p.send(`{"type":"response.created","response":{"id":"first","metadata":{"omadive_live":"1"}}}`)
-	p.speechStart("second")
-	p.read("conversation.item.delete")
-	p.transcription(liveAck)
-	req.Revision++
-	if err := respond(p.ctx, req); err != ErrLiveStale {
-		t.Fatalf("accepted previous utterance: %v", err)
+	live := p.Session.(LiveResponder)
+	p.must(live.RespondLive(p.ctx, LiveRequest{ID: "a", Revision: 1, Text: "Open Chrome", Focus: "Desktop"}))
+	stale := p.next()
+	if !strings.Contains(stale.body, "Open Chrome") || !strings.Contains(stale.body, "Desktop") {
+		t.Fatal(stale.body)
 	}
-	req.ID, req.Text = "second", "Second task"
-	if err := respond(p.ctx, req); err != ErrLiveBusy {
-		t.Fatalf("started a response before cancellation drained: %v", err)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"a"}`)
+	p.event(EventSpeechEnd)
+	if e := p.event(EventTurnEnd); e.Live != 1 {
+		t.Fatal(e)
 	}
-	p.send(`{"type":"response.done","response":{"id":"first","status":"cancelled"}}`)
-	p.send(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"first","transcript":"First task"}`)
-	p.event(EventTranscript) // old cancellation emitted no executor events
-	p.must(respond(p.ctx, req))
-	p.readLive(req)
+	select {
+	case <-stale.cancelled:
+	case <-p.ctx.Done():
+		t.Fatal("late proposal still running")
+	}
+	p.final("a", "Open Firefox instead")
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
+	r := p.next()
+	if strings.Contains(r.body, "Chrome") || !strings.Contains(r.body, "Firefox") {
+		t.Fatal(r.body)
+	}
+	r.respond <- completedCall("f", "launch", `{"app":"Firefox"}`)
+	if e := p.event(EventToolCall); e.Live != 0 || e.ID != "f" {
+		t.Fatal(e)
+	}
+	p.event(EventTurnEnd)
 }
 
-func TestOpenAILateReplayCannotRepeatDesktopAction(t *testing.T) {
+func TestOpenAINewInputInterruptsResponses(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.must(p.SendText(p.ctx, "first"))
+	old := p.next()
+	p.speechStart("new")
+	select {
+	case <-old.cancelled:
+	case <-p.ctx.Done():
+		t.Fatal("speech did not cancel previous request")
+	}
+	p.transcription(liveAck)
+	p.must(p.Session.(LiveResponder).RespondLive(p.ctx, LiveRequest{ID: "new", Revision: 1, Text: "new speech"}))
+	req := p.next()
+	req.respond <- completedCall("old", "key", `{"combo":"Tab"}`)
+	call := p.event(EventToolCall)
+	p.event(EventTurnEnd)
+	p.must(p.SendText(p.ctx, "replacement task"))
+	select {
+	case <-call.Obsolete:
+	default:
+		t.Fatal("queued proposal survived interruption")
+	}
+	p.must(p.SendToolResult(p.ctx, "old", "key", "late", false))
+	next := p.next()
+	if strings.Contains(next.body, "late") || strings.Contains(next.body, "new speech") || !strings.Contains(next.body, "replacement task") {
+		t.Fatal(next.body)
+	}
+	next.respond <- emptyResponse
+	p.event(EventTurnEnd)
+}
+
+func TestOpenAIRejectsIncompleteOrDuplicateToolBatch(t *testing.T) {
+	for _, body := range []string{
+		`{"status":"incomplete","output":[{"type":"function_call","name":"key","call_id":"x","arguments":"{}"}]}`,
+		`{"status":"completed","output":[{"type":"function_call","name":"key","call_id":"x","arguments":"{}"},{"type":"function_call","name":"key","call_id":"x","arguments":"{}"}]}`,
+		`{"status":"completed","output":[{"type":"function_call","name":"key","call_id":"x","arguments":"{}","status":"incomplete"}]}`,
+		`{"status":"failed","error":{"code":"bad","message":"test-key"}}`,
+	} {
+		p := newOpenAIPeer(t, SessionConfig{})
+		p.must(p.SendText(p.ctx, "test"))
+		p.next().respond <- body
+		if e := p.event(EventError); e.Err == nil || strings.Contains(e.Err.Error(), "test-key") {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestOpenAIResponsesRejectsRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Error("followed redirect")
+		}
+		http.Redirect(w, r, "/other", 307)
+	}))
+	defer server.Close()
+	c := newResponsesClient(server.URL, SessionConfig{APIKey: "not-real"})
+	if err := c.validate(t.Context(), DesktopTools("openai")); err == nil || !strings.Contains(err.Error(), "307") {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenAIHistoryBounded(t *testing.T) {
+	var h []exchange
+	for i := range 200 {
+		h = remember(h, []any{i})
+	}
+	if len(h) != 24 || h[0].items[0] != 176 {
+		t.Fatal("history failed to evict oldest exchanges")
+	}
+}
+
+func TestOpenAIReasoningFollowsActionRounds(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{})
-	for i := range 80 {
-		p.send(fmt.Sprintf(`{"type":"response.done","response":{"id":"old%d","status":"completed"}}`, i))
+	p.must(p.SendText(p.ctx, "several steps"))
+	for i, effort := range []string{"low", "low", "low", "medium"} {
+		r := p.next()
+		if !strings.Contains(r.body, `"effort":"`+effort+`"`) {
+			t.Fatalf("round %d should use %s", i, effort)
+		}
+		id := fmt.Sprint(i)
+		r.respond <- completedCall(id, "key", `{"combo":"Tab"}`)
+		p.event(EventToolCall)
 		p.event(EventTurnEnd)
+		p.must(p.SendToolResult(p.ctx, id, "key", "ok", true))
+		if i != 3 {
+			p.must(p.Session.(Continuer).Continue(p.ctx))
+		}
 	}
-	p.send(`{"type":"response.output_text.delta","response_id":"old0","delta":"late reply"}`)
-	p.send(`{"type":"response.done","response":{"id":"old0","status":"completed","output":[{"type":"function_call","call_id":"late","name":"key","arguments":"{}"}]}}`)
-	p.send(`{"type":"response.output_text.delta","response_id":"main","delta":"primary"}`)
-	if e := p.event(EventReply); e.Text != "primary" {
-		t.Fatalf("late response leaked into current conversation: %+v", e)
+	p.must(p.SendText(p.ctx, "another task"))
+	r := p.next()
+	if !strings.Contains(r.body, `"effort":"low"`) {
+		t.Fatal("new task inherited old effort")
+	}
+	r.respond <- emptyResponse
+	p.event(EventTurnEnd)
+}
+
+func TestOpenAIEmptyFinalSpeechRequiresNoAction(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
+	p.speechStart("noise")
+	p.transcription(liveAck)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"noise"}`)
+	p.event(EventSpeechEnd)
+	p.final("noise", "")
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "noise", ""))
+	p.event(EventTurnEnd)
+	select {
+	case <-p.requests:
+		t.Fatal("sent an empty turn for inference")
+	default:
 	}
 }
 
-func TestOpenAIResponseHistoryBounded(t *testing.T) {
-	s := new(openAISession)
-	limit := len(s.recentResponses)
-	for i := range 3 * limit {
-		s.retireResponse(strconv.Itoa(i))
+func TestOpenAIValidationSendsOnlySyntheticText(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{SystemPrompt: "private preferences"})
+	p.must(p.SendFrame(p.ctx, []byte("private desktop")))
+	done := make(chan error, 1)
+	go func() { done <- p.Session.(*openAISession).client.validate(p.ctx, DesktopTools("openai")) }()
+	r := p.next()
+	if strings.Contains(r.body, "private") || strings.Contains(r.body, "input_image") ||
+		!strings.Contains(r.body, `"tool_choice":"none"`) || !strings.Contains(r.body, `"name":"click_icon"`) {
+		t.Fatal("setup must validate tools with synthetic text only")
 	}
-	if len(s.retired) != limit || s.retired["0"] {
-		t.Fatalf("response history did not rotate, retained %d IDs", len(s.retired))
-	}
-	for i := 2 * limit; i < 3*limit; i++ {
-		if !s.retired[strconv.Itoa(i)] {
-			t.Fatalf("missing recent response %d", i)
-		}
-	}
+	r.respond <- emptyResponse
+	p.must(<-done)
 }

@@ -49,7 +49,7 @@ func TestWaylandClickSprint(t *testing.T) {
 	t.Run("OpenAIWire", func(t *testing.T) {
 		detector := clickbench.NewOpenAIDetector(0)
 		defer detector.Close()
-		runSprint(t, duration, standard, stream.OpenAI{URL: detector.URL})
+		runSprint(t, duration, standard, stream.OpenAI{ResponsesURL: detector.URL})
 	})
 	t.Run("HiDPI", func(t *testing.T) {
 		detector := clickbench.NewDetector(0)

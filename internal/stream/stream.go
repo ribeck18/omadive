@@ -14,8 +14,8 @@ type SessionConfig struct {
 	Model             string
 	SystemPrompt      string
 	Tools             []ToolDecl
-	VoiceReply        bool   // request spoken output instead of text
-	Thinking          string // "minimal" (default) or "low"
+	VoiceReply        bool   // Gemini playback only
+	Thinking          string // Gemini only: "minimal" (default) or "low"
 	ResumeHandle      string // most recent resumable handle, if supported
 	LiveTranscription bool   // deliver provisional speech while audio is still arriving
 }
@@ -42,11 +42,12 @@ const (
 	EventSpeechStart     // server VAD detected user speech, interrupt previous work
 	EventSpeechEnd       // server VAD detected the end of a user turn
 	EventLiveTranscript  // cumulative provisional text for the current utterance
-	EventLiveUnavailable // partials unavailable, final audio remains intact
+	EventLiveUnavailable // partials unavailable, final transcription remains active
 )
 
 type Event struct {
 	Kind         EventKind
+	Obsolete     <-chan struct{} // closed when a newer request supersedes queued events
 	ID, Name     string          // tool call ID and function name, or speech item ID
 	Live         uint64          // live response revision, zero for ordinary responses
 	Args         json.RawMessage // complete arguments for one call
@@ -60,8 +61,9 @@ type Event struct {
 }
 
 type Provider interface {
-	// Connect waits for the server to accept the configuration. The context
-	// controls the entire session, including the initial handshake.
+	// Connect prepares the session and waits for any media handshake. A
+	// text-only HTTP session sends its first request on SendText. The
+	// context controls the lifetime of the whole session.
 	Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 }
 
@@ -100,7 +102,7 @@ type LiveResponder interface {
 	RespondLive(context.Context, LiveRequest) error
 }
 
-// SpeechFinalizer continues the same conversation with the full audio
+// SpeechFinalizer continues the same task with the final instruction
 // once all preceding tool outputs have been delivered.
 type SpeechFinalizer interface {
 	FinalizeSpeech(ctx context.Context, id, progress string) error
@@ -123,9 +125,16 @@ func Validate(ctx context.Context, name string, cfg SessionConfig) error {
 	if err != nil {
 		return err
 	}
+	if name == "openai" {
+		cfg.LiveTranscription = true
+	}
 	s, err := p.Connect(ctx, cfg)
 	if err != nil {
 		return redactKey(err, cfg.APIKey)
 	}
-	return s.Close()
+	defer s.Close()
+	if a, ok := s.(*openAISession); ok {
+		return a.client.validate(ctx, cfg.Tools)
+	}
+	return nil
 }
