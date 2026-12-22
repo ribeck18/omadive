@@ -17,6 +17,31 @@ import (
 	"github.com/ribeck18/omadive/internal/stream"
 )
 
+func TestClickToolsRequireEnglishData(t *testing.T) {
+	isolateCLI(t)
+	dir := os.Getenv("PATH")
+	check := func(missing string) {
+		t.Helper()
+		err := checkClickTools()
+		if missing == "" && err != nil || missing != "" && (err == nil || !strings.Contains(err.Error(), missing)) {
+			t.Fatalf("expected missing tool %q, got %v", missing, err)
+		}
+	}
+	install := func(name, script string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("grim")
+	install("grim", "exit 1")
+	check("tesseract")
+	install("tesseract", "echo osd")
+	check("tesseract-data-eng")
+	install("tesseract", `test "$1" = --list-langs && echo eng`)
+	check("")
+}
+
 // Never touch the user's keyring, model cache or running daemon.
 func isolateCLI(t *testing.T) {
 	t.Helper()

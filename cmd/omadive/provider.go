@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"slices"
 	"strings"
@@ -131,6 +132,10 @@ func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSessio
 	if cfg.Direct() {
 		fmt.Printf("Omadive sends microphone audio and screen images to %s during live sessions.\n", cfg.Provider)
 		fmt.Println("Push-to-talk and wake-word requests include up to 250 ms of microphone audio from before the trigger.")
+		if cfg.Provider == "openai" {
+			fmt.Println("OpenAI also receives speech on a live transcription connection so Omadive can start navigating while you talk.")
+			fmt.Println("Checking a control can send a 384×224 close-up. Live transcription and these checks can add API charges.")
+		}
 		if cfg.FollowUpSeconds > 0 {
 			fmt.Printf("Triggered voice sessions keep sharing the mic and screen until %d seconds of inactivity.\n", cfg.FollowUpSeconds)
 			fmt.Println("Set follow_up_seconds = 0 in config.toml to disable follow-ups.")
@@ -226,6 +231,23 @@ func checkKey(cfg config.Config, key string, validate validateSession) error {
 	}
 	if err != nil {
 		return fmt.Errorf("could not verify %s (%s): %s", cfg.Provider, cfg.ProviderModel(), strings.ReplaceAll(err.Error(), key, "[redacted]"))
+	}
+	return nil
+}
+
+// A normal stream can work without the higher-resolution OCR fallback.
+// Check it separately so setup can explain why a label may be unavailable.
+func checkClickTools() error {
+	if _, err := exec.LookPath("grim"); err != nil {
+		return errors.New("install grim to capture the focused screen for label checks")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "tesseract", "--list-langs")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	langs, err := cmd.Output()
+	if err != nil || !slices.Contains(strings.Fields(string(langs)), "eng") {
+		return errors.New("install tesseract and tesseract-data-eng to locate English labels")
 	}
 	return nil
 }

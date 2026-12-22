@@ -401,6 +401,13 @@ func setup() error {
 		if err := checkCapture(cfg); err != nil {
 			fmt.Println("✗ screen access:", err)
 		}
+		if cfg.Provider == "openai" {
+			if err := checkClickTools(); err != nil {
+				fmt.Println("✗ visual click fallback unavailable,", err)
+			} else {
+				fmt.Println("✓ local screen label recognition available")
+			}
+		}
 	}
 	if err := modelsForSetup(cfg, in); err != nil {
 		return err
