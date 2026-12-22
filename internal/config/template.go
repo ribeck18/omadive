@@ -22,7 +22,7 @@ const header = `# Omadive settings.
 # Other commented settings follow Omadive's defaults as they improve.
 #
 # Apply changes with:  omadive quit && omadive start
-# (window workspace, pill, cursor and always-on gate settings also apply with: omadive config-reload)
+# (desktop preferences, window workspace, pill, cursor and gate settings also apply with: omadive config-reload)
 `
 
 // legacyHeader starts files written by Omadive 0.1.0's setup, which pinned every

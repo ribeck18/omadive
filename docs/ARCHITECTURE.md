@@ -2,8 +2,9 @@
 
 The daemon owns one microphone, a virtual input device and the connection to
 the Omarchy shell. It reads Hyprland's active keybindings and filters the
-local `omarchy commands --all --json` catalog at startup. A simple typed request
-such as “open Spotify” can resolve locally through `agent.MatchLocal`.
+local `omarchy commands --all --json` catalog at startup. OpenAI receives the
+complete typed or spoken request. Gemini and OpenRouter can resolve simple
+typed requests locally through `agent.MatchLocal`.
 
 The `provider` setting selects the control loop. New installations use
 `gemini`. Existing files without a provider retain `openrouter`.
@@ -91,12 +92,12 @@ release the key and start a new request.
 
 The shared tools cover `click`, `drag`, `scroll`, `type`, `key`, `launch`,
 `open_url`, `omarchy`, `shell`, `browser`, `reply` and `done`. The prompt
-includes the user's live shortcut cheat sheet and allowed Omarchy routes.
-Configuration reload refreshes the instructions on an active connection.
-The catalog filters the `omarchy` tool. Shell commands and, where available,
-browser JavaScript have access to the user's environment. Prompt
-instructions and speech-time action checks are limited safeguards. A click
-can still submit a form or trigger another irreversible change.
+includes the user's live shortcut cheat sheet, allowed Omarchy routes and
+optional `desktop_context` preferences. Configuration reload refreshes them
+on an active connection. The catalog filters the `omarchy` tool. Shell
+commands and, where available, browser JavaScript have access to the
+user's environment. OpenAI tools can take effect during speech, including
+typing, submitting forms, sending messages and running commands.
 
 ### OpenAI actions during speech
 
@@ -109,25 +110,53 @@ that arrived before that notification. Each new utterance owns its own
 transcription connection. A failed or late connection leaves the original
 audio available for the main response.
 
-The [speech executor](../internal/agent/speech.go) accepts cumulative
-partials tagged by the current push-to-talk sequence or VAD item ID.
-Explicit app, site and navigation requests can enter the desktop queue
-immediately. For less direct phrasing the provider can suggest an action
-in a separate `conversation: "none"` response. The executor checks the
-suggestion against the current words and the same small set of operations.
-It rejects stale suggestions and suppresses further early work on corrections.
-Only the full audio response can request typing, submission or shell tools.
+The [speech scheduler](../internal/agent/speech.go) tracks the latest cumulative
+transcript by push-to-talk sequence or VAD item ID. It groups the first
+burst of deltas for 220 ms and later bursts for 80 ms. Additional speech
+never resets these timers. When inference is busy, newer words replace the
+queued transcript. After the first frame, the worker sends a tagged
+`response.create` to the primary conversation with the current instruction
+and focused window. The model inherits the regular tool set, shortcuts,
+desktop images and prior calls and results. There is no local grammar for
+selecting spoken actions. Exact stop commands still trigger takeback.
 
-When audio is committed, a barrier in the desktop queue waits for actions
-already started. The main model receives a record of successful early actions
-and the latest screen. Duplicate launch and draft requests are suppressed.
-Speech, stop and pointer takeback can cancel queued or in-flight work.
+Only one response writes to the conversation at a time. Each completed
+response can contain several actions. Desktop input runs in order while
+the audio, image and transcript streams continue independently. After a
+visual action, a fresh frame or the static-screen timeout triggers the next
+model response, even if there are no new words. A live `done` yields until
+more speech arrives. It leaves the microphone and task active.
+
+On release or a VAD commit, the executor finishes any in-flight response
+and sends its tool outputs. The driver removes the provisional text and
+requests a continuation with the complete audio. The actual function
+calls and outputs remain in the conversation. The executor checks for
+immediate retries and repeated actions at the audio transition. A new turn,
+a replaced transcript or a transcription failure invalidates stale queued
+actions. A spoken correction cannot reverse earlier input.
+
+### Browser and keyboard context
+
+[Native browser operations](../internal/agent/browser_navigation.go) use
+`omarchy-launch-browser --new-window` and can supply a URL in the same
+action. The executor verifies the new window against the pre-launch
+Hyprland client list and remembers its address, class and process.
+`browser.navigate` and subsequent `open_url` requests use the selected
+browser's address bar. Navigation checks focus before entering the URL
+and pressing Return. Switching apps explicitly releases the window binding.
+
+During push-to-talk, [held input](../internal/input/held.go) uses Hyprland
+dispatch with explicit modifiers for application shortcuts and clicks.
+Desktop bindings resolve through Omarchy's local keybinding records.
+[Text entry](../internal/input/held_text.go) sends batches through a
+temporary Wayland keyboard map, leaving the clipboard intact. Conflicting
+global wheel shortcuts return an error.
 
 ### OpenAI control selection
 
 The desktop `click` tool requires a label. The OpenAI browser tool can
-inspect the focused tab or navigate. It has no indexed click, indexed
-typing or JavaScript evaluation operations. The benchmark retains the
+open a window, inspect the focused tab or navigate. It has no indexed
+click, indexed typing or JavaScript evaluation operations. The benchmark retains the
 coordinate schema to measure the underlying pointer path.
 
 1. For an ordinary left click, look for an exact, unique control via
@@ -149,10 +178,12 @@ coordinate schema to measure the underlying pointer path.
    delivers mouse button 272 with empty modifiers. This keeps the talk
    shortcut from changing the click.
 4. A launch can take time to show its window. Retry only read-only
-   lookups that find no control. A changed, ambiguous or uncertain target
-   stops further input. After a successful desktop click, follow-up input
-   planned in the same model response is skipped. The next response can
-   inspect the result before acting.
+   lookups that find no control. A failed lookup reports its error and
+   prevents typing into an unverified field. A corrected named target or
+   new navigation can restore focus. An uncertain activation rules out
+   another click until focus is re-established. After a successful click,
+   follow-up input planned in the same response is skipped. The next
+   response can inspect the result before acting.
 
 ### Provider protocols
 

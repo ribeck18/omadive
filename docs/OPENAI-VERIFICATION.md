@@ -1,101 +1,125 @@
-# OpenAI speech and click verification
+# OpenAI live desktop verification
 
 December 21, 2026 · Local branch `codex/direct-streaming`
 
-## What failed
+## What changed
 
-The conversation model received microphone audio continuously, but the
-desktop waited for a completed turn before doing useful work. Its original
-click tool also accepted a coordinate estimate on a reduced screenshot.
-Mapping a point correctly to a 5K monitor could still put the pointer on
-the wrong control. A new tool call could try a different point.
+The old speech path matched phrases locally, limited the actions it would
+consider during speech and passed the main model a summary after release.
+That lost context such as the user's choice of browser. A separate problem
+was that the modifiers holding the microphone open could also modify a
+shortcut or click sent to an application.
 
-[Live transcription](../internal/stream/openai_live.go) now feeds reversible
-navigation into the ordered executor during speech. The conversation
-model receives the full audio and completed actions. [Control selection](../internal/agent/target.go)
-requires an exact label or a separate visual check of an unlabeled icon.
-The executor stops when it cannot verify a proposed target.
+The [live driver](../internal/stream/openai_live.go) now asks the **primary
+Realtime model** to act on the current cumulative transcript during speech.
+The [scheduler](../internal/agent/speech.go) keeps the latest words while a
+response is in progress. The model sees the current desktop, focused window,
+live Hyprland shortcuts, Omarchy command catalog, optional user preferences
+and the conversation's actual calls and results. It can issue multiple
+actions per response and act again when the screen changes after a tool.
+Input runs in order. The microphone and screen streams stay active.
 
-## Real OpenAI trials
+A live `done` yields until more speech arrives. Release or server speech
+detection commits the complete audio for the same task. The model can
+type, submit and run commands **before** this point. A later correction
+cannot undo an effect that has already occurred.
 
-The test used `gpt-realtime`, `gpt-live-transcribe`, a
-[synthetic recording](../tools/waylandbench/testdata/command.opus) and a
-[local Chromium inbox](../tools/waylandbench/testdata/inbox.html).
-The recording asks for Gmail, a draft to John Doe, the subject “Hello
-World”, a Python script and a send. It contains one continuous spoken
-instruction. Both trials used real-time audio playback into the stream,
-5K Wayland capture at 2× scale, local English OCR, a live OpenAI visual
-check and a virtual pointer. The agent received no DOM or button position.
+[Browser operations](../internal/agent/browser_navigation.go) request a
+new window through Omarchy, identify it among Hyprland clients and keep
+subsequent URL loads in that window. Focus checks reject input if another
+browser takes over. [Click verification](../internal/agent/target.go) still
+requires an exact control or an independently checked icon. The tool
+reports failed checks so the model can inspect the screen and recover.
 
-| Trial | Inbox visible | Draft visible | Audio ended | Main audio committed | Live updates |
+## Live service results
+
+These are single successful push-to-talk runs using `gpt-realtime` and
+`gpt-live-transcribe`. Both ran from a cold connection, with 150 ms of
+leading silence included in the clock. The [opt-in harness](../tools/waylandbench/openai_inbox_test.go)
+stops at a trusted Compose click and a visible draft. The audio duration
+column gives the full length of each recording without pre-roll.
+
+| Synthetic instruction | Socket ready | Window requested | Inbox visible | Draft visible | Recording |
 |---|---:|---:|---:|---:|---:|
-| Push-to-talk, cold connection | 1.429 s | 3.990 s | 9.025 s | 9.118 s | 33 |
-| Server speech detection, connected | 1.948 s | 3.869 s | 9.025 s | 9.243 s | 33 |
+| [Open a new browser and go to my email…](../tools/waylandbench/testdata/browser.opus) | 0.555 s | 2.143 s | 3.636 s | **5.126 s** | 11.16 s |
+| [Open my Gmail and start composing…](../tools/waylandbench/testdata/command.opus) | 0.535 s | Existing window | 2.077 s | **3.803 s** | 8.86 s |
 
-Times start at playback, including 150 ms of leading silence. The cold
-trial began recording before connecting. Its main socket was ready at
-606 ms. In both trials Chromium reported exactly one trusted Compose
-click and a visible draft more than five seconds before speech ended.
-The next proposed tool was `type`. The test ended before executing it.
-A separate typed request to click Compose produced a visible draft in
-about 1.72 seconds in an earlier live trial.
+Both recordings used AI-generated speech. The browser trial returned
+`browser.new_window`, then `browser.navigate`, then a labeled Compose
+click. It received 16 transcript updates and completed four live model
+responses before the test stopped. The direct Gmail trial received 11
+updates and two live responses. Each produced exactly one trusted click
+before release or speech commit.
 
-The harness intercepted the requested Gmail URL and revealed the local
-page on a private Sway display. The clock therefore includes OpenAI
-network and inference latency and excludes real Gmail loading and sign-in.
-There was no use of a personal desktop, microphone or mailbox. No recipient
-was entered and no email was sent. These are individual observations,
-not guarantees of recognition accuracy or a maximum response time.
+The test used a synthetic preference for Gmail and competing browser and
+email-app shortcuts. The harness simulated browser launches and address-bar
+input. The [inbox](../tools/waylandbench/testdata/inbox.html) ran in real
+Chromium on an isolated 5120×2880 Wayland desktop at 2× scale. The executor
+used local OCR, a live OpenAI crop check and a virtual pointer. It received
+no DOM access or button coordinates. No personal desktop, live microphone,
+mail account or personal shortcut list was sent. The harness never entered
+a recipient or sent a message. Timing excludes Gmail loading and sign-in.
 
-An early trial using a robotic speech synthesizer produced an unclear
-opening phrase. Early navigation waited for the main response. The live
-driver now supplies desktop vocabulary hints. A user correction can stop
-pending work but cannot undo an already completed launch or click.
+Earlier development runs exposed two issues. The model sometimes proposed
+a generic app launch on an incomplete phrase. It also selected `open_url`
+after creating a window, which could lose that window. The new path groups
+the initial burst of transcript deltas, permits the model to yield without
+a tool call, rejects fuzzy desktop-app substitutions and scopes URL loads
+to the confirmed window. The results above do not establish a reliability
+percentage. Timing and word recognition can vary.
 
-## Local verification
+## Independent checks
 
-- **Omarchy.** A separate offline test used the installed Hyprland 0.57.2
-  nested on private headless Sway with a 5120×2880 output at 2× scale.
-  A virtual keyboard exercised Omarchy's `o.bind_hold`. Ordinary pointer
-  injection initially passed the held modifiers to Chromium. The revised
-  Hyprland dispatch delivered one trusted click with no modifiers. Both
-  the default talk chord and a custom Super + Shift + J chord were tested.
-  The custom chord registered its release after the click in both runs.
-  From the Compose transcript update to a visible draft took 609 and
-  657 ms in those two runs. This test used simulated transcript updates
-  and a local visual verifier. It did not exercise the physical microphone
-  or kernel input device.
-- **Wrong controls.** The private inbox tests required zero clicks for a
-  duplicate Compose button and for a Delete button covering the target
-  after capture. Other tests covered a wrong cursor position, changed
-  tabs, moved or disabled buttons, stale voice events, interrupted requests,
-  the previous window remaining visible for three seconds and a click
-  followed by premature typing in a single model response.
-- **Speed.** The [15×15 sprint](../cmd/clickbench/index.html) recorded
-  **295 correct clicks, zero misses in 60 seconds** on both the private
-  1280×800 Sway run and a separate nested 5K Hyprland run. Each used the
-  OpenAI WebSocket protocol and a local JPEG color detector. This is a
-  measure of the capture, transport and pointer loop. It does not predict
-  cloud model throughput or the speed of verified desktop clicks.
-- **Build checks.** `go vet ./...` and the full shuffled race-test suite
-  passed. The four opt-in offline inbox tests also passed under the race
-  detector. The extra nested Hyprland checks used a local test overlay.
-  The [checked-in harness](../tools/waylandbench/README.md) uses private
-  Sway and offers separate opt-in, billable OpenAI trials.
+- **Real WebSockets with scripted responses.** The [daemon test](../internal/daemon/openai_flow_test.go)
+  drove two local sockets through the production audio and desktop loops.
+  It checked five live revisions, fresh JPEGs, the shortcut prompt, action
+  outputs and three desktop actions before release. A repeated submission
+  under a different call ID was suppressed after release.
+- **Private Wayland.** All five [offline cases](../tools/waylandbench/inbox_test.go)
+  passed, including under the Go race detector. A scripted model opened
+  a simulated new browser and navigated to the inbox. In an ordinary
+  build, the inbox was visible 688 ms after the first partial and the
+  verified draft took another 505 ms. A separate notebook test clicked
+  Rename and typed “Citrine” into the focused field in 708 ms, without
+  waiting for more words. A typed request also worked. Duplicate Compose
+  controls and a target covered with Delete both received zero clicks.
+- **Private Hyprland.** A separate nested test exercised input with
+  Super+Shift+J held. Address-bar navigation took about 16 ms and a
+  custom global shortcut took about 65 ms. The release was recognized.
+  The test covered accented and Chinese text, multiple lines, double
+  clicks, dragging and scrolling. Chromium rendered a supplementary
+  Unicode emoji incorrectly in one experiment. A conflicting global wheel
+  binding returns an error. The physical keyboard and microphone were
+  outside the test. A local read-only check parsed all **243** distinct
+  keyboard entries in the current shortcut sheet without pressing them.
+- **Adversarial review.** Regression tests cover stale live revisions,
+  cancelled and superseded speech, a new VAD turn during manual commit,
+  lost transcription while tools are queued, malformed tool retries,
+  inputs targeting a previous window and focus stolen by a different
+  browser. A separate check rejects repeated submissions while allowing
+  intentional repetition in an ordered batch.
+- **Speed.** The [15×15 grid](../cmd/clickbench/index.html) recorded
+  **295 correct hits and zero misses in 60 seconds** on private Sway with
+  the OpenAI WebSocket protocol and a local JPEG detector. This measures
+  local capture, transport and input. It gives no cloud-model click rate.
+- **Build checks.** `go vet ./...` and `go test -race -shuffle=on -count=1
+  -timeout=150s ./...` passed. See the [test guide](../tools/waylandbench/README.md)
+  for the isolated grid, inbox and opt-in billable trials.
 
-## Use the updated checkout
+## Run the checkout
 
-Run `./bin/omadive quit && ./bin/omadive start` from the repository.
-Keep your existing settings. Hold the shortcut configured in
-`bind_push_to_talk`. Run `./bin/omadive watch` to follow live transcripts
-and actions. Use `./bin/omadive stop` or the configured stop shortcut to
-cancel. If the action is ambiguous, bring the desired window forward and
-name the exact visible control.
+Start with `./bin/omadive start`. If an older daemon is running, use
+`./bin/omadive quit` first. Run `./bin/omadive watch` to follow transcripts
+and actions. Hold the configured talk shortcut and speak normally. A short
+request, slow connection or failed live transcription can still put the
+first action after release. Always-live mode is optional.
 
-For a checkout-launched daemon, timing logs normally go to
-`~/.local/state/omadive/omadive.log`. Look for `early=true` and
-`method=cdp`, `method=atspi`, `method=ocr` or `method=icon`.
-A live transcription failure leaves the main audio turn available and
-can delay action until the end of the instruction. The additional audio
-connection and small visual checks can incur [OpenAI API charges](https://developers.openai.com/api/docs/pricing/).
-The architecture guide explains [what the executor checks](ARCHITECTURE.md#openai-control-selection).
+Name the service explicitly or set a preference such as
+`desktop_context = "I use Gmail for webmail."` in
+`~/.config/omadive/config.toml`. Apply preferences with
+`./bin/omadive config-reload`. Preferences are sent to the direct provider.
+
+Use the configured stop shortcut or `./bin/omadive stop` to cancel.
+Checkout timing logs normally go to `~/.local/state/omadive/omadive.log`.
+Look for `early=true` and `method=cdp`, `method=atspi`, `method=ocr` or
+`method=icon`.

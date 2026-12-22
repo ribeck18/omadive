@@ -41,7 +41,7 @@ Usage:
   omadive wake [on|off]       toggle the "Omadive" wake word
   omadive always-on [on|off]  toggle gated listening with OpenRouter
   omadive config              bring the settings file up to date and print its path
-  omadive config-reload       apply window workspace, pill, gate and cursor settings
+  omadive config-reload       apply desktop preferences, window workspace, pill, gate and cursor settings
   omadive status [--json]     show the daemon state
   omadive watch               print the live event stream
   omadive models [download]   check or download speech models (direct mode only uses optional keywords)

@@ -133,8 +133,9 @@ func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSessio
 		fmt.Printf("Omadive sends microphone audio and screen images to %s during live sessions.\n", cfg.Provider)
 		fmt.Println("Push-to-talk and wake-word requests include up to 250 ms of microphone audio from before the trigger.")
 		if cfg.Provider == "openai" {
-			fmt.Println("OpenAI also receives speech on a live transcription connection so Omadive can start navigating while you talk.")
-			fmt.Println("Checking a control can send a 384×224 close-up. Live transcription and these checks can add API charges.")
+			fmt.Println("OpenAI also receives speech over a live transcription connection. The desktop model sees evolving text, focused window titles and action results.")
+			fmt.Println("Actions including typing, submissions and commands can run while you speak, before release. Use the stop shortcut to take back control.")
+			fmt.Println("Checking a control can send a 384×224 close-up. Live transcription, repeated model responses and checks can add API charges.")
 		}
 		if cfg.FollowUpSeconds > 0 {
 			fmt.Printf("Triggered voice sessions keep sharing the mic and screen until %d seconds of inactivity.\n", cfg.FollowUpSeconds)
