@@ -193,6 +193,36 @@ func TestOpenAILiveVADCancelAndReplace(t *testing.T) {
 	}
 }
 
+func TestOpenAILiveManualRestartDrainsPreviousGeneration(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{ManualPTT: true, LiveTranscription: true})
+	respond := p.Session.(LiveResponder).RespondLive
+	p.must(p.StartTurn(p.ctx))
+	p.read("input_audio_buffer.clear")
+	p.transcription(liveAck)
+	req := LiveRequest{Turn: 1, Revision: 1, Text: "First task"}
+	p.must(respond(p.ctx, req))
+	p.readLive(req)
+	p.send(`{"type":"response.created","response":{"id":"first","metadata":{"omadive_live":"1"}}}`)
+	p.must(p.StartTurn(p.ctx))
+	p.read("response.cancel")
+	p.read("conversation.item.delete")
+	p.read("input_audio_buffer.clear")
+	p.transcription(liveAck)
+	req.Revision++
+	if err := respond(p.ctx, req); err != ErrLiveStale {
+		t.Fatalf("accepted previous press: %v", err)
+	}
+	req.Turn, req.Text = 2, "Second task"
+	if err := respond(p.ctx, req); err != ErrLiveBusy {
+		t.Fatalf("started a response before cancellation drained: %v", err)
+	}
+	p.send(`{"type":"response.done","response":{"id":"first","status":"cancelled"}}`)
+	p.send(`{"type":"conversation.item.input_audio_transcription.completed","item_id":"first","transcript":"First task"}`)
+	p.event(EventTranscript) // old cancellation emitted no executor events
+	p.must(respond(p.ctx, req))
+	p.readLive(req)
+}
+
 func TestOpenAIPreviewReplayCannotEnterPrimaryConversation(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{})
 	for i := range 80 {
