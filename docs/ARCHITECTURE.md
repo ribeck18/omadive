@@ -11,9 +11,10 @@ The [setup guide](../README.md#setup) explains how to switch.
 
 ## Direct streaming
 
-Gemini Live and OpenAI Realtime each use one bidirectional WebSocket per
-session. The daemon starts capture while the socket connects. Audio, frames,
-tool execution and tool results run independently.
+Gemini Live and OpenAI Realtime each use a bidirectional conversation
+WebSocket. OpenAI voice requests add an audio-only transcription socket per
+utterance. The daemon starts capture while the conversation socket connects.
+Audio, frames, tool execution and tool results run independently.
 
 ```text
 pw-record ── 16 kHz mono PCM ──────────────┐
@@ -75,7 +76,7 @@ release the key and start a new request.
 2. The audio worker sends 25 ms PCM chunks. Push-to-talk boundaries use the
    same queue as the samples. A short press waits for the first image before
    completing its turn. Typed input also follows the first image.
-3. `agent.StreamSession` receives typed events and complete function calls.
+3. `agent.StreamSession` receives transcript events and complete function calls.
    `ParseStreamTool` validates arguments before any input is emitted. The
    dispatcher tracks recent call IDs and pending work, rejects unsolicited
    actions and preserves its action budget across a resumed connection.
@@ -92,10 +93,66 @@ The shared tools cover `click`, `drag`, `scroll`, `type`, `key`, `launch`,
 `open_url`, `omarchy`, `shell`, `browser`, `reply` and `done`. The prompt
 includes the user's live shortcut cheat sheet and allowed Omarchy routes.
 Configuration reload refreshes the instructions on an active connection.
-The catalog filters the `omarchy` tool. Shell commands and browser JavaScript
-are separate capabilities with access to the user's environment. Prompt
+The catalog filters the `omarchy` tool. Shell commands and, where available,
+browser JavaScript have access to the user's environment. Prompt
 instructions and speech-time action checks are limited safeguards. A click
 can still submit a form or trigger another irreversible change.
+
+### OpenAI actions during speech
+
+The [live transcription driver](../internal/stream/openai_live.go) sends
+the same 24 kHz audio to [`gpt-live-transcribe`](https://developers.openai.com/api/docs/guides/realtime-transcription).
+It opens the first manual transcription connection during conversation
+setup. For server voice activity detection (VAD), the conversation socket
+supplies the speech boundary. A two-second rolling buffer recovers audio
+that arrived before that notification. Each new utterance owns its own
+transcription connection. A failed or late connection leaves the original
+audio available for the main response.
+
+The [speech executor](../internal/agent/speech.go) accepts cumulative
+partials tagged by the current push-to-talk sequence or VAD item ID.
+Explicit app, site and navigation requests can enter the desktop queue
+immediately. For less direct phrasing the provider can suggest an action
+in a separate `conversation: "none"` response. The executor checks the
+suggestion against the current words and the same small set of operations.
+It rejects stale suggestions and suppresses further early work on corrections.
+Only the full audio response can request typing, submission or shell tools.
+
+When audio is committed, a barrier in the desktop queue waits for actions
+already started. The main model receives a record of successful early actions
+and the latest screen. Duplicate launch and draft requests are suppressed.
+Speech, stop and pointer takeback can cancel queued or in-flight work.
+
+### OpenAI control selection
+
+The desktop `click` tool requires a label. The OpenAI browser tool can
+inspect the focused tab or navigate. It has no indexed click, indexed
+typing or JavaScript evaluation operations. The benchmark retains the
+coordinate schema to measure the underlying pointer path.
+
+1. For an ordinary left click, look for an exact, unique control via
+   [Chromium DevTools](../internal/cdp/label.go) in the focused tab,
+   or via [AT-SPI](../internal/accessibility/click.go) in the active process
+   when the browser interface is unavailable. Recheck visibility, focus
+   and the target before activating it.
+2. For visual lookup, `grim` supplies a temporary JPEG up to 2560×1600 at
+   quality 94. [Local OCR](../internal/grounding/locate.go) searches inside
+   the active window. The high-resolution frame stays local. An isolated
+   visual check sends a 384×224 crop with marks around the candidate.
+   An unlabeled icon uses a separate `click_icon` proposal and the same
+   check. Unverified coordinates alone cannot authorize a click.
+3. [The executor](../internal/agent/target.go) rechecks the window,
+   monitor, target after hover and compositor cursor position. It defers
+   the companion animation until the hover check is complete. For an early
+   pointer click, Hyprland's
+   [`send_shortcut` dispatcher](https://wiki.hypr.land/configuring/core/dispatchers/)
+   delivers mouse button 272 with empty modifiers. This keeps the talk
+   shortcut from changing the click.
+4. A launch can take time to show its window. Retry only read-only
+   lookups that find no control. A changed, ambiguous or uncertain target
+   stops further input. After a successful desktop click, follow-up input
+   planned in the same model response is skipped. The next response can
+   inspect the result before acting.
 
 ### Provider protocols
 
@@ -235,7 +292,8 @@ to fit 1280×800 by default, preserving aspect ratio. If the compositor
 explicitly stops capture, the daemon ends the session. On other failures,
 such as a missing capture protocol or unsupported pixel format, the stream
 logs a warning and falls back to `grim` PPM capture with CPU downscaling.
-The OpenRouter path also uses `grim`.
+The OpenRouter path and OpenAI's local high-resolution control checks
+also use `grim`.
 
 The sampler reads the latest scaled frame from an atomic slot. It compares
 a 128×80 grayscale thumbnail with the last sent image. Two changed cells
@@ -336,7 +394,8 @@ transcript drops the leading wake word.
 The browser tools use a WebSocket connection pool when Chromium exposes
 DevTools on `cdp_port`, default 9222. The daemon can activate tabs, query
 elements, navigate, evaluate JavaScript and send input. Without DevTools
-the agent can still use desktop shortcuts and mouse actions.
+the agent can still use desktop shortcuts and mouse actions. The OpenAI
+desktop session exposes only the narrower operations described above.
 
 ```go
 type Client struct{}
@@ -344,6 +403,8 @@ func New(port int) *Client
 func (c *Client) Available(ctx context.Context) bool
 func (c *Client) Tabs(ctx context.Context) ([]Tab, error)          // page targets only
 func (c *Client) ActiveTab(ctx context.Context) (*Tab, error)       // best guess: most recently focused visible page
+func (c *Client) FocusedTab(ctx context.Context) (*Tab, error)
+func (c *Client) ClickLabelOnHost(ctx context.Context, label, host string) error
 func (c *Client) Activate(ctx context.Context, id string) error
 func (c *Client) NewTab(ctx context.Context, url string) (*Tab, error)
 func (c *Client) Navigate(ctx context.Context, id, url string) error

@@ -33,7 +33,7 @@ Choose a provider in setup. A new configuration defaults to Gemini. **Existing c
 | Provider | API key | Speech and screen |
 |---|---|---|
 | `gemini` | [Google AI Studio](https://aistudio.google.com/apikey) · `GEMINI_API_KEY` | `gemini-4-live` receives microphone audio and JPEGs over a direct WebSocket. Live video is capped at 1 FPS. |
-| `openai` | [OpenAI Platform](https://platform.openai.com/api-keys) · `OPENAI_API_KEY` | `gpt-realtime` receives resampled audio and JPEGs over a direct WebSocket. The default image limit is 5 FPS. |
+| `openai` | [OpenAI Platform](https://platform.openai.com/api-keys) · `OPENAI_API_KEY` | `gpt-realtime` receives audio and changed JPEGs at up to 5 FPS by default. `gpt-live-transcribe` supplies partial speech while you talk. |
 | `openrouter` | [OpenRouter](https://openrouter.ai/keys) · `OPENROUTER_API_KEY` | Sends text and screenshots. Speech recognition uses local Parakeet or optional Deepgram cloud transcription. |
 
 OpenAI [has scheduled `gpt-realtime` for shutdown on January 20, 2027](https://developers.openai.com/api/docs/deprecations). To select its recommended replacement, set `openai_model = "gpt-realtime-2.1"` in the config and run setup to check access.
@@ -44,6 +44,16 @@ Omadive checks the provider's environment variable first, then the Secret Servic
 
 If setup reports inaccessible `/dev/uinput` or physical pointers after package installation, log out and back in. Run `omadive binds` to inspect the shortcuts available to the agent.
 
+## Talking while Omadive works
+
+With OpenAI selected, hold your configured talk shortcut and say “Open my Gmail and start composing a new email to John Doe with the subject Hello World.” Keep talking normally. **You can leave always-live off.** Omadive can launch Gmail and click Compose while the key is still down. It keeps listening, then tells the main model which actions have already run. The same behavior is available for voice-activated requests.
+
+Early actions cover clear requests to open an app or site, start a draft or select a common navigation control. Typing, shell commands, sending and other consequential steps wait for the full request. A short command, uncertain transcription, a slow page or a failed live transcription connection can mean the first action happens after release. A later correction can stop pending work, but it cannot undo an action already taken.
+
+For a button or field, use its visible label. Omadive looks for one enabled control in the focused Chromium tab or the app's accessibility interface. When those are unavailable, it reads the focused window locally and asks OpenAI to verify a close-up of the candidate. An ambiguous, obscured or unverified target can stop the request. Bring the intended window forward and clarify the target. The package includes `grim`, `tesseract` and `tesseract-data-eng` for this fallback. `python-dbus` enables the optional accessibility path when the app exposes it.
+
+After rebuilding in a checkout, run `./bin/omadive quit && ./bin/omadive start` to use the new binary with your saved settings. Run `./bin/omadive watch` to see transcripts and actions. See the [OpenAI verification report](docs/OPENAI-VERIFICATION.md) for measured timings and limits.
+
 ## What leaves your computer
 
 The daemon keeps a local PipeWire microphone stream open. With a direct provider and the default `always_live = false`, network sharing starts on a request.
@@ -51,6 +61,7 @@ The daemon keeps a local PipeWire microphone stream open. With a direct provider
 - **Push-to-talk and wake word** send up to 250 ms of audio from before the trigger, then microphone audio and images of the focused monitor. Sharing continues after release for follow-ups until 20 seconds of inactivity by default. Set `follow_up_seconds = 0` to disable follow-ups.
 - **Typed commands** send text and screen images without microphone audio in on-demand mode. Simple matches such as `omadive ask "go to github.com"` run locally.
 - **Always live** continuously shares microphone audio and screen changes, including between requests. Use the bar switch or `omadive live on` to opt in for this run. Use `omadive live off` or `omadive stop` to end sharing. Setting `always_live = true` in the file starts sharing again on each daemon launch.
+- **OpenAI** also receives the utterance over an audio-only [live transcription connection](https://developers.openai.com/api/docs/guides/realtime-transcription). An isolated request can send provisional text or a 384×224 visual check of a target, including nearby content. These can add [API charges](https://developers.openai.com/api/docs/pricing/). The higher-resolution full frame used for local text recognition stays on the device.
 - **OpenRouter** has a separate `omadive always-on on` mode that sends candidate transcripts to a decision model. With `stt_provider = "deepgram"`, speech audio also goes to Deepgram.
 
 A connected session can show **0 FPS** on a still desktop. Check the bar's connection dot or `omadive status` to see whether a session is open. Sessions can share private screen content, shortcut descriptions, the Omarchy catalog and tool results. The agent can perform actions with your account's permissions. Supervise sensitive tasks. Use `omadive quit` to shut down the daemon and release the mic.

@@ -9,8 +9,10 @@ A private Wayland desktop recorded 295 hits in each of three final runs.
 Adding 300 ms to every simulated model decision in a separate Chromium
 run produced 171 hits. The page reported zero misses across all six runs.
 
-**Cloud performance remains unverified.** No Gemini or OpenAI key was
-available. A local detector calculated the centroid of the lime pixels
+**These grid runs measured local performance.** The subsequent
+[OpenAI inbox trials](OPENAI-VERIFICATION.md) measured real speech and
+visual verification on an isolated desktop. No cloud model was timed
+on the grid. A local detector calculated the centroid of the lime pixels
 from JPEG images. It received no DOM, seed, cell index or geometry.
 Each result passed through a production WebSocket driver, tool parser,
 normalized coordinate mapping and fast executor. This measures software
