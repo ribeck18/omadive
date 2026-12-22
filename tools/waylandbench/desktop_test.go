@@ -64,11 +64,16 @@ func waitFor(t *testing.T, description string, ready func() bool) {
 
 func desktop(t *testing.T, monitor hypr.Monitor) (*virtualPointer, *cdp.Client, string) {
 	t.Helper()
-	page, err := filepath.Abs("../../cmd/clickbench/index.html")
+	return desktopPage(t, monitor, "../../cmd/clickbench/index.html", "auto&seed=123")
+}
+
+func desktopPage(t *testing.T, monitor hypr.Monitor, path, query string) (*virtualPointer, *cdp.Client, string) {
+	t.Helper()
+	page, err := filepath.Abs(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	grid := url.URL{Scheme: "file", Path: page, RawQuery: "auto&seed=123"}
+	target := url.URL{Scheme: "file", Path: page, RawQuery: query}
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
 	settings := fmt.Sprintf("xwayland disable\noutput * mode %dx%d scale %g\ndefault_border none\n", monitor.Width, monitor.Height, monitor.Scale)
@@ -107,10 +112,10 @@ func desktop(t *testing.T, monitor hypr.Monitor) (*virtualPointer, *cdp.Client, 
 		"--user-data-dir="+profile, "--remote-debugging-port=0", "--kiosk",
 		"--disable-background-networking", "--disable-component-update", "--disable-sync",
 		"--host-resolver-rules=MAP * ~NOTFOUND", "--password-store=basic",
-		"--disable-gpu", "--no-first-run", "--no-default-browser-check", grid.String())
+		"--disable-gpu", "--no-first-run", "--no-default-browser-check", target.String())
 	var client *cdp.Client
 	var id string
-	waitFor(t, "Chromium grid", func() bool {
+	waitFor(t, "Chromium page", func() bool {
 		if client == nil {
 			raw, err := os.ReadFile(filepath.Join(profile, "DevToolsActivePort"))
 			if err != nil {
@@ -125,7 +130,7 @@ func desktop(t *testing.T, monitor hypr.Monitor) (*virtualPointer, *cdp.Client, 
 		}
 		tabs, _ := client.Tabs(t.Context())
 		for _, tab := range tabs {
-			if tab.URL == grid.String() {
+			if tab.URL == target.String() {
 				check := fmt.Sprintf("document.readyState === 'complete' && innerWidth === %d && innerHeight === %d", pointer.width, pointer.height)
 				ready, _ := client.Eval(t.Context(), tab.ID, check)
 				if ready == "true" {
@@ -145,6 +150,7 @@ func desktop(t *testing.T, monitor hypr.Monitor) (*virtualPointer, *cdp.Client, 
 type virtualPointer struct {
 	conn          net.Conn
 	width, height uint32
+	x, y          float64
 }
 
 func (s *virtualPointer) request(id, opcode uint32, words ...uint32) error {
@@ -205,6 +211,9 @@ func (s *virtualPointer) MoveCursor(x, y float64) error {
 	if err := s.request(4, 1, uint32(time.Now().UnixMilli()), uint32(math.Round(x)), uint32(math.Round(y)), s.width, s.height); err != nil {
 		return err
 	}
+	// The launch path needs a position to rebaseline. Actual hit locations
+	// are checked independently from the trusted events in Chromium.
+	s.x, s.y = math.Round(x), math.Round(y)
 	return s.request(4, 4)
 }
 
@@ -223,8 +232,8 @@ func (s *virtualPointer) Click(b input.Button, n int) error {
 	return nil
 }
 
-func (*virtualPointer) CursorPos() (float64, float64, error) { panic("unexpected cursor read") }
-func (*virtualPointer) Press(input.Button) error             { panic("unexpected press") }
-func (*virtualPointer) Release(input.Button) error           { panic("unexpected release") }
-func (*virtualPointer) Scroll(int, int) error                { panic("unexpected scroll") }
-func (*virtualPointer) Combo(string) error                   { panic("unexpected key") }
+func (s *virtualPointer) CursorPos() (float64, float64, error) { return s.x, s.y, nil }
+func (*virtualPointer) Press(input.Button) error               { panic("unexpected press") }
+func (*virtualPointer) Release(input.Button) error             { panic("unexpected release") }
+func (*virtualPointer) Scroll(int, int) error                  { panic("unexpected scroll") }
+func (*virtualPointer) Combo(string) error                     { panic("unexpected key") }

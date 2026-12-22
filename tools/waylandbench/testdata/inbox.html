@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Offline inbox</title>
+<style>
+  body { margin: 20px; background: #f6f8fc; color: #202124; font: 14px sans-serif }
+  header { font-size: 22px; margin: 16px 0 32px 36px }
+  button, input { font: inherit; color: inherit; padding: 10px 24px; border: 0; border-radius: 18px }
+  header input { margin-left: 140px; background: #eaf1fb; font-size: 14px; width: 480px }
+  aside { float: left; width: 230px }
+  aside button { display: block; width: 200px; text-align: left; background: transparent }
+  .compose { background: #c2e7ff; width: 146px; height: 56px; margin-bottom: 16px; text-align: center }
+  #inbox { background: #d3e3fd }
+  main { margin-left: 236px; background: white; padding: 24px; border-radius: 18px }
+  p { padding: 12px; border-bottom: 1px solid #eee }
+  #draft { position: fixed; right: 100px; bottom: 0; width: 560px; height: 450px; padding: 24px; background: white; box-shadow: 0 0 20px #bbb }
+  #draft input { display: block }
+</style>
+<section id="mail" hidden>
+  <header>Gmail<input placeholder="Search mail"></header>
+  <aside>
+    <button id="compose" class="compose">Compose</button>
+    <button id="inbox">Inbox</button>
+    <button>Starred</button>
+    <button>Sent</button>
+    <button>Drafts</button>
+    <button>More</button>
+  </aside>
+  <main>
+    <button>Refresh</button> <button>Archive</button> <button>Delete</button>
+    <p>Calendar &nbsp; Team meeting on Tuesday</p>
+    <p>John Doe &nbsp; Meeting notes and action items</p>
+    <p>Design &nbsp; Proposal for the new composer</p>
+  </main>
+  <section id="draft" hidden>
+    New message
+    <input placeholder="To"><input placeholder="Subject">
+    <button>Send</button>
+  </section>
+</section>
+<script>
+  window.showInbox = ambiguous => new Promise(resolve => {
+    if (ambiguous) {
+      const button = document.querySelector('#compose');
+      const other = button.cloneNode(true);
+      other.id = 'other';
+      button.after(other);
+    }
+    document.querySelector('#mail').hidden = false;
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+  });
+  window.clicks = [];
+  window.obscureTarget = () => {
+    const button = document.querySelector('#compose');
+    const cover = document.createElement('button');
+    const box = button.getBoundingClientRect();
+    cover.id = 'cover';
+    cover.textContent = 'Delete';
+    cover.style.cssText = `position: fixed; left: ${box.left}px; top: ${box.top}px;
+      width: ${box.width}px; height: ${box.height}px; background: #c44; color: white;`;
+    document.body.append(cover);
+  };
+  window.firstClick = new Promise(resolve => document.addEventListener('click', () => resolve(true), { once: true }));
+  document.addEventListener('click', event => {
+    clicks.push([event.target.id, event.isTrusted]);
+    if (event.target.id === 'compose' && event.isTrusted) {
+      document.querySelector('#draft').hidden = false;
+    }
+  });
+</script>
+</html>

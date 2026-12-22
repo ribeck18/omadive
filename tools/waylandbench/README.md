@@ -10,6 +10,9 @@ OMADIVE_WAYLAND_BENCH=60s go test -v -count=1 ./tools/waylandbench
 
 # Run a short check of explicit tool continuation.
 OMADIVE_WAYLAND_BENCH=10s go test -v -count=1 -run TestWaylandClickSprint/OpenAIWire ./tools/waylandbench
+
+# Check speech and labeled clicks without running the grid.
+OMADIVE_WAYLAND_BENCH=1s go test -v -count=1 -run TestWaylandInbox ./tools/waylandbench
 ```
 
 Set `OMADIVE_WAYLAND_CSV` to an existing absolute directory to save one uniquely named file per run with per-click timings. Without it, the test prints aggregate results only.
@@ -27,3 +30,9 @@ The test fails on capture fallback, missed squares, dropped actions or fewer tha
 The separate `TestWaylandIdleChange` checks the capture budget without the 200 ms rate limit masking the result. Ten CSS background changes are each preceded by 250 ms of a static desktop. The test checks for zero idle emissions, p50 presentation-to-JPEG below 15 ms, and p50 CSS-change-to-JPEG below 40 ms at 1280 × 800. Use a normal build for latency measurements.
 
 These measurements isolate local overhead. The simulated services both accept 5 FPS. Remote models have their own rate limits, inference and network latency. The private compositor also replaces the normal Hyprland warp and uinput click. Use [clickbench](../../cmd/clickbench) for explicit cloud-provider measurements.
+
+## Inbox regression
+
+`TestWaylandInbox` needs `grim`, `tesseract` and English language data. It renders an [offline inbox](testdata/inbox.html) on a 5120 × 2880 display at 2× scale. The harness intercepts the Gmail launch and reveals that page. Omadive uses screen pixels and a virtual pointer. The mock provider checks for the fixture's blue button in the verification crop and makes no speech action proposals. DevTools observes the page's trusted click log and draft visibility.
+
+The held push-to-talk case feeds cumulative transcript updates. It requires a visible draft after exactly one correct click before allowing key release. The typed case supplies a labeled tool call with no coordinates. Two adversarial cases require an error with zero clicks. One shows two identical Compose controls and the other covers Compose with a Delete button after capture. Timings start at transcript or typed input delivery and exclude microphone recognition, cloud inference and Gmail network latency.
