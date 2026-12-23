@@ -257,7 +257,9 @@ func TestSpeechCanBeatTheResponsesHandshake(t *testing.T) {
 		t.Run(first, func(t *testing.T) {
 			allow := make(chan struct{})
 			wire := make(chan *websocket.Conn, 1)
+			var dials atomic.Int32
 			p, err := connectOpenAITransport(t, SessionConfig{LiveTranscription: true}, liveAck, func(w http.ResponseWriter, r *http.Request) {
+				first := dials.Add(1) == 1
 				select {
 				case <-allow:
 				case <-r.Context().Done():
@@ -268,7 +270,9 @@ func TestSpeechCanBeatTheResponsesHandshake(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				wire <- conn
+				if first { // the spare can overtake it
+					wire <- conn
+				}
 			})
 			if err != nil {
 				t.Fatal(err)
