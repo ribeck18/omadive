@@ -6,20 +6,27 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/ribeck18/omadive/internal/agent"
 	"github.com/ribeck18/omadive/internal/config"
@@ -35,22 +42,56 @@ const (
 	fastVoicePhraseClip   = "0.975"
 	fastVoicePreRollBytes = 4800 // 150 ms at 16 kHz mono s16le
 	fastVoiceChunkBytes   = 800  // 25 ms at 16 kHz mono s16le
+
+	fastVoiceSettle = 250 * time.Millisecond  // lets the result reach the session after the last measurement
+	fastVoiceGrace  = 2500 * time.Millisecond // waits for a boundary or transcript that never came
+	fastVoiceDrain  = 5 * time.Second
+
+	// Bounds spend while nothing has opened. Overlapping looks that lost to a
+	// sibling count too, so this is well above what one phrase needs.
+	fastVoiceMaxDecisions = 10
 )
 
-// TestFastVoice explicitly opts into one short billable trial measuring the
-// latency from spoken phrase end (both actual audio end and server VAD
-// speech-end) to the first real action on the fast loop. No live microphone,
-// real display, desktop commands, or physical input devices are touched.
-func TestFastVoice(t *testing.T) {
-	if os.Getenv("OMADIVE_FAST_VOICE") != "1" {
-		t.Skip("set OMADIVE_FAST_VOICE=1 for a billable fast voice test")
-	}
+// fastVoiceMode selects who may answer the phrase. Everything else is equal.
+type fastVoiceMode string
 
-	// Isolate this test from any ambient desktop session.
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	t.Setenv("WAYLAND_DISPLAY", "")
-	t.Setenv("WAYLAND_SOCKET", "")
-	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "")
+const (
+	fastVoiceLocal fastVoiceMode = "local" // production wiring, exact opens skip the model
+	fastVoiceModel fastVoiceMode = "model" // LocalCommand disabled, Terra must decide
+)
+
+func parseFastVoiceMode(v string) (fastVoiceMode, error) {
+	switch v {
+	case "1", "local":
+		return fastVoiceLocal, nil
+	case "model":
+		return fastVoiceModel, nil
+	}
+	return "", fmt.Errorf("invalid OMADIVE_FAST_VOICE %q, use 1 (or local) or model", v)
+}
+
+// TestFastVoice explicitly opts into one short **billable** trial. It measures
+// the time from the actual end of the spoken "Open my Gmail" to the simulated
+// launch, and separately to the executor confirming that launch.
+//
+//	# Production wiring. LocalFastCommand answers the exact open.
+//	OMADIVE_FAST_VOICE=1 go test -count=1 -v -run '^TestFastVoice$' ./tools/waylandbench
+//	# Same recording with only LocalCommand disabled. Isolates a Terra decision.
+//	OMADIVE_FAST_VOICE=model go test -count=1 -v -run '^TestFastVoice$' ./tools/waylandbench
+//
+// Read the ROUTE line before comparing latencies. It says whether the local
+// matcher or the external model produced the action, what prompted it, and
+// whether live captions were missing. No live microphone, real display, desktop
+// commands or physical input devices are touched.
+func TestFastVoice(t *testing.T) {
+	env := os.Getenv("OMADIVE_FAST_VOICE")
+	if env == "" {
+		t.Skip("set OMADIVE_FAST_VOICE to 1 or model for a billable fast voice test")
+	}
+	mode, err := parseFastVoiceMode(env)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	pcm, err := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error",
 		"-i", "testdata/command.opus", "-t", fastVoicePhraseClip,
@@ -58,9 +99,6 @@ func TestFastVoice(t *testing.T) {
 	if err != nil || len(pcm) == 0 {
 		t.Fatalf("decoding synthetic audio slice with ffmpeg: %v", err)
 	}
-	clipDur := pcmDuration(len(pcm))
-	voicedEnd := lastVoicedOffset(pcm)
-
 	cfg, err := config.Load()
 	if err != nil || cfg.Provider != "openai" {
 		t.Fatal("this test requires OpenAI as the configured provider")
@@ -69,141 +107,72 @@ func TestFastVoice(t *testing.T) {
 	if key == "" {
 		t.Fatal("OpenAI key unavailable")
 	}
+	trial := runFastVoice(t, fastVoiceRun{
+		mode: mode, key: key, model: cfg.OpenAIModel, fast: cfg.OpenAIFastMode, pcm: pcm,
+	})
+	for _, failure := range trial.failures() {
+		t.Error(failure)
+	}
+}
 
-	mon := hypr.Monitor{Name: "HEADLESS-1", Width: 1280, Height: 800, Scale: 1, Focused: true}
-	capture, err := newFastVoiceScreen(mon)
+type fastVoiceRun struct {
+	mode       fastVoiceMode
+	provider   stream.OpenAI // endpoints are overridden offline only
+	key, model string
+	fast       bool
+	pcm        []byte
+	launchErr  error // offline only, the simulated launcher fails with it
+}
+
+// runFastVoice plays the phrase to one session and returns the trial after
+// every callback has finished.
+func runFastVoice(t *testing.T, cfg fastVoiceRun) *fastVoiceTrial {
+	t.Helper()
+	// Isolate this test from any ambient desktop session.
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("WAYLAND_SOCKET", "")
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "")
+
+	capture, err := newFastVoiceScreen(hypr.Monitor{Name: "HEADLESS-1", Width: 1280, Height: 800, Scale: 1, Focused: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer capture.Close()
-
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	if err := capture.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	var (
-		mu                sync.Mutex
-		start             atomic.Int64
-		testDone          atomic.Bool
-		actualVoicedEndAt time.Time
-		actualAudioEndAt  time.Time
-		speechStartAt     time.Time
-		serverSpeechEndAt time.Time
-		firstLiveAt       time.Time
-		lastLiveAt        time.Time
-		lastLiveText      string
-		livePartials      int
-		finalTranscriptAt time.Time
-		finalTranscript   string
-		firstActionAt     time.Time
-		firstActionDesc   string
-		firstActionOp     string
-		firstActionArgs   string
-		firstActionEarly  bool
-		firstActionDuring bool
-		firstActionExec   time.Duration
-		decisions         int
-		errs              []string
-		graceTimer        *time.Timer
-	)
-	start.Store(time.Now().UnixNano())
-	defer testDone.Store(true)
-	elapsedAt := func(ts time.Time) time.Duration {
-		if ts.IsZero() {
-			return 0
-		}
-		return ts.Sub(time.Unix(0, start.Load())).Round(time.Millisecond)
-	}
-	elapsed := func() time.Duration {
-		return time.Since(time.Unix(0, start.Load())).Round(time.Millisecond)
-	}
+	trial := &fastVoiceTrial{mode: cfg.mode, logf: t.Logf, cancel: cancel, start: time.Now()}
+	defer trial.seal() // also covers an early t.Fatal
+	desktop := &fastVoiceDesktop{onAction: trial.dispatched, launchErr: cfg.launchErr}
 
-	var desktop *fastVoiceDesktop
-	// Stop promptly once we have both the simulated Gmail open and server VAD
-	// speech-end + final transcript, with a short grace fallback after opening.
-	maybeFinishLocked := func() {
-		if desktop == nil || !desktop.opened.Load() || firstActionAt.IsZero() {
-			return
-		}
-		if !serverSpeechEndAt.IsZero() && !finalTranscriptAt.IsZero() {
-			if graceTimer != nil {
-				graceTimer.Stop()
-			}
-			cancel()
-			return
-		}
-		if graceTimer == nil {
-			graceTimer = time.AfterFunc(2500*time.Millisecond, cancel)
-		}
-	}
-	defer func() {
-		mu.Lock()
-		if graceTimer != nil {
-			graceTimer.Stop()
-		}
-		mu.Unlock()
-	}()
-
-	desktop = &fastVoiceDesktop{
-		onAction: func(desc string, at time.Time) {
-			mu.Lock()
-			defer mu.Unlock()
-			if firstActionAt.IsZero() {
-				firstActionAt = at
-				firstActionDesc = desc
-				t.Logf("%s simulated first action: %s", elapsedAt(at), desc)
-				maybeFinishLocked()
-			}
-		},
-	}
-
-	prompt := stream.FastPrompt(
-		"SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor",
-		"theme list — List installed themes",
-		"My usual email service is Gmail.",
-	)
-	session, err := (stream.OpenAI{}).Connect(ctx, stream.SessionConfig{
-		APIKey:            key,
-		Model:             cfg.OpenAIModel,
+	scfg := stream.SessionConfig{
+		APIKey:            cfg.key,
+		Model:             cfg.model,
 		LiveTranscription: true,
-		OpenAIFastMode:    cfg.OpenAIFastMode,
-		SystemPrompt:      prompt,
-		ParseCommand:      agent.ParseFastCommand,
-		LocalCommand:      func(text string) (stream.Event, bool) { return agent.LocalFastCommand(text, nil) },
-		OnHeard: func(h stream.Heard) {
-			now := time.Now()
-			mu.Lock()
-			if finalTranscriptAt.IsZero() {
-				finalTranscriptAt = now
+		OpenAIFastMode:    cfg.fast,
+		SystemPrompt: stream.FastPrompt(
+			"SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor",
+			"theme list — List installed themes",
+			"My usual email service is Gmail.",
+		),
+		ParseCommand: agent.ParseFastCommand,
+		OnHeard:      trial.heard,
+		OnDecision:   trial.decision,
+	}
+	if cfg.mode == fastVoiceLocal {
+		scfg.LocalCommand = func(text string) (stream.Event, bool) {
+			e, ok := agent.LocalFastCommand(text, nil)
+			if ok {
+				e.ID = trial.localID()
 			}
-			finalTranscript = h.Text
-			maybeFinishLocked()
-			mu.Unlock()
-			if !testDone.Load() {
-				t.Logf("%s heard continues=%t typed=%t %q", elapsedAt(now), h.Continues, h.Typed, h.Text)
-			}
-		},
-		OnDecision: func(m stream.DecisionTiming) {
-			mu.Lock()
-			decisions++
-			n := decisions
-			if m.Outcome == "failed" && m.Reason != "" {
-				errs = append(errs, "decision failed: "+m.Reason)
-			}
-			mu.Unlock()
-			if !testDone.Load() {
-				t.Logf("%s decision #%d revision=%d outcome=%s reason=%q transport=%s elapsed=%s first=%s tier=%s effort=%s calls=%v words=%q",
-					elapsed(), n, m.Revision, m.Outcome, m.Reason, m.Transport,
-					m.Elapsed.Round(time.Millisecond), m.First.Round(time.Millisecond),
-					m.ServiceTier, m.Effort, m.Calls, m.Words)
-			}
-			if n >= 6 {
-				cancel() // bound billable spend
-			}
-		},
-	})
+			return e, ok
+		}
+	}
+	session, err := cfg.provider.Connect(ctx, scfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,170 +191,531 @@ func TestFastVoice(t *testing.T) {
 		CapturePoint: func(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
 			return screen.SnapshotJPEG(ctx, mon, screen.Options{})
 		},
-		Allow: func(a agent.Action) bool {
-			if desktop.opened.Load() {
-				return false
-			}
-			switch a.Op {
-			case "open_url", "browser_navigate":
-				return gmailURL(a.URL)
-			case "browser_new_window":
-				return a.URL == "" || a.URL == "about:blank" || gmailURL(a.URL)
-			}
-			return false
-		},
-		OnTiming: func(m agent.StreamTiming) {
-			t.Logf("%s timing name=%q op=%q args=%q early=%t during_speech=%t exec=%s err=%v",
-				elapsed(), m.Name, m.Operation, m.Arguments, m.Early, m.DuringSpeech,
-				m.Executed.Sub(m.Received).Round(time.Microsecond), m.Err)
-			mu.Lock()
-			defer mu.Unlock()
-			if m.Err != nil {
-				errs = append(errs, fmt.Sprintf("action %s: %v", m.Name, m.Err))
-				return
-			}
-			if m.Operation == "open_url" || m.Operation == "browser_navigate" || m.Operation == "browser_new_window" {
-				if firstActionAt.IsZero() {
-					firstActionAt = m.Executed
-				}
-				if firstActionOp == "" {
-					firstActionOp = m.Operation
-					firstActionArgs = m.Arguments
-					firstActionEarly = m.Early
-					firstActionDuring = m.DuringSpeech
-					firstActionExec = m.Executed.Sub(m.Received)
-				}
-				maybeFinishLocked()
-			}
-		},
-		OnStream: func(e stream.Event) {
-			now := time.Now()
-			switch e.Kind {
-			case stream.EventSpeechStart:
-				mu.Lock()
-				if speechStartAt.IsZero() {
-					speechStartAt = now
-				}
-				mu.Unlock()
-				t.Logf("%s speech_start id=%q continues=%t", elapsedAt(now), e.ID, e.Continues)
-			case stream.EventLiveTranscript:
-				mu.Lock()
-				if firstLiveAt.IsZero() {
-					firstLiveAt = now
-				}
-				lastLiveAt = now
-				lastLiveText = e.Text
-				livePartials++
-				mu.Unlock()
-				t.Logf("%s live_transcript %q", elapsedAt(now), e.Text)
-			case stream.EventSpeechEnd:
-				mu.Lock()
-				if serverSpeechEndAt.IsZero() {
-					serverSpeechEndAt = now
-				}
-				maybeFinishLocked()
-				mu.Unlock()
-				t.Logf("%s server_speech_end id=%q", elapsedAt(now), e.ID)
-			case stream.EventTranscript:
-				if e.Final {
-					mu.Lock()
-					if finalTranscriptAt.IsZero() {
-						finalTranscriptAt = now
-					}
-					if e.Text != "" {
-						finalTranscript = e.Text
-					}
-					maybeFinishLocked()
-					mu.Unlock()
-					t.Logf("%s final_transcript %q", elapsedAt(now), e.Text)
-				}
-			case stream.EventToolCall:
-				t.Logf("%s proposed live=%d name=%q args=%s", elapsedAt(now), e.Live, e.Name, string(e.Args))
-			case stream.EventLiveUnavailable:
-				mu.Lock()
-				errs = append(errs, fmt.Sprintf("live unavailable: %v", e.Err))
-				mu.Unlock()
-				t.Logf("%s live_unavailable: %v", elapsedAt(now), e.Err)
-			case stream.EventError:
-				mu.Lock()
-				errs = append(errs, fmt.Sprintf("stream error: %v", e.Err))
-				mu.Unlock()
-				t.Errorf("%s stream error: %v", elapsedAt(now), e.Err)
-				cancel()
+		Allow:    desktop.allow,
+		OnTiming: trial.timing,
+		OnStream: trial.event,
+		OnEvent: func(e agent.Event) {
+			if e.Kind == "done" {
+				trial.released()
 			}
 		},
 	}
 
+	voicedEnd := lastVoicedOffset(cfg.pcm)
+	trial.begin(pcmDuration(len(cfg.pcm)), voicedEnd)
 	fed := make(chan struct{})
-	start.Store(time.Now().UnixNano())
-	t.Logf("phrase clip=%s active_voiced_end=%s pre_roll=%s",
-		clipDur.Round(time.Millisecond), voicedEnd.Round(time.Millisecond), pcmDuration(fastVoicePreRollBytes))
 	go func() {
 		defer close(fed)
-		feedTimedPhrase(ctx, audio, pcm, voicedEnd,
-			func(at time.Time) {
-				mu.Lock()
-				actualVoicedEndAt = at
-				mu.Unlock()
-				t.Logf("%s actual_voiced_end (end of spoken energy in fixture)", elapsedAt(at))
-			},
-			func(at time.Time) {
-				mu.Lock()
-				actualAudioEndAt = at
-				mu.Unlock()
-				t.Logf("%s actual_audio_end (end of fixture phrase clip; trailing silence follows)", elapsedAt(at))
-			},
-		)
+		feedTimedPhrase(ctx, audio, cfg.pcm, voicedEnd, trial.voicedEnd, trial.audioEnd)
 	}()
-
 	runErr := loop.Run(ctx)
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
 	cancel()
 	<-fed
 
-	mu.Lock()
-	defer mu.Unlock()
-	if runErr != nil && !errors.Is(runErr, context.Canceled) {
-		errs = append(errs, fmt.Sprintf("session run: %v", runErr))
-	}
-
-	fmtDelta := func(from, to time.Time) string {
-		if from.IsZero() || to.IsZero() {
-			return "n/a"
+	// Close returns before in-flight requests do, and those still report their
+	// cancelled decisions. The event stream closes only after all of them.
+	_ = session.Close()
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		for range session.Events() {
 		}
-		return to.Sub(from).Round(time.Millisecond).String()
+	}()
+	select {
+	case <-joined:
+	case <-time.After(fastVoiceDrain):
+		t.Logf("session workers still running %s after close, ignoring their callbacks", fastVoiceDrain)
 	}
+	trial.finish(runErr, timedOut)
+	return trial
+}
 
-	t.Logf("FAST-VOICE TIMING: speech_start=%s actual_voiced_end=%s actual_audio_end=%s server_speech_end=%s first_action=%s",
-		elapsedAt(speechStartAt), elapsedAt(actualVoicedEndAt), elapsedAt(actualAudioEndAt),
-		elapsedAt(serverSpeechEndAt), elapsedAt(firstActionAt))
-	t.Logf("FAST-VOICE LATENCY: voiced_end->action=%s audio_end->action=%s server_speech_end->action=%s",
-		fmtDelta(actualVoicedEndAt, firstActionAt),
-		fmtDelta(actualAudioEndAt, firstActionAt),
-		fmtDelta(serverSpeechEndAt, firstActionAt))
-	t.Logf("FAST-VOICE TRANSCRIPTS: live_partials=%d first_live=%s last_live=%s (%q) final=%s (%q)",
-		livePartials, elapsedAt(firstLiveAt), elapsedAt(lastLiveAt), lastLiveText,
-		elapsedAt(finalTranscriptAt), finalTranscript)
-	t.Logf("FAST-VOICE SUMMARY: opened=%t action=%q op=%q args=%q early=%t during_speech=%t exec=%s decisions=%d errors=%d (%v)",
-		desktop.opened.Load(), firstActionDesc, firstActionOp, firstActionArgs,
-		firstActionEarly, firstActionDuring, firstActionExec.Round(time.Microsecond),
-		decisions, len(errs), errs)
+// fastVoiceCall is one proposed tool call and where it came from.
+type fastVoiceCall struct {
+	name, route, trigger string
+	live                 uint64
+}
 
-	if timedOut {
-		t.Fatalf("fast voice trial timed out (opened=%t, decisions=%d, errors=%v)", desktop.opened.Load(), decisions, errs)
+type fastVoiceDecision struct {
+	stream.DecisionTiming
+	at time.Time
+}
+
+// fastVoiceTrial records one trial. Its callbacks run on the executor and on
+// session goroutines, some with session locks held. They only take mu and never
+// stop the trial themselves while an action is still being reported.
+type fastVoiceTrial struct {
+	mode   fastVoiceMode
+	logf   func(string, ...any)
+	cancel context.CancelFunc
+	locals atomic.Int64
+
+	mu     sync.Mutex
+	sealed bool // the test may have ended, drop everything
+	start  time.Time
+
+	stopReason string // empty until the harness ends the trial
+	timer      *time.Timer
+	timerAt    time.Time
+
+	speechStartAt, voicedEndAt, audioEndAt time.Time
+	speechEndAt, finalAt                   time.Time
+	firstLiveAt, lastLiveAt                time.Time
+	lastLive, final                        string
+	partials                               int
+	liveErr                                error // live captions were lost
+
+	calls        map[string]fastVoiceCall
+	dispatchedAt time.Time // the simulated launcher ran
+	launched     string
+	finishedAt   time.Time          // the executor reported that action as successful
+	action       agent.StreamTiming // that success, or the first genuine error
+	releasedAt   time.Time          // the whole request was over
+	superseded   int                // dropped before dispatch because the words changed
+	interrupted  int                // cancelled by our own teardown
+	replayed     int
+	actionErrs   []string
+	streamErrs   []string
+
+	localDecisions int
+	external       []fastVoiceDecision
+
+	runErr   error
+	timedOut bool
+}
+
+// record serializes callbacks and discards those that arrive after the test.
+// Logging happens under mu, so seal also waits for a log call in progress.
+func (r *fastVoiceTrial) record(f func(now time.Time)) {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.sealed {
+		f(now)
 	}
-	if runErr != nil && !errors.Is(runErr, context.Canceled) {
-		t.Fatalf("session failed: %v", runErr)
+}
+
+func (r *fastVoiceTrial) log(at time.Time, format string, args ...any) {
+	r.logf("%s "+format, append([]any{r.since(at)}, args...)...)
+}
+
+func (r *fastVoiceTrial) since(at time.Time) string { return fastVoiceDelta(r.start, at) }
+
+func fastVoiceDelta(from, to time.Time) string {
+	if from.IsZero() || to.IsZero() {
+		return "n/a"
 	}
-	if !desktop.opened.Load() || firstActionAt.IsZero() {
-		t.Fatalf("expected simulated Gmail open action (decisions=%d, final=%q, errors=%v)", decisions, finalTranscript, errs)
+	return to.Sub(from).Round(time.Millisecond).String()
+}
+
+func (r *fastVoiceTrial) begin(clip, voiced time.Duration) {
+	r.record(func(now time.Time) {
+		r.start = now
+		r.logf("mode=%s phrase clip=%s active_voiced_end=%s pre_roll=%s", r.mode,
+			clip.Round(time.Millisecond), voiced.Round(time.Millisecond), pcmDuration(fastVoicePreRollBytes))
+	})
+}
+
+// localID marks a call as the local matcher's own, whatever IDs the session
+// or the provider hand out.
+func (r *fastVoiceTrial) localID() string {
+	return fmt.Sprintf("fixture-local-%d", r.locals.Add(1))
+}
+
+func (r *fastVoiceTrial) voicedEnd(at time.Time) {
+	r.record(func(time.Time) {
+		r.voicedEndAt = at
+		r.log(at, "actual_voiced_end (end of spoken energy in fixture)")
+	})
+}
+
+func (r *fastVoiceTrial) audioEnd(at time.Time) {
+	r.record(func(time.Time) {
+		r.audioEndAt = at
+		r.log(at, "actual_audio_end (end of fixture phrase clip, trailing silence follows)")
+	})
+}
+
+func (r *fastVoiceTrial) heard(h stream.Heard) {
+	r.record(func(now time.Time) {
+		if r.finalAt.IsZero() {
+			r.finalAt = now
+		}
+		r.final = h.Text
+		r.log(now, "heard continues=%t typed=%t %q", h.Continues, h.Typed, h.Text)
+		r.evaluate()
+	})
+}
+
+func (r *fastVoiceTrial) decision(m stream.DecisionTiming) {
+	r.record(func(now time.Time) {
+		if m.Transport == "local" {
+			r.localDecisions++
+		} else {
+			r.external = append(r.external, fastVoiceDecision{m, now})
+		}
+		r.log(now, "decision local=%t revision=%d outcome=%s reason=%q transport=%s elapsed=%s first=%s tier=%s effort=%s calls=%v words=%q",
+			m.Transport == "local", m.Revision, m.Outcome, m.Reason, m.Transport,
+			m.Elapsed.Round(time.Millisecond), m.First.Round(time.Millisecond), m.ServiceTier, m.Effort, m.Calls, m.Words)
+		if r.dispatchedAt.IsZero() && len(r.external) >= fastVoiceMaxDecisions {
+			r.stop("decision-limit")
+		}
+		r.evaluate()
+	})
+}
+
+func (r *fastVoiceTrial) event(e stream.Event) {
+	r.record(func(now time.Time) {
+		switch e.Kind {
+		case stream.EventSpeechStart:
+			if r.speechStartAt.IsZero() {
+				r.speechStartAt = now
+			}
+			r.log(now, "speech_start id=%q continues=%t", e.ID, e.Continues)
+		case stream.EventLiveTranscript:
+			if r.firstLiveAt.IsZero() {
+				r.firstLiveAt = now
+			}
+			r.lastLiveAt, r.lastLive = now, e.Text
+			r.partials++
+			r.log(now, "live_transcript %q", e.Text)
+		case stream.EventLiveUnavailable:
+			// The final transcript still works, so this is a slower path
+			// rather than a failed trial.
+			r.liveErr = e.Err
+			r.log(now, "live_unavailable: %v", e.Err)
+		case stream.EventSpeechEnd:
+			if r.speechEndAt.IsZero() {
+				r.speechEndAt = now
+			}
+			r.log(now, "server_speech_end id=%q", e.ID)
+		case stream.EventTranscript:
+			if e.Final {
+				if r.finalAt.IsZero() {
+					r.finalAt = now
+				}
+				r.log(now, "final_transcript %q", e.Text)
+			}
+		case stream.EventToolCall:
+			c := fastVoiceCall{name: e.Name, route: "external", live: e.Live}
+			if strings.HasPrefix(e.ID, "fixture-local-") {
+				c.route = "local"
+			}
+			switch {
+			case e.Live != 0:
+				c.trigger = "live-caption"
+			case e.Stale:
+				c.trigger = "provisional-caption" // speech ended, final words pending
+			default:
+				c.trigger = "final-transcript"
+			}
+			if r.calls == nil {
+				r.calls = make(map[string]fastVoiceCall)
+			}
+			r.calls[e.ID] = c
+			r.log(now, "proposed route=%s trigger=%s live=%d name=%q args=%s", c.route, c.trigger, e.Live, e.Name, e.Args)
+		case stream.EventError:
+			if r.stopReason == "" {
+				r.streamErrs = append(r.streamErrs, fmt.Sprint(e.Err))
+				r.log(now, "stream error: %v", e.Err)
+			}
+		}
+		r.evaluate()
+	})
+}
+
+// dispatched runs inside the action, before its outcome is known. Stopping the
+// trial here would cancel the very action it measures.
+func (r *fastVoiceTrial) dispatched(desc string, at time.Time) {
+	r.record(func(time.Time) {
+		if r.dispatchedAt.IsZero() {
+			r.dispatchedAt, r.launched = at, desc
+		}
+		r.log(at, "simulated launch: %s", desc)
+	})
+}
+
+// timing has the executor's verdict on an action. Only this can make the
+// launch a success.
+func (r *fastVoiceTrial) timing(m agent.StreamTiming) {
+	r.record(func(time.Time) {
+		r.log(m.Executed, "timing name=%q op=%q args=%q early=%t during_speech=%t replayed=%t exec=%s err=%v",
+			m.Name, m.Operation, m.Arguments, m.Early, m.DuringSpeech, m.Replayed,
+			m.Executed.Sub(m.Received).Round(time.Microsecond), m.Err)
+		switch {
+		case m.Err != nil && r.stopReason != "" && errors.Is(m.Err, context.Canceled):
+			r.interrupted++
+		case m.Err != nil && supersededAction(m.Err):
+			r.superseded++
+		case m.Err != nil:
+			r.actionErrs = append(r.actionErrs, fmt.Sprintf("%s: %v", m.Name, m.Err))
+			if r.action.ID == "" {
+				r.action = m // still report where a failed action came from
+			}
+		case m.Replayed:
+			r.replayed++
+		case r.finishedAt.IsZero() && !r.dispatchedAt.IsZero():
+			switch m.Operation {
+			case "open_url", "browser_navigate", "browser_new_window":
+				r.finishedAt, r.action = m.Executed, m
+			}
+		}
+		r.evaluate()
+	})
+}
+
+// supersededAction recognizes calls the executor dropped before dispatch since
+// the user's words changed. The errors are private to agent. If their wording
+// changes, such a call fails the trial instead of passing unnoticed.
+func supersededAction(err error) bool {
+	return strings.HasPrefix(err.Error(), "speech changed") || strings.HasPrefix(err.Error(), "action superseded")
+}
+
+func (r *fastVoiceTrial) released() {
+	r.record(func(now time.Time) {
+		if r.releasedAt.IsZero() {
+			r.releasedAt = now
+		}
+		r.log(now, "request released")
+		r.evaluate()
+	})
+}
+
+// Under mu. pending lists what a complete measurement still lacks.
+func (r *fastVoiceTrial) pending() []string {
+	var out []string
+	if r.finishedAt.IsZero() {
+		out = append(out, "finished-action")
 	}
-	if actualAudioEndAt.IsZero() {
-		t.Error("actual end-of-audio was not recorded")
+	if r.speechEndAt.IsZero() {
+		out = append(out, "speech-end")
 	}
-	if serverSpeechEndAt.IsZero() {
-		t.Error("server speech-end (VAD commit) was not observed")
+	if r.finalAt.IsZero() {
+		out = append(out, "final-transcript")
 	}
+	if c := r.calls[r.action.ID]; c.route == "external" && r.winner() == nil {
+		out = append(out, "decision")
+	}
+	return out
+}
+
+// Under mu. winner is the external decision that produced the measured action.
+func (r *fastVoiceTrial) winner() *fastVoiceDecision {
+	c, ok := r.calls[r.action.ID]
+	if !ok || c.route != "external" {
+		return nil
+	}
+	for i := range r.external {
+		d := &r.external[i]
+		if d.Outcome != "cancelled" && d.Revision == c.live && slices.Contains(d.Calls, c.name) {
+			return d
+		}
+	}
+	return nil
+}
+
+// Under mu. evaluate decides when to end the trial. The request being released
+// means the result was acknowledged. Otherwise allow time for that.
+func (r *fastVoiceTrial) evaluate() {
+	switch {
+	case r.stopReason != "":
+	case len(r.actionErrs) > 0:
+		r.stopAfter(fastVoiceSettle) // a recovery attempt can no longer pass, only cost
+	case r.finishedAt.IsZero():
+	case len(r.pending()) > 0:
+		r.stopAfter(fastVoiceGrace)
+	case !r.releasedAt.IsZero():
+		r.stop("released")
+	default:
+		r.stopAfter(fastVoiceSettle)
+	}
+}
+
+// Under mu. A later call can only bring the end closer.
+func (r *fastVoiceTrial) stopAfter(d time.Duration) {
+	at := time.Now().Add(d)
+	if r.timer != nil {
+		if !at.Before(r.timerAt) {
+			return
+		}
+		r.timer.Stop()
+	}
+	r.timerAt = at
+	r.timer = time.AfterFunc(d, func() {
+		r.record(func(time.Time) {
+			switch {
+			case len(r.actionErrs) > 0:
+				r.stop("action-error")
+			case len(r.pending()) > 0:
+				r.stop("incomplete")
+			default:
+				r.stop("settled")
+			}
+		})
+	})
+}
+
+// Under mu.
+func (r *fastVoiceTrial) stop(reason string) {
+	if r.stopReason == "" {
+		r.stopReason = reason
+		r.cancel()
+	}
+}
+
+// seal ends all recording. No callback can log through t afterwards.
+func (r *fastVoiceTrial) seal() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sealed = true
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+}
+
+func (r *fastVoiceTrial) finish(runErr error, timedOut bool) {
+	r.record(func(time.Time) {
+		r.runErr, r.timedOut = runErr, timedOut
+		for _, line := range r.metrics() {
+			r.logf("FAST-VOICE %s", line)
+		}
+	})
+	r.seal()
+}
+
+// fastVoiceRoute says how the measured action came about.
+type fastVoiceRoute struct {
+	route, trigger  string
+	transport       string
+	captions        string // ok, late (after the voice ended), missing or unavailable
+	fallbacks       []string
+	decisionStarted time.Time // external route only
+}
+
+// Under mu, or after seal.
+func (r *fastVoiceTrial) routing() fastVoiceRoute {
+	out := fastVoiceRoute{route: "none", trigger: "none", transport: "none", captions: "ok"}
+	switch {
+	case r.liveErr != nil:
+		out.captions = "unavailable"
+	case r.partials == 0:
+		out.captions = "missing"
+	case !r.voicedEndAt.IsZero() && r.firstLiveAt.After(r.voicedEndAt):
+		out.captions = "late"
+	}
+	if out.captions == "missing" || out.captions == "unavailable" {
+		out.fallbacks = append(out.fallbacks, "captions-"+out.captions)
+	}
+	c, ok := r.calls[r.action.ID]
+	if !ok {
+		return out
+	}
+	out.route, out.trigger = c.route, c.trigger
+	if c.trigger != "live-caption" {
+		out.fallbacks = append(out.fallbacks, c.trigger)
+	}
+	if c.route == "local" {
+		out.transport = "local"
+		return out
+	}
+	if r.mode == fastVoiceLocal {
+		out.fallbacks = append(out.fallbacks, "model-after-local-miss")
+	}
+	out.transport = "unknown"
+	if d := r.winner(); d != nil {
+		out.transport = d.Transport
+		out.decisionStarted = d.at.Add(-d.Elapsed)
+		if d.Transport == "http-fallback" {
+			out.fallbacks = append(out.fallbacks, "responses-http")
+		}
+	}
+	return out
+}
+
+// Under mu.
+func (r *fastVoiceTrial) metrics() []string {
+	route := r.routing()
+	var tier, effort string
+	model := "n/a"
+	if d := r.winner(); d != nil {
+		tier, effort = d.ServiceTier, d.Effort
+		model = fmt.Sprintf("elapsed=%s first=%s steered=%t tokens_in=%s cached=%s out=%s reasoning=%s",
+			d.Elapsed.Round(time.Millisecond), d.First.Round(time.Millisecond), d.Steered,
+			fastVoiceCount(d.InputTokens), fastVoiceCount(d.CachedTokens), fastVoiceCount(d.OutputTokens), fastVoiceCount(d.ReasoningTokens))
+	}
+	confirm := "n/a" // well under a millisecond without a real launcher
+	if !r.finishedAt.IsZero() {
+		confirm = r.finishedAt.Sub(r.dispatchedAt).Round(time.Microsecond).String()
+	}
+	outcomes := make(map[string]int)
+	for _, d := range r.external {
+		outcomes[d.Outcome]++
+	}
+	return []string{
+		fmt.Sprintf("ROUTE: mode=%s route=%s trigger=%s transport=%s tier=%q effort=%q captions=%s fallbacks=%v",
+			r.mode, route.route, route.trigger, route.transport, tier, effort, route.captions, route.fallbacks),
+		fmt.Sprintf("TIMING: speech_start=%s actual_voiced_end=%s actual_audio_end=%s server_speech_end=%s final_transcript=%s action_dispatched=%s action_finished=%s released=%s",
+			r.since(r.speechStartAt), r.since(r.voicedEndAt), r.since(r.audioEndAt), r.since(r.speechEndAt),
+			r.since(r.finalAt), r.since(r.dispatchedAt), r.since(r.finishedAt), r.since(r.releasedAt)),
+		fmt.Sprintf("LATENCY: voiced_end->action=%s voiced_end->finished=%s audio_end->action=%s audio_end->finished=%s server_speech_end->action=%s decision_start->action=%s action->finished=%s",
+			fastVoiceDelta(r.voicedEndAt, r.dispatchedAt), fastVoiceDelta(r.voicedEndAt, r.finishedAt),
+			fastVoiceDelta(r.audioEndAt, r.dispatchedAt), fastVoiceDelta(r.audioEndAt, r.finishedAt),
+			fastVoiceDelta(r.speechEndAt, r.dispatchedAt), fastVoiceDelta(route.decisionStarted, r.dispatchedAt), confirm),
+		fmt.Sprintf("DECISIONS: local=%d external=%d completed=%d cancelled=%d failed=%d winner=(%s)",
+			r.localDecisions, len(r.external), outcomes["completed"], outcomes["cancelled"], outcomes["failed"], model),
+		fmt.Sprintf("TRANSCRIPTS: live_partials=%d first_live=%s voiced_end->first_live=%s last_live=%s (%q) final=%s (%q) live_error=%v",
+			r.partials, r.since(r.firstLiveAt), fastVoiceDelta(r.voicedEndAt, r.firstLiveAt),
+			r.since(r.lastLiveAt), r.lastLive, r.since(r.finalAt), r.final, r.liveErr),
+		fmt.Sprintf("SUMMARY: stop=%q missing=%v dispatched=%t finished=%t action=%q op=%q args=%q early=%t during_speech=%t exec=%s replayed=%d superseded=%d interrupted=%d action_errors=%q stream_errors=%q",
+			r.stopReason, r.pending(), !r.dispatchedAt.IsZero(), !r.finishedAt.IsZero(), r.launched,
+			r.action.Operation, r.action.Arguments, r.action.Early, r.action.DuringSpeech,
+			r.action.Executed.Sub(r.action.Received).Round(time.Microsecond),
+			r.replayed, r.superseded, r.interrupted, r.actionErrs, r.streamErrs),
+	}
+}
+
+func fastVoiceCount(n *int) string {
+	if n == nil {
+		return "n/a"
+	}
+	return fmt.Sprint(*n)
+}
+
+// failures explains why the trial doesn't count. Slower paths, such as missing
+// captions, are metrics rather than failures.
+func (r *fastVoiceTrial) failures() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	if r.timedOut {
+		out = append(out, "trial timed out")
+	}
+	if r.stopReason == "" && !r.timedOut {
+		out = append(out, fmt.Sprintf("session ended by itself: %v", r.runErr))
+	}
+	for _, err := range r.streamErrs {
+		out = append(out, "stream error: "+err)
+	}
+	for _, err := range r.actionErrs {
+		out = append(out, "action error: "+err)
+	}
+	switch {
+	case r.dispatchedAt.IsZero():
+		out = append(out, fmt.Sprintf("Gmail was never opened (stop=%q, final=%q)", r.stopReason, r.final))
+	case r.finishedAt.IsZero():
+		out = append(out, "the simulated launch ran but was never confirmed as successful")
+	}
+	if r.audioEndAt.IsZero() {
+		out = append(out, "actual end of audio was not recorded")
+	}
+	if r.speechEndAt.IsZero() {
+		out = append(out, "server speech end (VAD commit) was not observed")
+	}
+	if route := r.routing().route; r.mode == fastVoiceModel && route == "local" {
+		out = append(out, "model mode was answered by the local route")
+	}
+	return out
 }
 
 func pcmDuration(bytes int) time.Duration {
@@ -571,6 +901,7 @@ func (fastVoiceNoInput) Scroll(int, int) error {
 type fastVoiceDesktop struct {
 	fastVoiceNoInput
 	onAction   func(desc string, at time.Time)
+	launchErr  error
 	newWindow  atomic.Bool
 	opened     atomic.Bool
 	addressBar bool
@@ -591,6 +922,18 @@ func (d *fastVoiceDesktop) hands() *agent.Hands {
 	}
 }
 
+// allow admits Gmail and nothing else. A repeated open still reaches the
+// executor, which has to recognize it. The fixture refuses a second launch.
+func (d *fastVoiceDesktop) allow(a agent.Action) bool {
+	switch a.Op {
+	case "open_url", "browser_navigate":
+		return gmailURL(a.URL)
+	case "browser_new_window":
+		return !d.opened.Load() && (a.URL == "" || a.URL == "about:blank" || gmailURL(a.URL))
+	}
+	return false
+}
+
 func (d *fastVoiceDesktop) focus() (*hypr.Window, error) {
 	title := "New Tab"
 	if d.opened.Load() {
@@ -604,6 +947,9 @@ func (d *fastVoiceDesktop) focus() (*hypr.Window, error) {
 }
 
 func (d *fastVoiceDesktop) markOpened(desc string) error {
+	if d.launchErr != nil {
+		return d.launchErr
+	}
 	if d.opened.Swap(true) {
 		return errors.New("duplicate simulated Gmail open")
 	}
@@ -656,18 +1002,14 @@ func (d *fastVoiceDesktop) Combo(key string) error {
 // TestFastVoice without any API keys, network calls, or desktop access.
 func TestFastVoiceHelpers(t *testing.T) {
 	// 500 ms voiced sine-like signal followed by 200 ms silence.
-	const totalBytes = 700 * 32
-	const voicedBytes = 500 * 32
-	pcm := make([]byte, totalBytes)
-	for i := 0; i < voicedBytes; i += 2 {
-		v := int16(4000)
-		if (i/2)%2 == 1 {
-			v = -4000
-		}
-		binary.LittleEndian.PutUint16(pcm[i:], uint16(v))
-	}
-	if got := lastVoicedOffset(pcm); got != 500*time.Millisecond {
+	if got := lastVoicedOffset(fastVoiceTone(500, 200)); got != 500*time.Millisecond {
 		t.Fatalf("lastVoicedOffset = %s, want 500ms", got)
+	}
+
+	for v, want := range map[string]fastVoiceMode{"1": fastVoiceLocal, "local": fastVoiceLocal, "model": fastVoiceModel, "true": "", "terra": ""} {
+		if got, err := parseFastVoiceMode(v); got != want || (err == nil) != (want != "") {
+			t.Errorf("parseFastVoiceMode(%q) = %q, %v", v, got, err)
+		}
 	}
 
 	var gotDesc string
@@ -680,10 +1022,280 @@ func TestFastVoiceHelpers(t *testing.T) {
 	if err := d.Click(input.Left, 1); err == nil {
 		t.Fatal("expected physical click to be rejected")
 	}
+	for _, a := range []agent.Action{
+		{Op: "open_url", URL: "https://example.com"}, {Op: "browser_navigate", URL: "http://mail.google.com"},
+		{Op: "browser_new_window", URL: "https://example.com"}, {Op: "shell", Command: "true"},
+		{Op: "launch", App: "chromium"}, {Op: "click"}, {Op: "key", Keys: "Return"}, {Op: "type", Text: "x"},
+	} {
+		if d.allow(a) {
+			t.Errorf("allowed %s %s", a.Op, a.URL)
+		}
+	}
 	if err := d.start("xdg-open", "https://mail.google.com"); err != nil {
 		t.Fatalf("expected Gmail open_url simulation to succeed: %v", err)
 	}
 	if !d.opened.Load() || !strings.Contains(gotDesc, "mail.google.com") {
 		t.Fatalf("unexpected open state: opened=%t desc=%q", d.opened.Load(), gotDesc)
+	}
+	if err := d.start("xdg-open", "https://mail.google.com"); err == nil {
+		t.Fatal("expected a second launch to be rejected")
+	}
+}
+
+// TestFastVoiceTrial checks the rules that decide whether a trial counts.
+func TestFastVoiceTrial(t *testing.T) {
+	newTrial := func() (*fastVoiceTrial, context.Context, *int) {
+		ctx, cancel := context.WithCancel(t.Context())
+		lines := new(int)
+		r := &fastVoiceTrial{mode: fastVoiceLocal, cancel: cancel, start: time.Now(), logf: func(string, ...any) { *lines++ }}
+		t.Cleanup(r.seal)
+		now := time.Now()
+		r.voicedEnd(now)
+		r.audioEnd(now)
+		r.event(stream.Event{Kind: stream.EventSpeechEnd, ID: "a"})
+		r.heard(stream.Heard{ID: "a", Text: "Open my Gmail."})
+		r.event(stream.Event{Kind: stream.EventToolCall, ID: r.localID(), Name: "open_url"})
+		return r, ctx, lines
+	}
+	report := func(err error) agent.StreamTiming {
+		now := time.Now()
+		return agent.StreamTiming{ID: "fixture-local-1", Name: "open_url", Operation: "open_url", Received: now, Executed: now, Err: err}
+	}
+
+	t.Run("launch does not stop its own action", func(t *testing.T) {
+		r, ctx, _ := newTrial()
+		r.dispatched("xdg-open", time.Now())
+		if ctx.Err() != nil {
+			t.Fatal("cancelled while the action was still running")
+		}
+		r.timing(report(nil))
+		if ctx.Err() != nil {
+			t.Fatal("cancelled before the result could be acknowledged")
+		}
+		r.released()
+		if ctx.Err() == nil {
+			t.Fatal("still running after the request was released")
+		}
+		r.finish(ctx.Err(), false)
+		if f := r.failures(); len(f) != 0 {
+			t.Fatal(f)
+		}
+	})
+	t.Run("cancelled launch fails", func(t *testing.T) {
+		// What the first live trial reported as a pass.
+		r, ctx, _ := newTrial()
+		r.dispatched("xdg-open", time.Now())
+		r.timing(report(context.Canceled))
+		<-ctx.Done()
+		r.finish(ctx.Err(), false)
+		if f := strings.Join(r.failures(), "\n"); !strings.Contains(f, "action error: open_url: context canceled") || !strings.Contains(f, "never confirmed") {
+			t.Fatalf("failures = %q", f)
+		}
+	})
+	t.Run("error after success fails", func(t *testing.T) {
+		r, ctx, _ := newTrial()
+		r.dispatched("xdg-open", time.Now())
+		r.timing(report(nil))
+		r.timing(report(errors.New("duplicate simulated Gmail open")))
+		<-ctx.Done()
+		r.finish(ctx.Err(), false)
+		if f := r.failures(); len(f) != 1 || !strings.Contains(f[0], "duplicate") {
+			t.Fatalf("failures = %q", f)
+		}
+	})
+	t.Run("teardown is not an action error", func(t *testing.T) {
+		r, ctx, _ := newTrial()
+		r.dispatched("xdg-open", time.Now())
+		r.timing(report(nil))
+		r.released()
+		r.timing(report(context.Canceled))
+		r.finish(ctx.Err(), false)
+		if f := r.failures(); len(f) != 0 || r.interrupted != 1 {
+			t.Fatalf("failures = %q, interrupted = %d", f, r.interrupted)
+		}
+	})
+	t.Run("late callbacks are dropped", func(t *testing.T) {
+		r, _, lines := newTrial()
+		r.dispatched("xdg-open", time.Now())
+		r.timing(report(nil))
+		r.finish(nil, false)
+		before := *lines
+		r.decision(stream.DecisionTiming{Outcome: "cancelled"})
+		r.heard(stream.Heard{Text: "late"})
+		r.event(stream.Event{Kind: stream.EventError, Err: errors.New("late")})
+		r.timing(report(errors.New("late")))
+		if *lines != before || len(r.external)+len(r.streamErrs)+len(r.actionErrs) != 0 || r.final != "Open my Gmail." {
+			t.Fatal("a callback was recorded after the trial ended")
+		}
+	})
+}
+
+// fastVoiceTone is a loud square wave followed by silence.
+func fastVoiceTone(voicedMS, silentMS int) []byte {
+	pcm := make([]byte, (voicedMS+silentMS)*32)
+	for i := 0; i < voicedMS*32; i += 2 {
+		v := int16(4000)
+		if (i/2)%2 == 1 {
+			v = -4000
+		}
+		binary.LittleEndian.PutUint16(pcm[i:], uint16(v))
+	}
+	return pcm
+}
+
+// fastVoicePeer stands in for both OpenAI services on loopback. It hears any
+// loud audio as "Open my Gmail".
+type fastVoicePeer struct {
+	*httptest.Server
+	captions bool
+	hang     bool // never answer a decision
+	looks    atomic.Int64
+}
+
+func newFastVoicePeer(t *testing.T, captions, hang bool) *fastVoicePeer {
+	p := &fastVoicePeer{captions: captions, hang: hang}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /realtime", p.transcribe)
+	mux.HandleFunc("POST /responses", p.respond)
+	p.Server = httptest.NewServer(mux)
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *fastVoicePeer) provider() stream.OpenAI {
+	return stream.OpenAI{URL: "ws" + strings.TrimPrefix(p.URL, "http") + "/realtime", ResponsesURL: p.URL + "/responses"}
+}
+
+func (p *fastVoicePeer) transcribe(w http.ResponseWriter, r *http.Request) {
+	c, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	send := func(kind, field, value string) {
+		b, _ := json.Marshal(map[string]string{"type": kind, "item_id": "phrase", field: value})
+		_ = c.Write(r.Context(), websocket.MessageText, b)
+	}
+	const itemTranscription = "conversation.item.input_audio_transcription."
+	captions := []string{" Open", " my", " Gmail", "."}
+	var live, speaking, committed bool
+	var silent int
+	for {
+		_, b, err := c.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var m struct {
+			Type  string
+			Audio []byte
+		}
+		if bytes.Contains(b, []byte(`"session.update"`)) {
+			live = bytes.Contains(b, []byte("gpt-live-transcribe"))
+			send("session.updated", "", "")
+			continue
+		}
+		if json.Unmarshal(b, &m) != nil || committed {
+			continue
+		}
+		loud := slices.ContainsFunc(m.Audio, func(b byte) bool { return b != 0 })
+		switch {
+		case live:
+			if p.captions && (loud || speaking) && len(captions) > 0 {
+				speaking = true
+				send(itemTranscription+"delta", "delta", captions[0])
+				captions = captions[1:]
+			}
+		case loud:
+			silent = 0
+			if !speaking {
+				speaking = true
+				send("input_audio_buffer.speech_started", "", "")
+			}
+		case speaking:
+			if silent += len(m.Audio); silent >= 200*48 { // 200 ms at 24 kHz
+				committed = true
+				send("input_audio_buffer.committed", "", "")
+				time.Sleep(50 * time.Millisecond)
+				send(itemTranscription+"completed", "transcript", "Open my Gmail.")
+			}
+		}
+	}
+}
+
+func (p *fastVoicePeer) respond(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return
+	}
+	id := fmt.Sprintf("resp_%d", p.looks.Add(1))
+	if p.hang {
+		<-r.Context().Done()
+		return
+	}
+	text := "wait\n"
+	if bytes.Contains(body, []byte("Open my Gmail")) {
+		text = "open https://mail.google.com\ndone\n"
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	send := func(v map[string]any) {
+		b, _ := json.Marshal(v)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		w.(http.Flusher).Flush()
+	}
+	send(map[string]any{"type": "response.output_text.delta", "delta": text})
+	send(map[string]any{"type": "response.completed", "response": map[string]any{
+		"id": id, "status": "completed", "service_tier": "default",
+		"output": []any{map[string]any{"type": "message", "role": "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": text}}}},
+	}})
+}
+
+// TestFastVoiceOffline runs the same trial against a local stand-in for the
+// provider. It needs no key and measures nothing about the real services.
+func TestFastVoiceOffline(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		mode           fastVoiceMode
+		captions, hang bool
+		launchErr      error
+		route, trigger string
+		want           string // failure
+	}{
+		{name: "local", mode: fastVoiceLocal, captions: true, hang: true, route: "local", trigger: "live-caption"},
+		{name: "local without captions", mode: fastVoiceLocal, hang: true, route: "local", trigger: "final-transcript"},
+		{name: "model", mode: fastVoiceModel, captions: true, route: "external", trigger: "live-caption"},
+		{name: "model without captions", mode: fastVoiceModel, route: "external", trigger: "final-transcript"},
+		{name: "launch error", mode: fastVoiceLocal, hang: true, launchErr: errors.New("launcher crashed"), route: "local", want: "action error: open_url: launcher crashed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := newFastVoicePeer(t, tc.captions, tc.hang)
+			trial := runFastVoice(t, fastVoiceRun{
+				mode: tc.mode, provider: peer.provider(), key: "offline", model: "offline",
+				pcm: fastVoiceTone(400, 25), launchErr: tc.launchErr,
+			})
+			failures := strings.Join(trial.failures(), "\n")
+			if tc.want != "" {
+				if !strings.Contains(failures, tc.want) || !trial.finishedAt.IsZero() || trial.routing().route != tc.route {
+					t.Fatalf("route = %+v, failures = %q, want %q", trial.routing(), failures, tc.want)
+				}
+				return
+			}
+			if failures != "" {
+				t.Fatal(failures)
+			}
+			if trial.finishedAt.Before(trial.dispatchedAt) || trial.superseded+trial.interrupted != 0 {
+				t.Errorf("dispatched %s, finished %s, superseded %d, interrupted %d", trial.dispatchedAt, trial.finishedAt, trial.superseded, trial.interrupted)
+			}
+			got := trial.routing()
+			if got.route != tc.route || got.trigger != tc.trigger {
+				t.Errorf("route = %+v, want %s from %s", got, tc.route, tc.trigger)
+			}
+			if missing := got.captions == "missing"; missing == tc.captions || slices.Contains(got.fallbacks, "captions-missing") != missing {
+				t.Errorf("captions = %q with fallbacks %v", got.captions, got.fallbacks)
+			}
+			if external := tc.route == "external"; got.decisionStarted.IsZero() == external || (trial.localDecisions == 0) != external {
+				t.Errorf("decision started %s after %d local decisions", got.decisionStarted, trial.localDecisions)
+			}
+		})
 	}
 }
