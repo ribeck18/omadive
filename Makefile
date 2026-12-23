@@ -1,4 +1,4 @@
-VERSION ?= 0.2.0
+VERSION ?= 0.2.1
 DIST    := packaging/omadive-$(VERSION).tar.gz
 
 .PHONY: build dist pkg clean
