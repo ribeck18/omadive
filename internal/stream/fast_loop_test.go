@@ -5,16 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/coder/websocket"
 )
 
 func testFastParser(line string) (Event, error) {
@@ -1233,113 +1228,46 @@ func TestFastLoopProvisionalSpeechJaneToJakeAndLocalCommand(t *testing.T) {
 	})
 }
 
-func TestFastLoopWarmWSTypedAndStatelessSSEOverlap(t *testing.T) {
-	shorten(t, &fastLookInterval, 20*time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	wsReq := make(chan string, 4)
-	wsHold := make(chan struct{})
-	httpReq := make(chan string, 4)
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			c, err := websocket.Accept(w, r, nil)
-			if err != nil {
-				return
-			}
-			defer c.CloseNow()
-			for {
-				_, b, err := c.Read(r.Context())
-				if err != nil {
-					return
-				}
-				wsReq <- string(b)
-				select {
-				case <-wsHold:
-					return
-				case <-r.Context().Done():
-					return
-				}
-			}
+func TestFastLoopTypedUsesHTTPUntilTheSocketIsWarm(t *testing.T) {
+	upgrade := make(chan struct{})
+	s, p, posts, conns := fastLaneSession(t, upgrade)
+	if !s.FastLoop() || s.live == nil || s.live.lanes == nil {
+		t.Fatal("typed fast-loop session has no socket for its looks")
+	}
+	checkFast := func(raw string) {
+		t.Helper()
+		if !strings.Contains(raw, `"role":"developer"`) || !strings.Contains(raw, `"prompt_cache_breakpoint":{"mode":"explicit"}`) ||
+			strings.Contains(raw, `"instructions":`) || strings.Contains(raw, `"tools":`) || !strings.Contains(raw, `"effort":"none"`) {
+			t.Fatalf("unexpected fast request: %s", raw)
 		}
-		b, _ := io.ReadAll(r.Body)
-		httpReq <- string(b)
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		flusher := w.(http.Flusher)
-		send := func(s string) {
-			fmt.Fprintf(w, "data: %s\n\n", s)
-			flusher.Flush()
-		}
-		send(`{"type":"response.output_text.delta","delta":"key Tab\n"}`)
-		send(`{"type":"response.completed","response":{"id":"http-1","status":"completed","service_tier":"default","reasoning":{"effort":"none"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"key Tab\n"}]}]}}`)
-	}))
-	defer server.Close()
-	defer close(wsHold)
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
-	sess, err := (OpenAI{ResponsesURL: wsURL}).Connect(ctx, SessionConfig{
-		APIKey:            "test-key",
-		SystemPrompt:      "typed fast prompt",
-		Tools:             DesktopTools("openai", true),
-		LiveTranscription: false, // typed session!
-		ParseCommand:      testFastParser,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
-	s := sess.(*openAISession)
-	if !s.FastLoop() {
-		t.Fatal("expected FastLoop() == true")
-	}
-	if s.live == nil {
-		t.Fatal("typed fast-loop session did not warm WebSocket connection")
-	}
-	<-s.live.ready
-
-	if err := s.SendFrame(ctx, []byte("screen-1")); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SendText(ctx, "press tab"); err != nil {
-		t.Fatal(err)
 	}
 
-	// First look grabs the warm WS connection!
-	var wsBody string
-	select {
-	case wsBody = <-wsReq:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for warm WS request on typed session")
+	// The handshake never holds up a look.
+	p.must(s.SendFrame(p.ctx, []byte("screen-1")))
+	p.must(s.SendText(p.ctx, "press tab"))
+	post := receive(t, posts)
+	checkFast(post)
+	if !strings.Contains(post, `"stream":true`) || strings.Contains(post, "stream_id") || !strings.Contains(post, imageURL([]byte("screen-1"))) {
+		t.Fatalf("unexpected HTTP request: %s", post)
 	}
-	if !strings.Contains(wsBody, `"role":"developer"`) || !strings.Contains(wsBody, `"prompt_cache_breakpoint":{"mode":"explicit"}`) ||
-		strings.Contains(wsBody, `"instructions":`) || strings.Contains(wsBody, `"tools":`) || !strings.Contains(wsBody, `"effort":"none"`) {
-		t.Fatalf("unexpected WS fast request: %s", wsBody)
-	}
-
-	// While WS is busy, distinct screen triggers look 2 overlapping via stateless SSE!
-	time.Sleep(25 * time.Millisecond)
-	if err := s.SendFrame(ctx, []byte("screen-2")); err != nil {
-		t.Fatal(err)
-	}
-	var sseBody string
-	select {
-	case sseBody = <-httpReq:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for stateless SSE overlap")
-	}
-	if !strings.Contains(sseBody, `"stream":true`) || !strings.Contains(sseBody, imageURL([]byte("screen-2"))) {
-		t.Fatalf("unexpected SSE overlap request: %s", sseBody)
-	}
-
-	// SSE winner delivers key Tab on screen-2!
 	ev := fastWaitEvent(t, s, EventToolCall)
-	if ev.Name != "key" || string(ev.Frame) != "screen-2" || !strings.Contains(string(ev.Args), "Tab") {
-		t.Fatalf("unexpected SSE winner event: %+v", ev)
+	if ev.Name != "key" || string(ev.Frame) != "screen-1" {
+		t.Fatalf("unexpected event: %+v", ev)
 	}
-	end := fastWaitEvent(t, s, EventTurnEnd)
-	if end.Decision.Transport != "http-fallback" {
+	if end := fastWaitEvent(t, s, EventTurnEnd); end.Decision.Transport != "http-fallback" {
 		t.Fatalf("expected http-fallback transport, got %+v", end.Decision)
+	}
+
+	// The response came over HTTP, so there is nothing to continue from.
+	close(upgrade)
+	<-s.live.ready
+	p.must(s.SendToolResult(p.ctx, ev.ID, ev.Name, "pressed", false))
+	p.must(s.SendFrame(p.ctx, []byte("screen-2")))
+	p.conn = receive(t, conns)
+	look := p.nextLook()
+	checkFast(look.raw)
+	if look.Stream == "" || look.Previous != "" || !strings.Contains(look.raw, "pressed") {
+		t.Fatalf("unexpected look: %s", look.raw)
 	}
 }
 

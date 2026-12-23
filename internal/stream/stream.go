@@ -26,7 +26,7 @@ type SessionConfig struct {
 
 	// Diagnostics. Both may run on any goroutine and with session locks
 	// held, so they must return promptly and never call the session.
-	OnDecision func(DecisionTiming) // every decision that ended, including cancelled ones
+	OnDecision func(DecisionTiming) // every decision that ended, including cancelled ones, and other usage
 	OnHeard    func(Heard)          // every final transcript, even of an interrupted request
 }
 
@@ -101,7 +101,7 @@ type DecisionTiming struct {
 	// Set for OnDecision only.
 	Revision uint64        // zero for final or typed work
 	Words    string        // what the user had said when it was made
-	Outcome  string        // "completed", "cancelled" or "failed"
+	Outcome  string        // "completed", "cancelled" or "failed". Only usage: "drained" or "prefill"
 	Reason   string        // why it was cancelled or failed
 	Calls    []string      // names of the tools it called
 	First    time.Duration // until the first call or typed text, zero if none

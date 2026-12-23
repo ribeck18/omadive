@@ -26,6 +26,7 @@ type liveResponses struct {
 	lastID     string
 	retry      time.Time
 	noSteering bool
+	lanes      *fastLanes // concurrent looks, nil unless this is a fast session
 }
 
 type responseConn struct {
@@ -197,6 +198,9 @@ func (w *liveResponses) drop() {
 
 // close follows the last decision. The session context ends any upgrade.
 func (w *liveResponses) close() {
+	if w.lanes != nil {
+		w.lanes.close()
+	}
 	w.drop()
 	if s := w.spare; s != nil {
 		w.spare = nil
@@ -299,6 +303,19 @@ func isDefinitiveProviderError(code, errType string) bool {
 	return false
 }
 
+func socketFailure(e responseEvent, key string) error {
+	code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
+	errType := firstNonEmpty(e.Response.Error.Type, e.Error.Type)
+	detail := firstNonEmpty(code, errType)
+	if isDefinitiveProviderError(code, errType) {
+		return fmt.Errorf("%w: %w", errProviderRejected, redactKey(errors.New(detail), key))
+	}
+	if detail != "" {
+		return redactKey(fmt.Errorf("Responses socket request failed %s", detail), key)
+	}
+	return errors.New("Responses socket request failed")
+}
+
 // HTTP is also used for typed-only sessions, private endpoints, and when
 // a proxy rejects the upgrade. Nothing is retried once the sink has received
 // part of a response, so a retry cannot repeat a desktop action.
@@ -355,6 +372,9 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 			return out, errors.New("Responses socket connecting")
 		}
 	}
+	if w.lanes != nil && !w.lanes.unsupported.Load() {
+		return w.respondLane(ctx, d)
+	}
 	if !w.mu.TryLock() {
 		// An upgrade can be slow or unsupported on a corporate proxy.
 		// Never wait behind the handshake or an interrupted response.
@@ -363,6 +383,9 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 	defer w.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return out, err
+	}
+	if w.lanes != nil {
+		w.leaveLanes()
 	}
 	if fast {
 		if err := w.connectReady(); err != nil {
@@ -537,16 +560,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				}
 				finished = true
 			case "response.failed", "error":
-				code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
-				errType := firstNonEmpty(e.Response.Error.Type, e.Error.Type)
-				detail := firstNonEmpty(code, errType)
-				if isDefinitiveProviderError(code, errType) {
-					return out, redactKey(fmt.Errorf("%w: %s", errProviderRejected, detail), w.key)
-				}
-				if detail != "" {
-					return out, redactKey(fmt.Errorf("Responses socket request failed %s", detail), w.key)
-				}
-				return out, errors.New("Responses socket request failed")
+				return out, socketFailure(e, w.key)
 			default:
 				if err := calls.event(e); err != nil {
 					return responseOutput{}, err

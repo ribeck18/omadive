@@ -74,6 +74,9 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	if (asr != nil || s.FastLoop()) && (p.ResponsesURL == "" || strings.HasPrefix(p.ResponsesURL, "ws")) {
 		ready := make(chan struct{})
 		s.live = &liveResponses{ctx: lifetime, key: cfg.APIKey, url: strings.Replace(client.endpoint, "http", "ws", 1), ready: ready}
+		if s.FastLoop() {
+			s.live.lanes = newFastLanes(s.laneUsage)
+		}
 		s.workers.Go(func() {
 			defer close(ready)
 			s.live.warm()
