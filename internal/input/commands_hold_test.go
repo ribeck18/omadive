@@ -3,7 +3,9 @@ package input
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -321,5 +323,51 @@ func TestCloseDuringHoldDoesNotDeadlock(t *testing.T) {
 		if err := <-done; err == nil {
 			t.Fatal("expected closed device error on release")
 		}
+	})
+}
+
+// A pause can land while another writer holds the device. The press that was
+// waiting for the lock must not go out afterwards.
+func TestHoldPressChecksCancelUnderDeviceLock(t *testing.T) {
+	waitBlocked := func(t *testing.T) {
+		t.Helper()
+		buf := make([]byte, 1<<20)
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if stacks := string(buf[:runtime.Stack(buf, true)]); strings.Contains(stacks, "emitKeyDown") {
+				return
+			}
+		}
+		t.Fatal("hold never reached the device lock")
+	}
+	for name, hold := range map[string]func(Commands) error{
+		"combo":  func(c Commands) error { return c.HoldCombo("ctrl+w", time.Second) },
+		"button": func(c Commands) error { return c.HoldButton(Left, time.Second) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := recordInput(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			stop := errors.New("takeback")
+			d.mu.Lock()
+			done := make(chan error, 1)
+			go func() { done <- hold(d.Commands(ctx, false)) }()
+			waitBlocked(t)
+			cancel(stop)
+			d.mu.Unlock()
+			if err := <-done; !errors.Is(err, stop) {
+				t.Fatalf("got %v, want %v", err, stop)
+			}
+			checkWrites(t, d, nil)
+		})
+	}
+
+	t.Run("release still goes out after cancel", func(t *testing.T) {
+		d := recordInput(t)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		stop := errors.New("takeback")
+		cancel(stop)
+		if err := d.Commands(ctx, false).emitKeyUp(btnLeft); err != nil {
+			t.Fatal(err)
+		}
+		checkWrites(t, d, []inputEvent{{Type: evKey, Code: btnLeft, Value: 0}, {}})
 	})
 }

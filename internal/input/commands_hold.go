@@ -113,10 +113,17 @@ func (c Commands) HoldButton(b Button, dur time.Duration) error {
 
 // emitKeyDown writes a key/button press event and SYN_REPORT. It reports
 // whether the press event itself was written (even if SYN_REPORT failed) so the
-// caller knows it must still attempt to release the code.
-func (d *Device) emitKeyDown(code uint16) (bool, error) {
+// caller knows it must still attempt to release the code. Like Commands.Press
+// it checks the context under the device lock, so a pause that arrives while
+// another writer holds the device never lets a late press through. Releases
+// never check it.
+func (c Commands) emitKeyDown(code uint16) (bool, error) {
+	d := c.Device
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := context.Cause(c.ctx); err != nil {
+		return false, err
+	}
 	if d.closed {
 		return false, errors.New("input: device closed")
 	}
