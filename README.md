@@ -101,7 +101,7 @@ Scrolling aims at the middle of the active window unless the model picks another
 
 For browser control, Chromium can use a dedicated profile with `--remote-debugging-port=9222`. Omadive also supports keyboard and pointer control when DevTools is unavailable.
 
-Try the [live test checklist](docs/FAST-LOOP.md) with the [offline test page](tools/fast-loop-check.html) before using a real inbox or game.
+See the [measured results and limits](docs/FAST-LOOP-RESULTS.md). Try the [live test checklist](docs/FAST-LOOP.md) with the [offline test page](tools/fast-loop-check.html) before using a real inbox or game.
 
 ## What leaves your computer
 

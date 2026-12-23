@@ -107,8 +107,10 @@ OMADIVE_TERRA_BENCH=1 go test -count=1 -v -run '^TestTerraMatrix$' -timeout=25m 
 Choose a smaller sample with `OMADIVE_TERRA_BENCH_N` and one or more
 of `none-std,none-fast,low-std,low-fast` in `OMADIVE_TERRA_BENCH_CELLS`.
 Use `OMADIVE_TERRA_BENCH_START` for a one-based starting task. The
-default end is task 50. For interactive checks on your own desktop
-use the [live test checklist](../../docs/FAST-LOOP.md).
+default end is task 50. See [benchmark details](../terra-bench.md) for
+the paired resolution test and [results](../../docs/FAST-LOOP-RESULTS.md)
+for the measurements. For interactive checks on your own desktop use
+the [live test checklist](../../docs/FAST-LOOP.md).
 
 ## Optional live OpenAI inbox trial
 
