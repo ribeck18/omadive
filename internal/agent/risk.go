@@ -64,8 +64,8 @@ func hasIrreversibleText(s string) bool {
 	if len(words) == 0 {
 		return false
 	}
-	for _, w := range words {
-		if irreversibleWord(w) {
+	for i, w := range words {
+		if irreversibleWord(w) && !harmlessUse(words, i) {
 			return true
 		}
 	}
@@ -74,6 +74,36 @@ func hasIrreversibleText(s string) bool {
 		if strings.Contains(joined, " "+p+" ") {
 			return true
 		}
+	}
+	return false
+}
+
+var (
+	textFormatWords = wordSet(`text bold italic underline strikethrough`)
+	storageWords    = wordSet(`disk drive partition volume usb card ssd hdd nvme storage device filesystem`)
+)
+
+// harmlessUse recognizes the few unmistakably reversible readings of a word
+// that is otherwise irreversible. Anything it does not recognize stays risky.
+func harmlessUse(words []string, i int) bool {
+	next := ""
+	if i+1 < len(words) {
+		next = words[i+1]
+	}
+	switch words[i] {
+	case "order":
+		return next == "history"
+	case "remove", "removing":
+		return next == "filter" || next == "filters"
+	case "format", "formatting":
+		formatting := false
+		for _, w := range words {
+			if storageWords[w] {
+				return false
+			}
+			formatting = formatting || textFormatWords[w]
+		}
+		return formatting
 	}
 	return false
 }
