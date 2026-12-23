@@ -250,6 +250,7 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	lines := bufio.NewScanner(resp.Body)
 	lines.Buffer(nil, 8<<20)
 	var data []byte
+	var responseID string
 	for lines.Scan() {
 		if line := lines.Bytes(); len(line) != 0 {
 			if field, ok := bytes.CutPrefix(line, []byte("data:")); ok {
@@ -266,6 +267,12 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 		data = data[:0]
 		if err != nil {
 			return out, errors.New("OpenAI Responses: malformed event")
+		}
+		if calls.cmd != nil && e.Response.ID != "" {
+			if responseID != "" && responseID != e.Response.ID {
+				return responseOutput{}, fmt.Errorf("%w: unexpected response ID", errInvalidOutput)
+			}
+			responseID = e.Response.ID
 		}
 		switch e.Type {
 		case "response.completed":
@@ -582,6 +589,9 @@ func (r *callReader) bindCommandPart(contentIndex int, allowDone bool) error {
 			return r.failCmd(errors.New("interleaved content parts in command stream"))
 		}
 		return nil
+	}
+	if contentIndex != 0 {
+		return r.failCmd(errors.New("unexpected content index in command stream"))
 	}
 	r.partBound = true
 	r.partIndex = contentIndex

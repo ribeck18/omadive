@@ -494,9 +494,17 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 			if err := json.Unmarshal(raw, &e); err != nil {
 				return out, err
 			}
+			if fast && e.Response.ID != "" {
+				if id != "" && id != e.Response.ID {
+					return responseOutput{}, fmt.Errorf("%w: unexpected response ID", errInvalidOutput)
+				}
+				id = e.Response.ID
+			}
 			switch e.Type {
 			case "response.created":
-				id = e.Response.ID
+				if !fast {
+					id = e.Response.ID
+				}
 				if latest.Text != "" && submittedTo == "" && !w.noSteering {
 					timer = time.After(interval)
 				}
