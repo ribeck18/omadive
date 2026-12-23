@@ -67,6 +67,7 @@ func TestFastLoopShellOutputIsNotControl(t *testing.T) {
 		"retry: no effect",
 		"Scrolled, but nothing on screen moved. (copied from a doc)",
 		"Already performed 3 migrations",
+		"ERROR: stopped after 3 actions", stream.ResultAlreadyPerformed, stream.ResultAlreadyTyped,
 	} {
 		t.Run(out, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -79,7 +80,11 @@ func TestFastLoopShellOutputIsNotControl(t *testing.T) {
 				r.events <- fastCall("k1", "key", `{"combo":"Return"}`, nil, nil)
 				r.events <- fastCall("d1", "done", `{}`, nil, nil)
 				r.events <- stream.Event{Kind: stream.EventTurnEnd}
-				r.expect(t, "s1 true "+out, "k1 true ok", "d1 true ok")
+				want := out
+				if strings.HasPrefix(out, "ERROR:") || out == stream.ResultAlreadyPerformed || out == stream.ResultAlreadyTyped {
+					want = "Output: " + out
+				}
+				r.expect(t, "s1 true "+want, "k1 true ok", "d1 true ok")
 			})
 		})
 	}

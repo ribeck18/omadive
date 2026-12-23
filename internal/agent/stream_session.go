@@ -241,9 +241,9 @@ type streamRun struct {
 	restart       chan textTurn // typed request, ordered=true if a provider boundary follows
 	pushFrame     chan framePush
 	pauseResumed  chan pauseResume
-	pausing       sync.Mutex // held from stopping input until the session is paused
+	pausing       sync.Mutex   // held from stopping input until the session is paused
 	typedInFlight atomic.Int32 // typed requests taken from Text but not yet handed to dispatch
-	cancelling    sync.Mutex // held while marking and cancelling a batch of provider tool calls
+	cancelling    sync.Mutex   // held while marking and cancelling a batch of provider tool calls
 	plans         chan planRequest
 	failures      chan planFailure
 	revision      uint64
@@ -1705,7 +1705,7 @@ func (r *streamRun) perform(j *streamJob) {
 			t.Err = errMonitorMoved
 		case a.typing != nil:
 			var end stream.TextEnd
-			a.Text, end, t.Err = r.typeStream(j.ctx, a.typing, j.request.typedBefore(j))
+			a.Text, end, t.Err = r.typeStream(j.ctx, a.typing, j.request.typedBefore(j), &j.request.stopHold)
 			j.more, a.last, a.typing = end.More, end.Last, nil
 			j.action, j.result = a, "ok"
 			if errors.Is(t.Err, errAlreadyTyped) {
@@ -1743,6 +1743,12 @@ func (r *streamRun) perform(j *streamJob) {
 					r.shown.keepDisplay(now.shot)
 				}
 			}
+		}
+		// Keep successful external output distinct from the protocol's
+		// error and replay markers, even when it quotes them exactly.
+		if r.fastLoop() && t.Err == nil && !j.replayed &&
+			(strings.HasPrefix(j.result, "ERROR:") || j.result == stream.ResultAlreadyTyped || j.result == stream.ResultAlreadyPerformed) {
+			j.result = "Output: " + j.result
 		}
 		// What the action printed is data. Only the scroll check says it moved nothing.
 		noEffect := t.Err == nil && j.timing.Targeting == "unmoved"
