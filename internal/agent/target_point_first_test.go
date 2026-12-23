@@ -556,10 +556,11 @@ func TestPointFirstRefusals(t *testing.T) {
 			wantErr: errTargetChanged,
 		},
 		{
-			name: "outside-focused-window",
-			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+			name: "outside-focused-window-while-pinned",
+			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, d *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
 				a, _ := ParseStreamTool("click", []byte(`{"x":900,"y":500}`))
 				w.Size[0] = 600
+				d.browserWindow = w
 				return a, saw
 			},
 			wantErr: errOutsideWindow,

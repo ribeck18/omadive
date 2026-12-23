@@ -127,6 +127,53 @@ func (r *streamRun) window() (*hypr.Window, error) {
 	return w, nil
 }
 
+// pointWindow is window() for clicks that may land outside the focused window:
+// no focused window at all (an empty workspace) is not an error there.
+func (r *streamRun) pointWindow() (*hypr.Window, error) {
+	if r.FocusedWindow == nil {
+		return nil, nil
+	}
+	w, err := r.FocusedWindow()
+	if err != nil || (w != nil && (w.Address == "" || w.Size[0] <= 0 || w.Size[1] <= 0)) {
+		return nil, errTargetChanged
+	}
+	return w, nil
+}
+
+func sameWindowState(a, b *hypr.Window) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Address == b.Address && a.PID == b.PID && a.At == b.At && a.Size == b.Size &&
+		a.Class == b.Class && a.Title == b.Title
+}
+
+// A navigation or browser pin ties the request to one window. Without either,
+// a click may land on a visible neighboring tile or the Omarchy bar.
+func (d *desktopRequest) windowPinned() bool {
+	return d != nil && (navigationAction(d.navigation) || d.browserWindow != nil ||
+		d.browserTab.target != "" || d.browserTab.cdpID != "" || d.browserTab.native != "")
+}
+
+// publishPointMismatch feeds the freshly validated CapturePoint frame whose
+// target patch no longer matches into the fast-loop frame stream before the
+// click error is returned. A caret blink or a slight shade change fails the
+// exact comparison yet stays under the stream's thumbnail threshold, which
+// would otherwise leave every retry on the stale frame.
+func (r *streamRun) publishPointMismatch(ctx context.Context, shot *screen.Shot, x, y, gx, gy float64, current func() error) {
+	if r.pushFrame == nil || !r.fastLoop() || r.CapturePoint == nil || shot == nil || shot.Pixels != nil ||
+		len(shot.JPEG) == 0 || !grounding.Unchanged(shot, shot, x, y) || r.underOverlay(shot, gx, gy) || current() != nil {
+		return
+	}
+	if last := r.last.Load(); last != nil && last.shot != nil && bytes.Equal(last.shot.JPEG, shot.JPEG) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	// Not forced, so frames() still drops it if a newer frame was already sent.
+	_ = r.pushShot(ctx, shot, false, true, nil, time.Time{})
+}
+
 func suppliedPoint(a Action) (x, y float64, ok, invalid bool) {
 	if a.Label != "" {
 		if a.GuessX == nil && a.GuessY == nil {
@@ -252,7 +299,12 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if latest == nil || latest.Monitor != saw.Monitor || (j.shot != nil && j.shot.Monitor != saw.Monitor) {
 		return "", errTargetChanged
 	}
-	w, err := r.window()
+	pinned := j.request.windowPinned()
+	read := r.pointWindow
+	if pinned {
+		read = r.window
+	}
+	w, err := read()
 	if err != nil {
 		if j.request != nil && navigationAction(j.request.navigation) {
 			return "", grounding.ErrNotFound
@@ -268,7 +320,10 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		}
 	}
 	gx, gy := saw.ToGlobalNorm(x, y)
-	if (w != nil && !inWindow(w, gx, gy)) || r.underOverlay(saw, gx, gy) {
+	// Outside the focused window only a same-monitor window may be hit, and
+	// only when nothing pins the request to the focused window.
+	outside := w == nil || !inWindow(w, gx, gy)
+	if r.underOverlay(saw, gx, gy) || outside && (pinned || w != nil && w.Monitor != saw.Monitor.ID) {
 		return "", errOutsideWindow
 	}
 	needsCheck := pointNeedsVerify(a, j.instruction)
@@ -284,14 +339,28 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if needsCheck && !canVerify {
 		return "", errCheckFailed
 	}
+	var moved *hypr.Window
 	current := func() error {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		if w != nil {
+		if outside {
+			// Hovering may focus the tile under the pointer (follow_mouse).
+			// Accept that one window, unchanged, and nothing else.
+			now, err := r.pointWindow()
+			switch {
+			case err != nil:
+				return err
+			case sameWindowState(now, w), moved != nil && sameWindowState(now, moved):
+			case moved == nil && now != nil && now.Monitor == saw.Monitor.ID && now.Address != "" &&
+				(w == nil || now.Address != w.Address) && inWindow(now, gx, gy):
+				moved = now
+			default:
+				return errTargetChanged
+			}
+		} else if w != nil {
 			now, err := r.window()
-			if err != nil || now.Address != w.Address || now.PID != w.PID || now.At != w.At || now.Size != w.Size ||
-				now.Class != w.Class || now.Title != w.Title {
+			if err != nil || !sameWindowState(now, w) {
 				return errTargetChanged
 			}
 		}
@@ -307,12 +376,16 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		}
 		return nil
 	}
+	mismatch := func(shot *screen.Shot) error {
+		r.publishPointMismatch(ctx, shot, x, y, gx, gy, current)
+		return errTargetChanged
+	}
 	before, err := r.pointFrame(ctx, saw, nil, time.Time{})
 	if err != nil {
 		return "", err
 	}
 	if !grounding.Unchanged(saw, before, x, y) {
-		return "", errTargetChanged
+		return "", mismatch(before)
 	}
 	if r.underOverlay(before, gx, gy) {
 		return "", errOutsideWindow
@@ -333,7 +406,7 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 			return "", err
 		}
 		if !grounding.Unchanged(saw, rechecked, x, y) || !grounding.Unchanged(before, rechecked, x, y) {
-			return "", errTargetChanged
+			return "", mismatch(rechecked)
 		}
 		if r.underOverlay(rechecked, gx, gy) {
 			return "", errOutsideWindow
@@ -360,8 +433,11 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 			return fmt.Errorf("%w: %w", errTargetChanged, err)
 		}
 		still, err := r.pointFrame(ctx, saw, after, hoverVerifyStart)
-		if err != nil || !grounding.Unchanged(after, still, x, y) {
+		if err != nil {
 			return errTargetChanged
+		}
+		if !grounding.Unchanged(after, still, x, y) {
+			return mismatch(still)
 		}
 		before = still
 		return nil
