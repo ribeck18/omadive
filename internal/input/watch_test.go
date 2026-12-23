@@ -218,17 +218,17 @@ func TestWatchPointersFIFO(t *testing.T) {
 		t.Fatal("2 counts should not stop the task")
 	case <-time.After(150 * time.Millisecond):
 	}
-	for range 5 {
-		send(evRel, relX, 8)
-		send(evSyn, synReport, 0)
-	}
+	// One deterministic 26-count write crosses the 25-count threshold exactly once,
+	// keeping subsequent slow-tail and keyboard assertions synchronized.
+	send(evRel, relX, 26)
+	send(evSyn, synReport, 0)
 	select {
 	case <-moved:
 	case <-time.After(2 * time.Second):
 		t.Fatal("real motion not reported")
 	}
 
-	// Watcher keeps running: a slow-tail nudge resets a stillness timer.
+	// Watcher keeps running: a single slow-tail nudge triggers exactly once.
 	send(evRel, relX, 5)
 	send(evSyn, synReport, 0)
 	select {
@@ -246,19 +246,33 @@ func TestWatchPointersFIFO(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 
-	// Repeated rapid bursts coalesce without blocking when unread.
+	// Repeated rapid bursts written atomically coalesce without blocking when unread.
+	var burst []byte
+	now := time.Now()
+	appendEv := func(typ, code uint16, val int32) {
+		var b [eventSize]byte
+		binary.NativeEndian.PutUint64(b[0:], uint64(now.Unix()))
+		binary.NativeEndian.PutUint64(b[8:], uint64(now.Nanosecond()/1000))
+		binary.NativeEndian.PutUint16(b[16:], typ)
+		binary.NativeEndian.PutUint16(b[18:], code)
+		binary.NativeEndian.PutUint32(b[20:], uint32(val))
+		burst = append(burst, b[:]...)
+	}
 	for range 20 {
-		send(evRel, relX, 10)
-		send(evSyn, synReport, 0)
+		appendEv(evRel, relX, 10)
+		appendEv(evSyn, synReport, 0)
+	}
+	if _, err := w.Write(burst); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-moved:
 	case <-time.After(2 * time.Second):
 		t.Fatal("coalesced activity missing")
 	}
-	// Draining any single buffered notification leaves the channel quiet until new input.
 	select {
 	case <-moved:
+		t.Fatal("atomic burst emitted multiple notifications instead of coalescing")
 	case <-time.After(120 * time.Millisecond):
 	}
 	send(evRel, relWheel, 1)
