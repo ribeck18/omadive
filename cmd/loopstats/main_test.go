@@ -112,7 +112,7 @@ func TestJournalPrefixesAndFullSummary(t *testing.T) {
 		"Lines: total=22 matched=16 (decisions=8 usage_only=0 tools=8)",
 		"Decisions: total=8 (terra=8 local=0 preview=0)",
 		"outcomes: completed=5 canceled=2 failed=1",
-		"looks (terra completed): actionable=1 (timed_wait=1) yielded=3 (bare_wait=0) escalated=0 final_done=1",
+		"looks (terra completed): actionable=1 (wait_calls=1 wait_only=0) yielded=3 (bare_wait=0 dropped_yield=0) escalated=0 final_done=1",
 		"usage-only (excluded from decisions): total=0 (drained=0 prefill=0)",
 		"transport: http=1 websocket=7",
 		"first (actionable >0ms):     n=1  p50=500.0ms  p95=500.0ms",
@@ -386,9 +386,9 @@ func TestExcludesLocalPreviewCanceledAndUsageOnlyFromTerraFirstCommand(t *testin
 		t.Fatalf("breakdown = total:%d terra:%d local:%d preview:%d usageOnly:%d, want 10/7/1/2/2",
 			s.decisions.total, s.decisions.terra, s.decisions.local, s.decisions.preview, s.usageOnly.total)
 	}
-	if s.decisions.terraActionable != 2 || s.decisions.terraTimedWaitDecisions != 1 || s.decisions.yieldedLooks != 1 || s.decisions.bareWaitYields != 1 || s.decisions.escalatedLooks != 1 || s.decisions.finalDone != 1 {
-		t.Fatalf("terra completed breakdown = actionable:%d timedWait:%d yielded:%d bareWait:%d escalated:%d finalDone:%d, want 2/1/1/1/1/1",
-			s.decisions.terraActionable, s.decisions.terraTimedWaitDecisions, s.decisions.yieldedLooks, s.decisions.bareWaitYields, s.decisions.escalatedLooks, s.decisions.finalDone)
+	if s.decisions.terraActionable != 2 || s.decisions.terraWaitCalls != 1 || s.decisions.yieldedLooks != 1 || s.decisions.bareWaitYields != 1 || s.decisions.escalatedLooks != 1 || s.decisions.finalDone != 1 {
+		t.Fatalf("terra completed breakdown = actionable:%d waitCalls:%d yielded:%d bareWait:%d escalated:%d finalDone:%d, want 2/1/1/1/1/1",
+			s.decisions.terraActionable, s.decisions.terraWaitCalls, s.decisions.yieldedLooks, s.decisions.bareWaitYields, s.decisions.escalatedLooks, s.decisions.finalDone)
 	}
 	if len(s.decisions.elapsedTerraAll) != 7 {
 		t.Fatalf("elapsedTerraAll len = %d, want 7 (excluding local=0, preview, usage-only)", len(s.decisions.elapsedTerraAll))
@@ -425,7 +425,7 @@ func TestExcludesLocalPreviewCanceledAndUsageOnlyFromTerraFirstCommand(t *testin
 		"Decisions: total=10 (terra=7 local=1 preview=2)",
 		"terra outcomes: completed=5 canceled=1 failed=1",
 		"preview outcomes: completed=1 canceled=1 failed=0",
-		"looks (terra completed): actionable=2 (timed_wait=1) yielded=1 (bare_wait=1) escalated=1 final_done=1",
+		"looks (terra completed): actionable=2 (wait_calls=1 wait_only=1) yielded=1 (bare_wait=1 dropped_yield=0) escalated=1 final_done=1",
 		"usage-only (excluded from decisions): total=2 (drained=1 prefill=1)",
 		"transport: http-fallback=1 local=1 preview=2 websocket=6",
 		"elapsed (terra actionable):  n=2  p50=260.0ms  p95=340.0ms",
@@ -535,9 +535,9 @@ func TestAllKnownCommandsOpsWaitModesAndTransports(t *testing.T) {
 	if s.decisions.planning["other"] != 0 || s.decisions.planning["miss"] != 1 {
 		t.Fatalf("unexpected planning: %v", s.decisions.planning)
 	}
-	if s.decisions.bareWaitYields != 1 || s.decisions.terraTimedWaitDecisions != 1 || s.decisions.escalatedLooks != 1 || s.decisions.finalDone != 1 {
-		t.Fatalf("control/wait breakdown wrong: bareWait=%d timedWait=%d escalated=%d finalDone=%d",
-			s.decisions.bareWaitYields, s.decisions.terraTimedWaitDecisions, s.decisions.escalatedLooks, s.decisions.finalDone)
+	if s.decisions.bareWaitYields != 1 || s.decisions.terraWaitCalls != 1 || s.decisions.escalatedLooks != 1 || s.decisions.finalDone != 1 {
+		t.Fatalf("control/wait breakdown wrong: bareWait=%d waitCalls=%d escalated=%d finalDone=%d",
+			s.decisions.bareWaitYields, s.decisions.terraWaitCalls, s.decisions.escalatedLooks, s.decisions.finalDone)
 	}
 	if s.tools.ops["other"] != 0 {
 		t.Fatalf("unexpected other ops: %v", s.tools.ops)
@@ -859,5 +859,55 @@ func TestCLIModes(t *testing.T) {
 	stderr.Reset()
 	if err := run([]string{filepath.Join(t.TempDir(), "missing.log")}, strings.NewReader(""), &stdout, &stderr); err == nil {
 		t.Fatal("expected error for missing file")
+	}
+}
+
+// A decision's wait call says nothing about whether it was timed: only the
+// tool result does. These are old-style decisions of "wait" with mode=change
+// and the like, which waited for the screen and never for a duration.
+func TestWaitCallsAreNotCountedAsTimedWaits(t *testing.T) {
+	var lines []string
+	decision := func(calls string) string {
+		return `stream openai decision revision=0 outcome=completed reason="" transport=websocket elapsed=300ms first=100ms depth=1 steered=false tier=default effort=none planning=none calls="` + calls + `" words="open docs"`
+	}
+	for range 3 {
+		lines = append(lines, decision("wait"))
+		lines = append(lines, `stream openai tool="wait" op=wait args="" capture-to-send=5ms frame-to-call=100ms exec=300ms success=true early=false method= failure= duplicate=false wait=change max=5s waited=300ms ended=changed`)
+	}
+	lines = append(lines,
+		decision("click,wait"),     // mixed with an action
+		decision("wait,yield"),     // wait alongside a yield
+		decision("click,yield"),    // the yield is dropped from the yielded count
+		decision("escalate,yield"), // and here
+		decision("yield"),          // a yield that stands
+		decision("done"),           // not a wait
+	)
+	s, err := summarize(strings.NewReader(strings.Join(lines, "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := s.decisions
+	if d.terraWaitCalls != 5 || d.terraWaitOnly != 4 || d.terraDroppedYields != 3 || d.yieldedLooks != 1 {
+		t.Fatalf("wait_calls=%d wait_only=%d dropped_yield=%d yielded=%d, want 5/4/3/1",
+			d.terraWaitCalls, d.terraWaitOnly, d.terraDroppedYields, d.yieldedLooks)
+	}
+	if s.tools.timedWaits != 0 || s.tools.standaloneWaits != 3 {
+		t.Fatalf("tools: timed=%d standalone=%d, want 0/3", s.tools.timedWaits, s.tools.standaloneWaits)
+	}
+	var out bytes.Buffer
+	if err := s.writeReport(&out); err != nil {
+		t.Fatal(err)
+	}
+	report := out.String()
+	for _, want := range []string{
+		"actionable=6 (wait_calls=5 wait_only=4) yielded=1 (bare_wait=1 dropped_yield=3) escalated=1 final_done=1",
+		"(standalone=3, click_with_wait=0; timed=0)",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("report missing %q:\n%s", want, report)
+		}
+	}
+	if strings.Contains(report, "timed_wait") {
+		t.Errorf("a decision readout still claims timed waits:\n%s", report)
 	}
 }

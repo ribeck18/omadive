@@ -121,13 +121,15 @@ type decisionStats struct {
 	localOther     int
 
 	// Terra completed breakdown (mutually exclusive for v0.2.1+ rows with calls).
-	terraActionable         int
-	terraTimedWaitDecisions int
-	yieldedLooks            int
-	bareWaitYields          int
-	escalatedLooks          int
-	finalDone               int
-	terraLegacyNoCalls      int
+	terraActionable    int
+	terraWaitCalls     int // decisions that called wait, however it ended
+	terraWaitOnly      int // of those, the ones with no other action
+	terraDroppedYields int // decisions that also called yield, counted as acted or escalated
+	yieldedLooks       int
+	bareWaitYields     int
+	escalatedLooks     int
+	finalDone          int
+	terraLegacyNoCalls int
 
 	// Distributions.
 	transports       map[string]int
@@ -813,7 +815,7 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 	hasActionableCall := false
 	hasYieldCall := false
 	hasEscalateCall := false
-	hasTimedWaitCall := false
+	hasWaitCall, hasOtherAction := false, false
 	if hasCalls && rawCalls != "" {
 		for _, part := range strings.Split(rawCalls, ",") {
 			name := strings.TrimSpace(part)
@@ -829,12 +831,17 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 			case "escalate":
 				hasEscalateCall = true
 			case "wait":
-				hasActionableCall = true
-				hasTimedWaitCall = true
+				hasWaitCall = true
 			default:
 				hasActionableCall = true
+				hasOtherAction = true
 			}
 		}
+	}
+	// A decision's wait call says nothing about how the wait ended. Only the
+	// tool results know whether it was timed.
+	if hasWaitCall {
+		hasActionableCall = true
 	}
 
 	// Partition real decisions into local ($0), skipped ($0), preview (close-up check),
@@ -932,8 +939,14 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 			d.terraLegacyNoCalls++
 		case hasActionableCall:
 			d.terraActionable++
-			if hasTimedWaitCall {
-				d.terraTimedWaitDecisions++
+			if hasWaitCall {
+				d.terraWaitCalls++
+				if !hasOtherAction && !hasEscalateCall {
+					d.terraWaitOnly++
+				}
+			}
+			if hasYieldCall {
+				d.terraDroppedYields++
 			}
 			if hasElapsed {
 				d.elapsedTerraActionable = append(d.elapsedTerraActionable, elapsed)
@@ -943,6 +956,9 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 			}
 		case hasEscalateCall:
 			d.escalatedLooks++
+			if hasYieldCall {
+				d.terraDroppedYields++
+			}
 		case yieldReason || hasYieldCall || (hasRevision && revision > 0):
 			d.yieldedLooks++
 			if hasYieldCall {
@@ -1447,11 +1463,11 @@ func (s *summary) writeReport(w io.Writer) error {
 		fmt.Fprintf(&b, "  local outcomes: %s\n", formatOutcomes(d.localCompleted, d.localCanceled, d.localFailed, d.localOther))
 	}
 	if d.terraLegacyNoCalls > 0 {
-		fmt.Fprintf(&b, "  looks (terra completed): actionable=%d (timed_wait=%d) yielded=%d (bare_wait=%d) escalated=%d final_done=%d legacy_no_calls=%d\n",
-			d.terraActionable, d.terraTimedWaitDecisions, d.yieldedLooks, d.bareWaitYields, d.escalatedLooks, d.finalDone, d.terraLegacyNoCalls)
+		fmt.Fprintf(&b, "  looks (terra completed): actionable=%d (wait_calls=%d wait_only=%d) yielded=%d (bare_wait=%d dropped_yield=%d) escalated=%d final_done=%d legacy_no_calls=%d\n",
+			d.terraActionable, d.terraWaitCalls, d.terraWaitOnly, d.yieldedLooks, d.bareWaitYields, d.terraDroppedYields, d.escalatedLooks, d.finalDone, d.terraLegacyNoCalls)
 	} else {
-		fmt.Fprintf(&b, "  looks (terra completed): actionable=%d (timed_wait=%d) yielded=%d (bare_wait=%d) escalated=%d final_done=%d\n",
-			d.terraActionable, d.terraTimedWaitDecisions, d.yieldedLooks, d.bareWaitYields, d.escalatedLooks, d.finalDone)
+		fmt.Fprintf(&b, "  looks (terra completed): actionable=%d (wait_calls=%d wait_only=%d) yielded=%d (bare_wait=%d dropped_yield=%d) escalated=%d final_done=%d\n",
+			d.terraActionable, d.terraWaitCalls, d.terraWaitOnly, d.yieldedLooks, d.bareWaitYields, d.terraDroppedYields, d.escalatedLooks, d.finalDone)
 	}
 	fmt.Fprintf(&b, "  usage-only (excluded from decisions): total=%d (drained=%d prefill=%d)\n",
 		u.total, u.drained, u.prefill)
