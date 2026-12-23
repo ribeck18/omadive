@@ -37,18 +37,28 @@ const (
 	btnStylus     = 0x14b
 
 	// relThreshold is how far (device counts, |dx|+|dy|) a mouse must travel
-	// in one burst to count: a deliberate nudge, not a bumped desk.
+	// in one burst to count on the legacy stop-on-move path: a deliberate
+	// nudge, not a bumped desk.
 	relThreshold = 25
 	// relTailThreshold is the smaller movement that keeps an active gesture
 	// alive during fine positioning (e.g., resetting a 2s stillness timer).
 	relTailThreshold = 4
+	// Fast-path thresholds catch small deliberate physical motion for
+	// pause-and-resume without tripping on 1-2 count sensor noise.
+	fastRelThreshold     = 6
+	fastRelTailThreshold = 2
 	// absFraction of a touchpad's width counts as a deliberate move.
-	absFraction = 0.02
-	absDefault  = 40 // abs units when the axis range is unknown
+	absFraction     = 0.02
+	absDefault      = 40 // abs units when the axis range is unknown
+	fastAbsFraction = 0.006
+	fastAbsDefault  = 16
 	// burstGap ends a burst: motion further apart starts counting again.
 	burstGap = 300 * time.Millisecond
 	// activeTail keeps the lower threshold active across a 2s stillness window.
 	activeTail = 2500 * time.Millisecond
+	// holdHeartbeat repeats activity while a physical mouse button is held still,
+	// keeping a 2s stillness timer paused until release (or disconnect/SYN_DROPPED).
+	holdHeartbeat = 250 * time.Millisecond
 
 	rescanEvery = time.Second
 	pollMs      = 100
@@ -131,7 +141,9 @@ func scanPointers(sysDir, devDir string) []pointerNode {
 
 // activity turns one device's event stream into "the user is using it".
 type activity struct {
-	absThreshold int
+	relThreshold     int
+	relTailThreshold int
+	absThreshold     int
 
 	accum      int
 	lastMove   time.Time
@@ -144,6 +156,8 @@ type activity struct {
 	havePrev     bool
 	lifted       bool // finger or pen left in this report
 }
+
+func (a *activity) held() bool { return a.buttons != 0 }
 
 func (a *activity) active(at time.Time) bool {
 	if a.lastActive.IsZero() {
@@ -188,7 +202,15 @@ func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
 	case evRel:
 		switch code {
 		case relX, relY:
-			return a.add(int(abs32(val)), relThreshold, relTailThreshold, at)
+			threshold := a.relThreshold
+			if threshold <= 0 {
+				threshold = relThreshold
+			}
+			tail := a.relTailThreshold
+			if tail <= 0 {
+				tail = relTailThreshold
+			}
+			return a.add(int(abs32(val)), threshold, tail, at)
 		case relWheel, relHWheel, relWheelHi, relHWheelHi:
 			if val != 0 {
 				return a.trigger(at)
@@ -205,6 +227,7 @@ func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
 		switch code {
 		case synDropped:
 			a.havePrev = false
+			a.buttons = 0
 		case synReport:
 			if a.lifted { // the next touch starts afresh
 				a.lifted, a.havePrev = false, false
@@ -219,7 +242,7 @@ func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
 				if threshold <= 0 {
 					threshold = absDefault
 				}
-				tail := max(1, threshold/4)
+				tail := min(threshold, max(6, threshold/4))
 				moved = a.add(int(abs32(a.x-a.px)+abs32(a.y-a.py)), threshold, tail, at)
 			}
 			a.px, a.py, a.havePrev = a.x, a.y, true
@@ -261,8 +284,30 @@ type openNode struct {
 	act activity
 }
 
+type watchThresholds struct {
+	rel, relTail int
+	absFraction  float64
+	absDefault   int
+}
+
+var (
+	legacyThresholds = watchThresholds{
+		rel:         relThreshold,
+		relTail:     relTailThreshold,
+		absFraction: absFraction,
+		absDefault:  absDefault,
+	}
+	fastThresholds = watchThresholds{
+		rel:         fastRelThreshold,
+		relTail:     fastRelTailThreshold,
+		absFraction: fastAbsFraction,
+		absDefault:  fastAbsDefault,
+	}
+)
+
 type pointerWatch struct {
 	sysDir, devDir string
+	thresh         watchThresholds
 	open           map[string]*openNode
 	denied         map[string]bool
 }
@@ -289,16 +334,29 @@ func pointerAccess(sysDir, devDir string) (readable, unreadable []string) {
 // WatchPointers watches the physical mice and touchpads Omadive can read and
 // sends coalesced activity notifications on moved whenever the user moves,
 // clicks or scrolls one of them (including smaller follow-up motion during the
-// active tail) until ctx ends. readable is how many pointer devices it opened,
-// unreadable how many it found but could not open (no access yet: see
-// 70-omadive-pointers.rules). It skips Omadive's own virtual device and
-// keyboards, picks up devices plugged in later, and stops when ctx ends.
+// active tail and periodic notifications while a mouse button is held) until
+// ctx ends. readable is how many pointer devices it opened, unreadable how many
+// it found but could not open (no access yet: see 70-omadive-pointers.rules).
+// It keeps the conservative legacy initial thresholds (for OpenRouter stop
+// semantics), skips Omadive's own virtual device and keyboards, picks up
+// devices plugged in later, and stops when ctx ends.
 func WatchPointers(ctx context.Context) (moved <-chan struct{}, readable, unreadable int) {
 	return watchPointers(ctx, "/sys/class/input", "/dev/input")
 }
 
+// WatchPointerActivity is like WatchPointers, with sensitive initial thresholds
+// for the fast pause-and-resume path so even small deliberate physical motion
+// pauses Omadive immediately without tripping on sensor jitter or keyboards.
+func WatchPointerActivity(ctx context.Context) (moved <-chan struct{}, readable, unreadable int) {
+	return watchPointersWith(ctx, "/sys/class/input", "/dev/input", fastThresholds)
+}
+
 func watchPointers(ctx context.Context, sysDir, devDir string) (<-chan struct{}, int, int) {
-	w := &pointerWatch{sysDir: sysDir, devDir: devDir, open: map[string]*openNode{}, denied: map[string]bool{}}
+	return watchPointersWith(ctx, sysDir, devDir, legacyThresholds)
+}
+
+func watchPointersWith(ctx context.Context, sysDir, devDir string, thresh watchThresholds) (<-chan struct{}, int, int) {
+	w := &pointerWatch{sysDir: sysDir, devDir: devDir, thresh: thresh, open: map[string]*openNode{}, denied: map[string]bool{}}
 	w.scan()
 	readable, unreadable := len(w.open), len(w.denied) // before the loop owns w
 	ch := make(chan struct{}, 1)
@@ -318,10 +376,12 @@ func (w *pointerWatch) scan() {
 		}
 		delete(w.denied, n.path)
 		on := &openNode{fd: fd}
-		on.act.absThreshold = absDefault
+		on.act.relThreshold = w.thresh.rel
+		on.act.relTailThreshold = w.thresh.relTail
+		on.act.absThreshold = w.thresh.absDefault
 		if n.abs {
 			if lo, hi, ok := absRange(fd, absX); ok && hi > lo {
-				on.act.absThreshold = max(1, int(float64(hi-lo)*absFraction))
+				on.act.absThreshold = max(1, int(float64(hi-lo)*w.thresh.absFraction))
 			}
 		}
 		w.open[n.path] = on
@@ -343,7 +403,9 @@ func (w *pointerWatch) closeAll() {
 
 func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 	defer w.closeAll()
+	var lastHold time.Time
 	notify := func() {
+		lastHold = time.Now()
 		select {
 		case moved <- struct{}{}:
 		default:
@@ -363,6 +425,7 @@ func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 			fds = append(fds, unix.PollFd{Fd: int32(on.fd), Events: unix.POLLIN})
 		}
 		if len(fds) == 0 {
+			lastHold = time.Time{}
 			select {
 			case <-ctx.Done():
 			case <-time.After(pollMs * time.Millisecond):
@@ -383,6 +446,23 @@ func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 			} else if pfd.Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
 				w.drop(paths[i]) // unplugged
 			}
+		}
+		held := false
+		now := time.Now()
+		for _, on := range w.open {
+			if on.act.held() {
+				held = true
+			}
+		}
+		if !held {
+			lastHold = time.Time{}
+		} else if lastHold.IsZero() || now.Sub(lastHold) >= holdHeartbeat {
+			for _, on := range w.open {
+				if on.act.held() {
+					on.act.lastActive = now
+				}
+			}
+			notify()
 		}
 	}
 }

@@ -355,3 +355,206 @@ func TestActivityAbsSlowTail(t *testing.T) {
 		t.Fatal("small move triggered after touchpad tail expired")
 	}
 }
+
+func writeInputEvent(t *testing.T, f *os.File, typ, code uint16, val int32) {
+	t.Helper()
+	var b [eventSize]byte
+	now := time.Now()
+	binary.NativeEndian.PutUint64(b[0:], uint64(now.Unix()))
+	binary.NativeEndian.PutUint64(b[8:], uint64(now.Nanosecond()/1000))
+	binary.NativeEndian.PutUint16(b[16:], typ)
+	binary.NativeEndian.PutUint16(b[18:], code)
+	binary.NativeEndian.PutUint32(b[20:], uint32(val))
+	if _, err := f.Write(b[:]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWatchPointersHeldButtonKeepalive(t *testing.T) {
+	for _, end := range []string{"release", "syn_dropped", "disconnect"} {
+		t.Run(end, func(t *testing.T) {
+			t.Parallel()
+			sys, dev := t.TempDir(), t.TempDir()
+			writeDev(t, sys, "event3", "Test Mouse", "7", "ff0000 0 0 0 0", "3", "0")
+			node := filepath.Join(dev, "event3")
+			if err := unix.Mkfifo(node, 0o600); err != nil {
+				t.Skipf("mkfifo: %v", err)
+			}
+			w, err := os.OpenFile(node, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					w.Close()
+				}
+			}()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			moved, readable, unreadable := watchPointersWith(ctx, sys, dev, fastThresholds)
+			if readable != 1 || unreadable != 0 {
+				t.Fatalf("readable=%d unreadable=%d", readable, unreadable)
+			}
+
+			// Press and hold without moving.
+			writeInputEvent(t, w, evKey, btnLeft, 1)
+			writeInputEvent(t, w, evSyn, synReport, 0)
+			select {
+			case <-moved:
+			case <-time.After(time.Second):
+				t.Fatal("initial button press not reported")
+			}
+
+			if end == "release" {
+				// Hold still for >2s and verify a 2s stillness timer never fires until release.
+				stillness := time.NewTimer(2 * time.Second)
+				defer stillness.Stop()
+				holdUntil := time.After(2200 * time.Millisecond)
+				keepalives := 0
+			holding:
+				for {
+					select {
+					case <-moved:
+						keepalives++
+						if !stillness.Stop() {
+							select {
+							case <-stillness.C:
+							default:
+							}
+						}
+						stillness.Reset(2 * time.Second)
+					case <-stillness.C:
+						t.Fatal("2s stillness timer fired while physical mouse button was still held")
+					case <-holdUntil:
+						break holding
+					}
+				}
+				if keepalives < 4 {
+					t.Fatalf("too few keepalives over 2.2s hold: %d", keepalives)
+				}
+			} else {
+				for i := range 2 {
+					select {
+					case <-moved:
+					case <-time.After(3 * holdHeartbeat):
+						t.Fatalf("missing held-button keepalive #%d", i+1)
+					}
+				}
+			}
+
+			switch end {
+			case "release":
+				writeInputEvent(t, w, evKey, btnLeft, 0)
+				writeInputEvent(t, w, evSyn, synReport, 0)
+				select {
+				case <-moved:
+				case <-time.After(time.Second):
+					t.Fatal("button release not reported")
+				}
+			case "syn_dropped":
+				writeInputEvent(t, w, evSyn, synDropped, 0)
+				// Drain any in-flight keepalive emitted just before SYN_DROPPED was read.
+				time.Sleep(pollMs*time.Millisecond + 50*time.Millisecond)
+				select {
+				case <-moved:
+				default:
+				}
+			case "disconnect":
+				// Remove the sysfs entry so rescan won't re-open the FIFO after drop.
+				_ = os.RemoveAll(filepath.Join(sys, "event3"))
+				w.Close()
+				closed = true
+				time.Sleep(pollMs*time.Millisecond + 50*time.Millisecond)
+				select {
+				case <-moved:
+				default:
+				}
+			}
+
+			// Once released/dropped/disconnected, no further keepalives should fire.
+			select {
+			case <-moved:
+				t.Fatalf("unexpected activity after %s", end)
+			case <-time.After(2*holdHeartbeat + 150*time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestFastPointerThresholds(t *testing.T) {
+	sys, dev := t.TempDir(), t.TempDir()
+	writeDev(t, sys, "event3", "Test Mouse", "7", "ff0000 0 0 0 0", "3", "0")
+	writeDev(t, sys, "event4", DeviceName, "7", "ff0000 0 0 0 0", "3", "0")
+	node := filepath.Join(dev, "event3")
+	if err := unix.Mkfifo(node, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	w, err := os.OpenFile(node, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	moved, readable, unreadable := watchPointersWith(ctx, sys, dev, fastThresholds)
+	if readable != 1 || unreadable != 0 {
+		t.Fatalf("readable=%d unreadable=%d (own virtual device must be ignored)", readable, unreadable)
+	}
+
+	// Tiny 2-count sensor noise does not trip the fast watcher.
+	writeInputEvent(t, w, evRel, relX, 2)
+	writeInputEvent(t, w, evSyn, synReport, 0)
+	select {
+	case <-moved:
+		t.Fatal("2-count noise tripped fast watcher")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Small deliberate physical motion (8 counts, below legacy 25) trips fast watcher.
+	time.Sleep(burstGap + 20*time.Millisecond)
+	writeInputEvent(t, w, evRel, relX, 8)
+	writeInputEvent(t, w, evSyn, synReport, 0)
+	select {
+	case <-moved:
+	case <-time.After(time.Second):
+		t.Fatal("small deliberate motion (8 counts) missed by fast watcher")
+	}
+
+	// Active tail catches even smaller fine adjustments (2 counts).
+	writeInputEvent(t, w, evRel, relY, 2)
+	writeInputEvent(t, w, evSyn, synReport, 0)
+	select {
+	case <-moved:
+	case <-time.After(time.Second):
+		t.Fatal("fast slow-tail (2 counts) missed")
+	}
+
+	// Legacy watcher still requires its full 25-count threshold for an 8-count nudge.
+	legacy := activity{relThreshold: legacyThresholds.rel, relTailThreshold: legacyThresholds.relTail}
+	if legacy.feed(evRel, relX, 8, time.Unix(1000, 0)) {
+		t.Fatal("legacy threshold broke on 8-count nudge")
+	}
+
+	// Fast touchpad threshold ignores resting wobble while catching small deliberate slides.
+	t0 := time.Unix(1000, 0)
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+	frame := func(a *activity, ms int, x, y int32) bool {
+		a.feed(evAbs, absX, x, at(ms))
+		a.feed(evAbs, absY, y, at(ms))
+		return a.feed(evSyn, synReport, 0, at(ms))
+	}
+	tp := activity{absThreshold: fastThresholds.absDefault}
+	tp.feed(evKey, btnTouch, 1, at(0))
+	frame(&tp, 0, 500, 500)
+	for i := 1; i <= 5; i++ {
+		if frame(&tp, i*400, 500+int32(i%2)*4, 500) {
+			t.Fatalf("resting touchpad wobble %d tripped fast watcher", i)
+		}
+	}
+	if !frame(&tp, 2500, 520, 500) {
+		t.Fatal("small deliberate touchpad slide missed by fast watcher")
+	}
+}
