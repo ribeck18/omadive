@@ -188,20 +188,61 @@ func soundsLike(a, b string) bool {
 	return diff == 1
 }
 
-// Only an explicit change of mind. A plain "actually" or "wait" often just
-// adds detail, and the model hears it with the next decision anyway.
+// An explicit change of mind, wherever it falls. A plain "actually" or "wait"
+// often just adds detail, and the model hears it with the next decision anyway.
 var retraction = regexp.MustCompile(`(?i)\b(?:scratch that|i meant|no,? instead|cancel that|never ?mind|forget (?:it|that)|actually,? just|(?:actually|no),? (?:no|don['’]?t|do not|stop|cancel|never))\b`)
+
+// Spoken self-corrections that start the words added after a request: "no wait
+// don't", "wait, don't", "actually, make that Down", "no, Jake", "sorry, Jake",
+// "I mean Jake" or a bare "stop". They count only at the start of the new words,
+// after at most a connective or two, so "and make him brave" and a literal
+// "no wait for me" later in dictated text never match.
+var spokenCorrection = regexp.MustCompile(`(?i)^(?:[\s,.;:!?—-]|\b(?:and|then|so|oh|um|uh|well|okay|ok|hmm)\b)*` +
+	`(?:(?:actually|no|wait|oh|sorry|oops|whoops|hold on)\b[\s,.;:!?—-]*(?:(?:no|wait|actually)\b[\s,.;:!?—-]*)*` +
+	`(?:no|don['’]?t|do not|stop|cancel|never|not|instead|make that|change (?:that|it)|i mean|scratch|forget)\b` +
+	`|(?:no|sorry|oops|whoops)\s*,\s*\S` +
+	`|i mean\b` +
+	`|stop(?: (?:that|it))?[\s.!?]*$)`)
+
+// notWord picks the word a "not X, Y" correction rejects.
+var notWord = regexp.MustCompile(`(?i)^(?:[\s,.;:!?—-]|\b(?:and|then|so|no|oh|um|uh|well|okay|ok|hmm|wait)\b)*not\s+(\S+)`)
 
 var negation = regexp.MustCompile(`(?i)\b(?:not|don['’]?t|never|cancel|stop|instead|without)\b`)
 
-// Retracts reports whether now takes back something in said, rather than
-// adding to it or spelling it differently.
-func Retracts(said, now string) bool {
+// RetractsExplicit is the strict test for text the user is dictating, which
+// can contain anything: only unmistakable phrases take it back.
+func RetractsExplicit(said, now string) bool {
 	if tail, ok := WordsAfter(said, now); ok {
 		return retraction.MatchString(tail)
 	}
 	return len(retraction.FindAllString(now, -1)) > len(retraction.FindAllString(said, -1)) ||
 		len(negation.FindAllString(now, -1)) > len(negation.FindAllString(said, -1))
+}
+
+// Retracts reports whether now takes back something in said, rather than
+// adding to it or spelling it differently. Besides the explicit phrases it
+// recognizes the usual spoken corrections that open the new words, and
+// "not Copper, Cobalt" when Copper was already said.
+func Retracts(said, now string) bool {
+	if RetractsExplicit(said, now) {
+		return true
+	}
+	tail, ok := WordsAfter(said, now)
+	if !ok {
+		return false
+	}
+	if spokenCorrection.MatchString(tail) {
+		return true
+	}
+	if m := notWord.FindStringSubmatch(tail); m != nil {
+		rejected := spokenWords(m[1])
+		for _, w := range spokenWords(said) {
+			if len(rejected) > 0 && w.text == rejected[0].text {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // StillAsks reports whether work started for live wording can go on now that

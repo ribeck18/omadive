@@ -67,6 +67,7 @@ type Event struct {
 	MoreInBatch  bool            // more tool calls follow in the same provider response
 	Typing       *TextStream     // type call whose text is still being written. Args are empty
 	Continues    bool            // EventSpeechStart: the user resumed an unfinished request
+	NeedsHandoff bool            // EventSpeechStart: resumed before the preceding speech item was finalized
 	Words        string          // speech events: the whole request so far, across pauses
 	Asked        string          // wording this call answers, for decisions outside live speech
 	Stale        bool            // newer words arrived, so this call cannot end the request

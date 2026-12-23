@@ -72,11 +72,12 @@ type desktopTurn struct {
 	lastActionAt    time.Time
 	provisional     bool
 	provisionalText string
+	holding         bool    // see postFinal
+	held            []Event // posted meanwhile
 	liveUnavailable bool
 	awaiting        *openAILiveTurn // committed without a usable caption, one may still come
 	modelActed      bool
 	localAttempted  map[string]bool
-	localExecuted   map[string]bool
 }
 
 // A pause splits one request into several speech items.
@@ -393,11 +394,12 @@ func (s *openAISession) handle(b []byte) error {
 		t := s.turn
 		if t != nil && s.turnContinues(t) {
 			// A pause is not a new request. Nothing in progress is cancelled.
+			needsHandoff := t.committed && !t.finalized
 			t.resume(e.ItemID)
 			if s.FastLoop() {
 				s.onFastSpeechResumed(t)
 			}
-			s.post(t, Event{Kind: EventSpeechStart, ID: e.ItemID, Continues: true, Words: t.before()})
+			s.post(t, Event{Kind: EventSpeechStart, ID: e.ItemID, Continues: true, NeedsHandoff: needsHandoff, Words: t.before()})
 		} else {
 			t = s.newTurn(e.ItemID)
 			s.post(t, Event{Kind: EventSpeechStart, ID: e.ItemID})
@@ -476,10 +478,14 @@ func (s *openAISession) handle(b []byte) error {
 			// a word that an active fast-loop look/batch acted on.
 			if completed {
 				part.text, part.final = text, true
-				s.post(t, Event{Kind: EventTranscript, ID: e.ItemID, Text: text, Words: t.before(), Final: true})
+				final := Event{Kind: EventTranscript, ID: e.ItemID, Text: text, Words: t.before(), Final: true}
 				if s.FastLoop() {
-					s.onFastEarlierSegmentFinal(t)
+					return s.postFinal(t, final, func() error {
+						s.onFastEarlierSegmentFinal(t)
+						return nil
+					})
 				}
+				s.post(t, final)
 			}
 			return nil
 		}
@@ -506,10 +512,11 @@ func (s *openAISession) settleTranscript(t *desktopTurn, part *segment, text str
 	t.transcribed = true
 	finalWords := t.said(t.heard)
 	t.focus, t.jpeg = "", nil
-	s.post(t, Event{Kind: EventTranscript, ID: t.id, Text: text, Words: finalWords, Final: true})
+	final := Event{Kind: EventTranscript, ID: t.id, Text: text, Words: finalWords, Final: true}
 	if s.FastLoop() {
-		return s.onFastFinalTranscript(t, finalWords)
+		return s.postFinal(t, final, func() error { return s.onFastFinalTranscript(t, finalWords) })
 	}
+	s.post(t, final)
 	t.instruction = finalWords
 	// Added words never stop a decision. Only a real change does, and
 	// only before it has started to act.
@@ -541,7 +548,27 @@ var finalTranscriptWait = 15 * time.Second
 
 func (s *openAISession) post(t *desktopTurn, e Event) {
 	e.Obsolete = t.ctx.Done()
+	if t.holding {
+		t.held = append(t.held, e)
+		return
+	}
 	s.emit(e)
+}
+
+// Under s.mu. postFinal publishes a final transcript once reconcile has
+// invalidated the work it contradicts, so whoever sees the transcript can rely
+// on no such call starting any more. What reconcile posts, such as calls
+// decided on the final words, follows the transcript.
+func (s *openAISession) postFinal(t *desktopTurn, final Event, reconcile func() error) error {
+	t.holding = true
+	err := reconcile()
+	held := t.held
+	t.holding, t.held = false, nil
+	s.post(t, final)
+	for _, e := range held {
+		s.emit(e)
+	}
+	return err
 }
 
 // Use transcription time to prepare the tools and conversation prefix.
