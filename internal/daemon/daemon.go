@@ -26,7 +26,7 @@ import (
 	"github.com/ribeck18/omadive/internal/voice"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // Daemon is the long-lived Omadive process.
 type Daemon struct {
@@ -45,16 +45,19 @@ type Daemon struct {
 	status     ipc.Status
 	taskCancel context.CancelCauseFunc
 	taskID     int
-	pttActive  bool
 	lastUse    time.Time
 	shotOpts   screen.Options
 	quit       context.CancelFunc
 
-	amb          ambientState
+	started      atomic.Bool
+	direct       *directController
 	live         *liveState // current live session (live_loop), under mu
 	glide        *glidePointer
-	cursorHidden atomic.Bool
-	mouseNote    string // last logged mouse-watch mode (under mu)
+	cursorMu     sync.Mutex
+	cursorHidden bool
+	driving      bool          // the overlay is drawing the pointer away from its corner
+	settling     chan struct{} // closed to end a wait in settleDrive
+	mouseNote    string        // last logged mouse-watch mode (under mu)
 }
 
 // Run starts the daemon and blocks until ctx ends.
@@ -68,11 +71,14 @@ func Run(ctx context.Context) error {
 	}
 	cfg, err := config.Load()
 	if err != nil {
-		log.Printf("config: %v (using defaults)", err)
+		return fmt.Errorf("config: %w", err)
 	}
 	d := &Daemon{cfg: cfg, quit: quit}
 	d.exe, _ = os.Executable()
-	d.status = ipc.Status{State: "idle", Wake: cfg.WakeEnabled, AlwaysOn: cfg.AlwaysOn, Model: cfg.Model, Since: nowMS(), Pill: pillOf(cfg)}
+	d.status = ipc.Status{State: "idle", AlwaysOn: cfg.AlwaysOn && !cfg.Direct(), Provider: cfg.Provider, Model: cfg.ProviderModel(), Since: nowMS(), Pill: pillOf(cfg)}
+	if cfg.Direct() {
+		d.direct = newDirectController(ctx, d)
+	}
 	d.shotOpts = screen.Options{MaxWidth: cfg.ShotWidth, MaxHeight: cfg.ShotHeight, Quality: cfg.ShotQuality}
 
 	if d.hypr, err = hypr.New(); err != nil {
@@ -98,7 +104,7 @@ func Run(ctx context.Context) error {
 		defer wg.Done()
 		dev, err := input.Open()
 		if err != nil {
-			d.fail("virtual input device: " + err.Error() + " (is /dev/uinput writable? install the udev rule)")
+			log.Printf("virtual input device unavailable: %v (check the /dev/uinput udev rule). Browser, app and command tools remain available.", err)
 			return
 		}
 		d.dev = dev
@@ -119,33 +125,32 @@ func Run(ctx context.Context) error {
 		}
 	}()
 
-	key := cfg.ResolveAPIKey()
-	d.llm = llm.New(cfg.BaseURL, key)
-	if key == "" {
-		d.fail("no OpenRouter API key: run `omadive setup`")
-	} else {
-		go d.warmLLM(ctx)
+	if d.direct == nil {
+		key := cfg.ResolveAPIKey()
+		d.llm = llm.New(cfg.BaseURL, key)
+		if key == "" {
+			d.fail("no OpenRouter API key: run `omadive setup`")
+		} else {
+			go d.warmLLM(ctx)
+		}
 	}
 	d.cdp = cdp.New(cfg.CDPPort)
-
-	// Voice loads models in the background; typed commands work meanwhile.
-	go d.startVoice(ctx)
 
 	wg.Wait()
 	log.Printf("hands ready in %s (%d omarchy commands, %d apps)", time.Since(t0).Round(time.Millisecond), catalog.Len(), len(apps))
 
 	d.hands = &agent.Hands{
-		Pointer:  d.glide,
-		Keys:     deviceOrNil(d.dev),
-		TypeText: input.TypeText,
-		Browser:  d.cdp,
-		Catalog:  catalog,
-		Apps:     apps,
-		Run: func(ctx context.Context, name string, args ...string) (string, error) {
-			out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-			return string(out), err
-		},
-		Start: startDetached,
+		Pointer:       d.glide,
+		FocusedWindow: d.hypr.ActiveWindow,
+		Windows:       d.hypr.Clients,
+		FastMode:      cfg.Direct() && cfg.FastCursor,
+		Keys:          deviceOrNil(d.dev),
+		TypeText:      input.TypeText,
+		Browser:       d.cdp,
+		Catalog:       catalog,
+		Apps:          apps,
+		Run:           agent.RunCommand,
+		Start:         startDetached,
 		NewWindowWorkspace: func() bool {
 			d.mu.Lock()
 			defer d.mu.Unlock()
@@ -163,18 +168,27 @@ func Run(ctx context.Context) error {
 		Shoot:    d.shoot,
 		Describe: d.describe,
 		OnEvent:  d.onAgentEvent,
-		Pins:     agent.LoadPins(config.StatePath("providers.json")),
+		OnTiming: func(t agent.StreamTiming) {
+			log.Printf("openrouter op=%s args=%q exec=%s early=%t failure=%s duplicate=%t",
+				t.Operation, t.Arguments, t.Executed.Sub(t.Received).Round(time.Microsecond), t.Early, t.Failure, t.Replayed)
+		},
+		Pins: agent.LoadPins(config.StatePath("providers.json")),
 	}
-	d.agent.SetPrompts(cheats, catalog.Prompt())
+	d.setPrompts(cheats)
+	d.started.Store(true)
+	go d.startVoice(ctx, cfg)
 
 	d.registerBinds()
 	go d.watchHyprland(ctx)
-	if key != "" {
+	if d.llm != nil && d.llm.Key != "" {
 		go d.keepCacheWarm(ctx)
 	}
 	d.refreshReady()
 
 	<-ctx.Done()
+	if d.direct != nil {
+		d.direct.shutdown()
+	}
 	d.stopTask(errors.New("shutting down"))
 	d.endDrive()
 	d.unregisterBinds()
@@ -203,6 +217,7 @@ func (noKeyboard) Combo(string) error            { return errNoInput }
 
 func startDetached(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
+	cmd.Env = agent.CommandEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	if err := cmd.Start(); err != nil {
@@ -246,7 +261,7 @@ func (d *Daemon) fail(msg string) {
 }
 
 func (d *Daemon) refreshReady() {
-	ready := d.llm != nil && d.llm.Key != "" && d.dev != nil
+	ready := d.setupHint() == ""
 	d.setState("", func(s *ipc.Status) {
 		s.Ready = ready
 		if !ready && s.Error == "" {
@@ -258,10 +273,10 @@ func (d *Daemon) refreshReady() {
 // setupHint explains what is missing, or "" when Omadive is ready.
 func (d *Daemon) setupHint() string {
 	switch {
-	case d.llm == nil || d.llm.Key == "":
+	case d.direct != nil && d.direct.key == "":
+		return "no " + d.cfg.Provider + " API key: run `omadive setup`"
+	case d.direct == nil && (d.llm == nil || d.llm.Key == ""):
 		return "no OpenRouter API key: run `omadive setup`"
-	case d.dev == nil:
-		return "no keyboard/mouse access: /dev/uinput is not writable"
 	}
 	return ""
 }
@@ -269,6 +284,44 @@ func (d *Daemon) setupHint() string {
 // ---- control socket ----
 
 func (d *Daemon) handle(req ipc.Request) ipc.Reply {
+	if !d.started.Load() {
+		switch req.Cmd {
+		case "ping", "status", "quit":
+		case "stop", "cancel", "live", "always_on":
+			// Listen may already be accepting before d.server is assigned.
+			// Remember the requested startup mode without publishing a status.
+			enable := func(current bool) bool {
+				if req.Cmd == "stop" || req.Cmd == "cancel" {
+					return false
+				}
+				if req.Enabled != nil {
+					return *req.Enabled
+				}
+				return !current
+			}
+			if c := d.direct; c != nil {
+				c.mu.Lock()
+				if !d.started.Load() {
+					on := enable(c.always)
+					c.always = on
+					c.mu.Unlock()
+					return ipc.Reply{OK: true, Enabled: &on}
+				}
+				c.mu.Unlock()
+			} else {
+				d.mu.Lock()
+				if !d.started.Load() {
+					on := enable(d.status.AlwaysOn)
+					d.status.AlwaysOn = on
+					d.mu.Unlock()
+					return ipc.Reply{OK: true, Enabled: &on}
+				}
+				d.mu.Unlock()
+			}
+		default:
+			return ipc.Reply{Error: "still starting up"}
+		}
+	}
 	switch req.Cmd {
 	case "quit":
 		go func() { time.Sleep(50 * time.Millisecond); d.quit() }()
@@ -278,52 +331,48 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 	case "status":
 		st := d.snapshot()
 		return ipc.Reply{OK: true, Status: &st}
-	case "ptt_start":
-		d.pttStart()
-		return ipc.Reply{OK: true}
-	case "ptt_stop":
-		d.pttStop()
-		return ipc.Reply{OK: true}
-	case "ask":
-		text := strings.TrimSpace(req.Text)
-		if text == "" {
-			return ipc.Reply{OK: false, Error: "empty request"}
+	case "live", "always_on":
+		if d.direct != nil {
+			return d.direct.live(req.Enabled)
 		}
-		go d.runTask(text, nil, nil)
-		return ipc.Reply{OK: true}
-	case "stop", "cancel":
-		d.stopAll()
-		return ipc.Reply{OK: true}
-	case "wake":
-		on := !d.snapshot().Wake
-		if req.Enabled != nil {
-			on = *req.Enabled
-		}
-		if d.voice != nil {
-			d.voice.SetWake(on)
-		}
-		d.setState("", func(s *ipc.Status) { s.Wake = on })
-		return ipc.Reply{OK: true, Wake: &on}
-	case "always_on":
 		on := !d.snapshot().AlwaysOn
 		if req.Enabled != nil {
 			on = *req.Enabled
 		}
 		d.setAlwaysOn(on)
-		return ipc.Reply{OK: true, Wake: &on}
+		return ipc.Reply{OK: true, Enabled: &on}
+	case "ask":
+		text := strings.TrimSpace(req.Text)
+		if text == "" {
+			return ipc.Reply{OK: false, Error: "empty request"}
+		}
+		if d.direct != nil {
+			return d.direct.ask(text)
+		}
+		if agent.IsStop(text) {
+			d.stopAll()
+			return ipc.Reply{OK: true}
+		}
+		go d.runTask(text, "typed")
+		return ipc.Reply{OK: true}
+	case "stop", "cancel":
+		d.stopAll()
+		return ipc.Reply{OK: true}
 	case "config_reload":
-		if cfg, err := config.Load(); err == nil {
+		if cfg, err := config.Load(); err != nil {
+			return ipc.Reply{Error: err.Error()}
+		} else {
 			d.mu.Lock()
 			d.cfg.PillEnabled, d.cfg.PillPosition = cfg.PillEnabled, cfg.PillPosition
 			d.cfg.Character, d.cfg.Palette = cfg.Character, cfg.Palette
-			d.cfg.GateModel, d.cfg.GateThreshold = cfg.GateModel, cfg.GateThreshold
 			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
 			d.cfg.WindowWorkspace = cfg.WindowWorkspace
+			d.cfg.DesktopContext = cfg.DesktopContext
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
 		}
 		if b, err := d.hypr.Binds(); err == nil && d.agent != nil {
-			d.agent.SetPrompts(agent.Cheatsheet(b), d.hands.Catalog.Prompt())
+			d.setPrompts(agent.Cheatsheet(b))
 		}
 		return ipc.Reply{OK: true}
 	}
@@ -332,52 +381,60 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 
 // ---- voice ----
 
-func (d *Daemon) startVoice(ctx context.Context) {
-	provider := d.cfg.STTProviderName()
-	dgKey := d.cfg.ResolveDeepgramAPIKey()
-	if provider == "deepgram" {
+func (d *Daemon) startVoice(ctx context.Context, cfg config.Config) {
+	provider := cfg.STTProviderName()
+	var dgKey string
+	if d.direct != nil {
+		provider = "direct"
+	} else if provider == "deepgram" {
+		dgKey = cfg.ResolveDeepgramAPIKey()
 		if dgKey == "" {
 			d.fail("no Deepgram API key: set DEEPGRAM_API_KEY, run `omadive setup`, or set deepgram_api_key in config.toml")
 			return
 		}
-		if !voice.CoreModelsPresent(d.cfg.ModelsDir) {
+		if !voice.CoreModelsPresent(cfg.ModelsDir) {
 			d.fail("core speech models missing: run `omadive setup` (typed commands still work)")
 			return
 		}
-	} else if !voice.ModelsPresent(d.cfg.ModelsDir) {
+	} else if !voice.ModelsPresent(cfg.ModelsDir) {
 		d.fail("speech models missing: run `omadive setup` (typed commands still work)")
 		return
 	}
 	t0 := time.Now()
 	eng, err := voice.New(voice.Config{
-		ModelsDir:        d.cfg.ModelsDir,
-		WakeWord:         d.cfg.WakeWord,
-		WakeEnabled:      d.cfg.WakeEnabled,
-		AlwaysOn:         d.cfg.AlwaysOn,
-		Threads:          d.cfg.ASRThreads,
-		Device:           d.cfg.MicDevice,
+		ModelsDir:        cfg.ModelsDir,
+		AlwaysOn:         d.snapshot().AlwaysOn,
+		NoLocalASR:       d.direct != nil,
+		Threads:          cfg.ASRThreads,
+		Device:           cfg.MicDevice,
 		STTProvider:      provider,
 		DeepgramAPIKey:   dgKey,
-		DeepgramModel:    d.cfg.DeepgramModel,
-		DeepgramLanguage: d.cfg.DeepgramLanguage,
-		DeepgramKeyterms: d.cfg.DeepgramKeyterms,
+		DeepgramModel:    cfg.DeepgramModel,
+		DeepgramLanguage: cfg.DeepgramLanguage,
+		DeepgramKeyterms: cfg.DeepgramKeyterms,
 	})
 	if err != nil {
 		d.fail("speech engine: " + err.Error())
 		return
 	}
+	defer eng.Close()
 	if err := eng.Start(ctx); err != nil {
 		d.fail("microphone: " + err.Error())
 		return
 	}
 	d.mu.Lock()
 	d.voice = eng
+	// Honor a stop or enable that arrived while the voice engine loaded.
+	eng.SetAlwaysOn(d.status.AlwaysOn)
 	d.mu.Unlock()
 	log.Printf("voice ready in %s (%s)", time.Since(t0).Round(time.Millisecond), eng.Provider())
 	d.setState("", func(s *ipc.Status) { s.STT = eng.Provider() })
 	if d.snapshot().State == "error" {
 		d.setState("idle", nil)
 		d.refreshReady()
+	}
+	if d.direct != nil {
+		d.direct.voiceReady(eng)
 	}
 	for {
 		select {
@@ -396,57 +453,48 @@ func (d *Daemon) onVoice(ev voice.Event) {
 	switch ev.Type {
 	case voice.Level:
 		d.server.Publish(ipc.Event{Type: "level", Value: ev.Value})
-	case voice.WakeDetected:
-		d.stopTask(errors.New("interrupted by wake word"))
-		d.setState("listening", func(s *ipc.Status) { s.Transcript = ""; s.Reply = "" })
-		if d.cfg.LiveLoop {
-			d.startLive("wake", nil)
-			d.setState("listening", nil)
-		}
-	case voice.UtteranceStart:
-		d.setState("listening", nil)
-	case voice.Partial:
-		if s := d.currentLive("ptt", "wake"); s != nil {
-			d.hear(s, ev.Text, false)
-			return
-		}
-		if !d.cfg.LiveLoop || !d.snapshot().AlwaysOn {
-			return
-		}
-		if s := d.currentLive("ambient"); s != nil && d.ambientOwned() {
-			d.hear(s, ev.Text, false)
-			return
-		}
-		d.ambientPartial(ev.Text, ev.Value > 0)
-	case voice.Utterance:
-		text := strings.TrimSpace(ev.Text)
-		if s := d.currentLive("wake"); s != nil {
-			if text == "" {
-				d.cancelLive("nothing heard", "wake")
-				return
-			}
-			d.hear(s, text, true)
-			return
-		}
-		if text == "" {
-			d.setState("idle", nil)
-			return
-		}
-		go d.runTask(text, nil, nil)
 	case voice.Hearing:
 		on := ev.Value > 0
-		if on {
-			d.ambientStarted()
-		} else if d.cfg.LiveLoop && d.ambientOwned() {
-			d.ambientEnded() // the phrase stopped without a final transcript
+		if !on {
+			d.cancelLive("nothing heard", "ambient")
 		}
 		d.setState("", func(s *ipc.Status) { s.Hearing = on && s.AlwaysOn })
-	case voice.Heard:
-		if d.cfg.LiveLoop && d.ambientFinal(ev.Text) {
-			d.setState("", func(s *ipc.Status) { s.Hearing = false })
+	case voice.Partial, voice.Heard:
+		if !d.snapshot().AlwaysOn {
 			return
 		}
-		go d.onHeard(ev.Text, ev.Value > 0)
+		final := ev.Type == voice.Heard
+		text := strings.TrimSpace(ev.Text)
+		if final {
+			d.setState("", func(s *ipc.Status) { s.Hearing = false })
+			if agent.IsStop(text) {
+				d.stopTask(errors.New("stopped"))
+				d.setState("idle", nil)
+				return
+			}
+			if text == "" {
+				d.cancelLive("nothing heard", "ambient")
+				return
+			}
+		}
+		if text == "" {
+			return
+		}
+		if !d.cfg.LiveLoop {
+			if final {
+				go d.runTask(text, "ambient")
+			}
+			return
+		}
+		// Feed the first words directly to the desktop model. Subsequent
+		// partials and the final transcript belong to the same session.
+		s := d.currentLive("ambient")
+		if s == nil {
+			s = d.startLive("ambient")
+		}
+		if s != nil {
+			d.hear(s, text, final)
+		}
 	case voice.Error:
 		if ev.Err != nil {
 			d.server.Publish(ipc.Event{Type: "error", Message: ev.Err.Error()})
@@ -454,76 +502,22 @@ func (d *Daemon) onVoice(ev voice.Event) {
 	}
 }
 
-func (d *Daemon) pttStart() {
-	d.stopTask(errors.New("interrupted by push-to-talk"))
+func (d *Daemon) setAlwaysOn(on bool) {
 	d.mu.Lock()
-	eng := d.voice
-	d.pttActive = true
+	d.status.AlwaysOn = on
+	if !on {
+		d.status.Hearing = false
+	}
+	if d.voice != nil {
+		d.voice.SetAlwaysOn(on)
+	}
 	d.mu.Unlock()
-	if eng == nil {
-		d.fail("speech engine not ready yet")
-		return
+	if !on {
+		d.stopTask(errors.New("stopped"))
+		d.setState("idle", nil)
+	} else {
+		d.setState("", nil)
 	}
-	eng.BeginPTT()
-	d.setState("listening", func(s *ipc.Status) { s.Transcript = ""; s.Reply = "" })
-	if d.cfg.LiveLoop {
-		d.startLive("ptt", nil)
-		d.setState("listening", nil)
-	}
-}
-
-func (d *Daemon) pttStop() {
-	d.mu.Lock()
-	eng := d.voice
-	was := d.pttActive
-	d.pttActive = false
-	d.mu.Unlock()
-	if eng == nil || !was {
-		return
-	}
-	if s := d.currentLive("ptt"); s != nil {
-		go func() {
-			t0 := time.Now()
-			text, err := eng.EndPTT()
-			text = strings.TrimSpace(text)
-			log.Printf("stt %s: %q", time.Since(t0).Round(time.Millisecond), text)
-			if err != nil || text == "" {
-				if err != nil {
-					log.Printf("speech-to-text: %v", err)
-				}
-				d.cancelLive("nothing heard", "ptt")
-				return
-			}
-			d.hear(s, text, true)
-		}()
-		return
-	}
-	d.setState("transcribing", nil)
-	go func() {
-		// Screenshot in parallel with speech-to-text: the screen is what the
-		// user was looking at while talking.
-		shotCh := make(chan *screen.Shot, 1)
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			s, _ := d.shoot(ctx)
-			shotCh <- s
-		}()
-		t0 := time.Now()
-		text, err := eng.EndPTT()
-		stt := time.Since(t0)
-		if err != nil {
-			d.fail("speech-to-text: " + err.Error())
-			return
-		}
-		text = strings.TrimSpace(text)
-		log.Printf("stt %s: %q", stt.Round(time.Millisecond), text)
-		if text == "" {
-			d.setState("idle", nil)
-			return
-		}
-		d.runTask(text, shotCh, nil)
-	}()
 }
 
 // ---- tasks ----
@@ -539,18 +533,15 @@ func (d *Daemon) stopTask(cause error) {
 }
 
 func (d *Daemon) stopAll() {
-	d.stopTask(errors.New("stopped"))
-	d.mu.Lock()
-	eng := d.voice
-	d.pttActive = false
-	d.mu.Unlock()
-	if eng != nil {
-		eng.CancelPTT()
+	if d.direct != nil {
+		off := false
+		d.direct.live(&off)
+		return
 	}
-	d.setState("idle", nil)
+	d.setAlwaysOn(false)
 }
 
-func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
+func (d *Daemon) runTask(text, source string) {
 	if d.agent == nil {
 		d.fail("still starting up")
 		return
@@ -561,23 +552,20 @@ func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
 		return
 	}
 	if d.cfg.LiveLoop {
-		// A finished request (typed, or a phrase the gate let through):
-		// a live session that starts with the final transcript.
-		var first *screen.Shot
-		if shotCh != nil {
-			select {
-			case first = <-shotCh:
-			case <-time.After(300 * time.Millisecond):
-			}
-		}
-		if s := d.startLive("typed", first); s != nil {
+		if s := d.startLive(source); s != nil {
 			d.hear(s, text, true)
 		}
 		return
 	}
-	d.stopTask(errors.New("replaced by a new request"))
-	ctx, cancel := context.WithCancelCause(context.Background())
 	d.mu.Lock()
+	if source == "ambient" && !d.status.AlwaysOn {
+		d.mu.Unlock()
+		return
+	}
+	if d.taskCancel != nil {
+		d.taskCancel(errors.New("replaced by a new request"))
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
 	d.taskID++
 	id := d.taskID
 	d.taskCancel = cancel
@@ -609,16 +597,11 @@ func (d *Daemon) runTask(text string, shotCh <-chan *screen.Shot, _ any) {
 		d.stopAll()
 		return
 	case agent.LocalAction:
-		log.Printf("local: %s %s", act.Op, act.Summary())
 		res, err = d.agent.RunLocal(ctx, text, act)
 	default:
-		var first *screen.Shot
-		if shotCh != nil {
-			first = <-shotCh
-		}
-		res, err = d.agent.Run(ctx, text, first)
+		res, err = d.agent.Run(ctx, text, nil)
 	}
-	log.Printf("task %q: %d steps in %s, err=%v", clip(text, 60), res.Steps, time.Since(t0).Round(time.Millisecond), err)
+	log.Printf("task: %d steps in %s, err=%v", res.Steps, time.Since(t0).Round(time.Millisecond), err)
 
 	d.mu.Lock()
 	current := d.taskID == id
@@ -653,7 +636,12 @@ func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc)
 	moved, readable, unreadable := input.WatchPointers(ctx)
 	d.noteMouseWatch(readable, unreadable)
 	if readable == 0 || unreadable > 0 {
-		go d.watchCursor(ctx, cancel)
+		go func() {
+			if d.direct != nil {
+				d.hands.Rebaseline()
+			}
+			d.watchCursor(ctx, cancel)
+		}()
 	}
 	select {
 	case <-ctx.Done():
@@ -854,12 +842,8 @@ func (d *Daemon) bindLua() string {
 			fmt.Fprintf(&sb, "pcall(hl.unbind, %s) ", luaString(keys))
 		}
 	}
-	unbind(d.cfg.BindPushToTalk)
 	unbind(d.cfg.BindStop)
 	unbind(d.cfg.BindCommandBar)
-	if k := d.cfg.BindPushToTalk; k != "" {
-		fmt.Fprintf(&sb, "o.bind_hold(%s, %s, %s, %s, %s) ", luaString(k), luaString("Omadive: talk (hold)"), q("ptt start"), luaString("Omadive: stop talking"), q("ptt stop"))
-	}
 	if k := d.cfg.BindStop; k != "" {
 		fmt.Fprintf(&sb, "o.bind(%s, %s, %s) ", luaString(k), luaString("Omadive: stop"), q("stop"))
 	}
@@ -874,12 +858,12 @@ func (d *Daemon) registerBinds() {
 		log.Printf("register binds: %v", err)
 		return
 	}
-	log.Printf("binds: talk=%q stop=%q command bar=%q", d.cfg.BindPushToTalk, d.cfg.BindStop, d.cfg.BindCommandBar)
+	log.Printf("binds: stop=%q command bar=%q", d.cfg.BindStop, d.cfg.BindCommandBar)
 }
 
 func (d *Daemon) unregisterBinds() {
 	var sb strings.Builder
-	for _, k := range []string{d.cfg.BindPushToTalk, d.cfg.BindStop, d.cfg.BindCommandBar} {
+	for _, k := range []string{d.cfg.BindStop, d.cfg.BindCommandBar} {
 		if k != "" {
 			fmt.Fprintf(&sb, "pcall(hl.unbind, %s) ", luaString(k))
 		}
@@ -897,11 +881,14 @@ func (d *Daemon) watchHyprland(ctx context.Context) {
 			continue
 		}
 		for ev := range evs {
+			if ev.Name == "focusedmon" && d.direct != nil {
+				d.direct.kick()
+			}
 			if ev.Name == "configreloaded" {
 				time.Sleep(150 * time.Millisecond)
 				d.registerBinds()
 				if b, err := d.hypr.Binds(); err == nil {
-					d.agent.SetPrompts(agent.Cheatsheet(b), d.hands.Catalog.Prompt())
+					d.setPrompts(agent.Cheatsheet(b))
 					log.Printf("hyprland config reloaded: binds re-registered, cheat sheet refreshed")
 				}
 			}

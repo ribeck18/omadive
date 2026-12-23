@@ -68,7 +68,7 @@ func TestLiveDrive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hands := &Hands{Pointer: h, Keys: dev, TypeText: input.TypeText, Run: execRunner}
+	hands := &Hands{Pointer: h, Keys: dev, TypeText: input.TypeText, Run: RunCommand}
 	// Click the middle of the test window (in screenshot pixels) to focus it.
 	cx, cy := shot.FromGlobal(float64(win.At[0]+win.Size[0]/2), float64(win.At[1]+win.Size[1]/2))
 	ctx := context.Background()

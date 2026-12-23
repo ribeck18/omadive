@@ -5,9 +5,10 @@ Serves docs/PROTOCOL.md (v1) on a unix socket and loops through a scripted
 session: listening (with microphone levels at 20 Hz), transcribing, thinking,
 acting (with `cursor` events and click actions that carry x,y), a reply, idle,
 then an error. Before each task, always-on "hearing" is shown. `ask`, `stop`,
-`wake` and `always_on` commands are honoured.
+`always_on` and `live` commands are honoured.
 
     python3 fake-daemon.py                       # socket in a temp dir, path printed
+    python3 fake-daemon.py --provider openai --no-loop  # test the listening toggle
     OMADIVE_SOCKET=/tmp/omadive-fake.sock python3 fake-daemon.py
     OMADIVE_SOCKET=/tmp/omadive-fake.sock quickshell ... # start the shell with the same variable
 
@@ -23,6 +24,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--socket", default=os.environ.get("OMADIVE_SOCKET", ""))
 parser.add_argument("--state", default="", help="hold this state instead of looping")
 parser.add_argument("--no-loop", action="store_true")
+parser.add_argument("--provider", default="openrouter", choices=("openrouter", "openai"))
 parser.add_argument("--screen", default="2560x1440+0+0")
 parser.add_argument("--character", default="pill")
 parser.add_argument("--palette", default="aurora")
@@ -40,9 +42,13 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 
 lock = threading.Lock()
 subscribers = []
-status = {"state": "idle", "wake": True, "ready": True, "model": "anthropic/claude-haiku-5.5",
+models = {"openrouter": "anthropic/claude-haiku-5.5", "openai": "gpt-6.1-terra"}
+direct = args.provider != "openrouter"
+switch = "always_live" if direct else "always_on"
+status = {"state": "idle", "ready": True, "model": models[args.provider],
+          "provider": args.provider, "always_live": direct, "stream_connected": direct, "stream_fps": 4.5 if direct else 0,
           "transcript": "", "reply": "", "error": "", "step": 0, "since": int(time.time() * 1000),
-          "always_on": True, "hearing": False,
+          "always_on": not direct, "hearing": False,
           "pill": {"enabled": not args.no_pill, "character": args.character, "palette": args.palette, "position": args.pill_position}}
 
 m = re.match(r"(\d+)x(\d+)(?:\+(-?\d+)\+(-?\d+))?$", args.screen)
@@ -70,6 +76,9 @@ def broadcast(event):
 
 def set_state(state, **extra):
     status.update(state=state, since=int(time.time() * 1000), **extra)
+    if direct:
+        connected = status["always_live"] or state not in ("idle", "error")
+        status.update(stream_connected=connected, stream_fps=4.5 if connected else 0)
     broadcast({"type": "status", "status": dict(status)})
 
 
@@ -104,20 +113,14 @@ class Handler(socketserver.StreamRequestHandler):
                 pending_ask.append(str(req.get("text", "")))
                 interrupt.set()
                 self.reply({"ok": True})
-            elif cmd == "stop":
-                interrupt.set()
-                self.reply({"ok": True})
-            elif cmd == "wake":
-                status["wake"] = bool(req["enabled"]) if "enabled" in req else not status["wake"]
-                broadcast({"type": "status", "status": dict(status)})
-                self.reply({"ok": True, "wake": status["wake"]})
-            elif cmd == "always_on":
-                status["always_on"] = bool(req["enabled"]) if "enabled" in req else not status["always_on"]
-                if not status["always_on"]:
-                    status["hearing"] = False
-                broadcast({"type": "status", "status": dict(status)})
-                self.reply({"ok": True, "wake": status["always_on"]})
-            elif cmd in ("ptt_start", "ptt_stop", "config_reload"):
+            elif cmd in ("stop", "live", "always_on"):
+                enabled = cmd != "stop" and bool(req.get("enabled", not status[switch]))
+                if not enabled:
+                    pending_ask.clear()
+                    interrupt.set()
+                set_state("idle", hearing=False, **{switch: enabled})
+                self.reply({"ok": True, "enabled": enabled})
+            elif cmd == "config_reload":
                 self.reply({"ok": True})
             else:
                 self.reply({"ok": False, "error": "unknown cmd"})
@@ -140,7 +143,7 @@ def nap(seconds):
 
 
 def hearing_blip():
-    """Always-on: someone starts talking, not yet judged a command."""
+    """Show speech beginning in the local recognizer."""
     if not status["always_on"]:
         return False
     status["hearing"] = True
@@ -178,6 +181,10 @@ def session(text):
     set_state("transcribing")
     if nap(1.0):
         return set_state("idle")
+    task(text)
+
+
+def task(text):
     broadcast({"type": "transcript", "text": text, "final": True})
     set_state("thinking", transcript=text, step=1)
     if nap(1.5):
@@ -221,18 +228,18 @@ def main_loop():
         if pending_ask:
             text = pending_ask.pop(0)
             interrupt.clear()
-            session(text)
+            task(text)
             continue
-        if args.no_loop:
-            interrupt.wait(1)
+        if args.no_loop or not status[switch]:
+            nap(1)
             continue
         if nap(4.0):
             continue
         session("open youtube")
         if nap(3.0):
             continue
-        set_state("error", error="OpenRouter request failed")
-        broadcast({"type": "error", "message": "OpenRouter request failed"})
+        set_state("error", error="Provider request failed")
+        broadcast({"type": "error", "message": "Provider request failed"})
         if nap(3.0):
             pass
         set_state("idle", error="")

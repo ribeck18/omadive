@@ -8,13 +8,29 @@ One manifest, three kinds:
 | kind | entry | what it is |
 |---|---|---|
 | `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor, the reply card (`ReplyCard.qml`) and the floating pill (`Pill.qml`) |
-| `bar-widget` | `BarWidget.qml` | status glyph and popup (transcript, reply, wake-word and always-listening switches, Stop, Start) |
+| `bar-widget` | `BarWidget.qml` | status glyph and popup (provider, stream health, transcript, reply, listening switch, Stop, Start) |
 | `overlay` | `CommandBar.qml` | typed command bar |
 
 The service subscribes once (`{"v":1,"cmd":"subscribe"}`) and parses the pushed
 NDJSON events; nothing polls a running daemon. While the daemon is down it
 reconnects with backoff (0.5 s doubling to 8 s). `OMADIVE_SOCKET` overrides the
 socket path (default `$XDG_RUNTIME_DIR/omadive/control.sock`).
+
+Omadive listens continuously by default. A microphone icon means it's ready
+for speech. Click **Stop** or right-click the glyph to cancel the current task
+and pause listening. A crossed microphone shows the pause. You can still
+**Type a command**. Switch **Listen continuously** back on to resume.
+
+When the plugin is linked to a checkout, **Start** uses the newer executable
+from `bin/omadive` or `omadive` in that checkout. Packaged plugins and
+checkouts without a build use `omadive` from the shell's PATH.
+
+Continuous listening shares microphone audio with OpenAI, which also
+receives screenshots with action requests. A dot marks a connected provider session,
+including a typed request while listening is paused. The tooltip and popup
+show its recent frame rate. A still screen can drop to 0 FPS while the
+session is connected. If a command fails, the popup shows the daemon's
+reason for eight seconds or until the next command.
 
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`
@@ -57,9 +73,10 @@ Drive mode starts with the first `cursor` event while the state is `thinking`
 or `acting`. The companion turns into its pointer, whose click point is exactly
 the event's `x`,`y` (global logical layout coordinates; each monitor subtracts
 its own origin, and only the monitor holding the point draws it). It glides
-there over `ms` with ease-out. An `action` with `x`,`y` adds a ripple and
+there over `ms`, speeding up and slowing down smoothly. An `action` with `x`,`y` adds a ripple and
 squashes the pointer; other actions pulse it. When the state returns to `idle`
-or `error` the pointer flies home in 400 ms and becomes the companion again.
+or `error` the pointer flies home and becomes the companion again. After a request without a
+reply it first waits 1.5 s in case another one follows.
 Per-frame work only runs while the pointer moves or a ripple fades; each window
 is a small box at rest and full screen only during a flight.
 
@@ -114,15 +131,17 @@ behind until the next `omadive plugin install`.
 ## Developing without the daemon
 
 ```bash
+python3 tools/test-stream.py                  # offscreen live controls and status checks
 python3 tools/fake-daemon.py                 # prints OMADIVE_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
+python3 tools/fake-daemon.py --provider openai --no-loop  # test Listen continuously and Stop
 python3 tools/fake-daemon.py --hearing --character raindrop --palette ember --pill-position top-left
 python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout
 omarchy plugin validate .
 omarchy agent look plugin . --set forceState=listening forceLevel=0.7
 ```
 
-`forceState` (`idle`, `listening`, `transcribing`, `thinking`, `acting`,
+`forceState` (`idle`, `paused`, `connecting`, `listening`, `transcribing`, `thinking`, `acting`,
 `error`, `offline`) and `forceLevel` are preview hooks on the bar widget. The
 look tool can't draw the popup, glow, pill, reply card or command bar (they need
 layer shell); see them with the fake daemon running and the plugin enabled.

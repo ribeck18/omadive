@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/jpeg"
 	"io"
 	"math/bits"
 	"os/exec"
@@ -43,7 +42,8 @@ type Timing struct {
 // Shot is a captured, downscaled screenshot.
 type Shot struct {
 	JPEG          []byte
-	Width, Height int // image pixels sent to the model
+	Pixels        *image.RGBA // raw pixels in place of JPEG, only set by Snapshot. Read-only.
+	Width, Height int         // image pixels sent to the model
 	Monitor       hypr.Monitor
 	Hash          uint64    // perceptual dHash for change detection
 	Thumb         []byte    // ThumbW x ThumbH grayscale, for fine change detection (see Changed)
@@ -70,6 +70,14 @@ func (s *Shot) ToGlobal(px, py float64) (x, y float64) {
 	lw, lh := s.Monitor.LogicalSize()
 	return float64(s.Monitor.X) + px*lw/float64(s.Width),
 		float64(s.Monitor.Y) + py*lh/float64(s.Height)
+}
+
+// ToGlobalNorm maps the 0..1000 grid used by streaming tools to Hyprland
+// coordinates. Keep even the right and bottom edges on the captured output.
+func (s *Shot) ToGlobalNorm(nx, ny float64) (x, y float64) {
+	lw, lh := s.Monitor.LogicalSize()
+	return float64(s.Monitor.X) + max(0, min(nx/1000*lw, lw-1)),
+		float64(s.Monitor.Y) + max(0, min(ny/1000*lh, lh-1))
 }
 
 // FromGlobal maps global logical coordinates to image pixels.
@@ -118,6 +126,16 @@ func putBuf(b []byte) { bufPool.Put(&b) }
 
 // Capture grabs the monitor and returns a downscaled JPEG.
 func Capture(ctx context.Context, mon hypr.Monitor, opt Options) (*Shot, error) {
+	f, err := grabGrim(ctx, mon, opt)
+	if err != nil {
+		return nil, err
+	}
+	defer f.release()
+	return f.encode(opt.norm().Quality)
+}
+
+// The stream only encodes frames that pass the change and rate gates.
+func grabGrim(ctx context.Context, mon hypr.Monitor, opt Options) (*rawFrame, error) {
 	opt = opt.norm()
 	t0 := time.Now()
 	cmd := exec.CommandContext(ctx, "grim", "-o", mon.Name, "-t", "ppm", "-")
@@ -130,7 +148,7 @@ func Capture(ctx context.Context, mon hypr.Monitor, opt Options) (*Shot, error) 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("screen: start grim: %w", err)
 	}
-	fail := func(err error) (*Shot, error) {
+	fail := func(err error) (*rawFrame, error) {
 		cmd.Process.Kill()
 		cmd.Wait()
 		if s := bytes.TrimSpace(stderr.Bytes()); len(s) > 0 {
@@ -151,7 +169,7 @@ func Capture(ctx context.Context, mon hypr.Monitor, opt Options) (*Shot, error) 
 	ow, oh := TargetSize(w, h, opt)
 	src := getBuf(w * h * 3)
 	defer putBuf(src)
-	dst := image.NewRGBA(image.Rect(0, 0, ow, oh))
+	dst := frameImage(ow, oh)
 
 	// Pipelined: read row chunks, scale completed output rows concurrently.
 	nw := runtime.GOMAXPROCS(0)
@@ -216,20 +234,10 @@ func Capture(ctx context.Context, mon hypr.Monitor, opt Options) (*Shot, error) 
 		return nil, fmt.Errorf("screen: grim: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
 	}
 
-	tEnc := time.Now()
-	var out bytes.Buffer
-	out.Grow(ow * oh / 6)
-	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: opt.Quality}); err != nil {
-		return nil, err
-	}
-	hash := DHash(dst)
-	thumb := Thumbnail(dst)
-	tm.Encode = time.Since(tEnc)
-	tm.Total = time.Since(t0)
-	return &Shot{
-		JPEG: out.Bytes(), Width: ow, Height: oh, Monitor: mon,
-		Hash: hash, Thumb: thumb, StartedAt: t0, TakenAt: time.Now(), Timing: tm,
-	}, nil
+	return &rawFrame{img: dst, Shot: Shot{
+		Width: ow, Height: oh, Monitor: mon, StartedAt: t0,
+		TakenAt: time.Now(), Timing: tm,
+	}}, nil
 }
 
 // readPPMHeader parses a P6 header and leaves r at the first pixel byte.

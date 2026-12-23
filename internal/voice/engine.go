@@ -1,7 +1,6 @@
 // Package voice implements Omadive's ears: a warm microphone (pw-record),
-// speech recognition (local NVIDIA Parakeet TDT on CPU via sherpa-onnx or
-// cloud streaming via Deepgram), a tiny streaming keyword spotter for the wake
-// word, and Silero VAD for speech detection and segmentation.
+// direct PCM streaming or speech recognition (Parakeet or Deepgram), and
+// Silero VAD for local segmentation.
 package voice
 
 import (
@@ -25,19 +24,14 @@ import (
 const (
 	sampleRate   = 16000
 	chunkSamples = 800 // 50 ms -> 20 Hz level events
+	liveSamples  = 400 // 25 ms -> 800 bytes of PCM16
 	ringSeconds  = 30
 
-	pttPreRoll      = 250 * time.Millisecond
-	wakePreRoll     = 1000 * time.Millisecond
-	wakeSilence     = 500 * time.Millisecond
-	wakeMaxCapture  = 12 * time.Second
-	wakeNoSpeech    = 3 * time.Second
-	wakeDebounce    = 1500 * time.Millisecond
 	minTranscribeMs = 120
 
 	ambientSilence   = 500 * time.Millisecond // end of an always-on phrase
 	ambientMaxSpeech = 15 * time.Second
-	ambientMinSpeech = 350 * time.Millisecond
+	ambientMinSpeech = 150 * time.Millisecond
 	ambientQuiet     = 1200 * time.Millisecond // speech flag clears after this without a phrase
 	ambientLead      = 600 * time.Millisecond  // Silero flags speech this long after it starts
 
@@ -49,31 +43,18 @@ const (
 type EventType int
 
 const (
-	WakeDetected EventType = iota + 1
-	UtteranceStart
-	Utterance
-	Level
+	Level EventType = iota + 1
 	Error
-	// Hearing: always-on speech started (Value 1) or ended without a phrase (Value 0).
+	// Hearing signals the start of speech (1), or a discarded phrase (0).
 	Hearing
-	// Heard: an always-on phrase, transcribed. Value is 1 when it began with
-	// the wake word (already stripped from Text): the user addressed Omadive.
+	// Heard carries the final transcript of one complete phrase.
 	Heard
-	// Partial: a live transcript of what is being said right now (push-to-talk,
-	// a wake-word command, or an always-on phrase). Each one replaces the
-	// last; the final text follows as Utterance, Heard or EndPTT's result.
-	// For always-on phrases Value is 1 when they began with the wake word.
+	// Partial replaces the previous live transcript of the same phrase.
 	Partial
 )
 
 func (t EventType) String() string {
 	switch t {
-	case WakeDetected:
-		return "WakeDetected"
-	case UtteranceStart:
-		return "UtteranceStart"
-	case Utterance:
-		return "Utterance"
 	case Level:
 		return "Level"
 	case Error:
@@ -97,12 +78,11 @@ type Event struct {
 
 type Config struct {
 	ModelsDir        string
-	WakeWord         string // "omadive"
-	WakeEnabled      bool
-	AlwaysOn         bool // transcribe every phrase (the daemon decides what is a command)
+	AlwaysOn         bool // enable phrase transcription on startup
 	Threads          int  // ASR threads (default 4)
 	Device           string
-	STTProvider      string   // "local" (default) | "deepgram"
+	NoLocalASR       bool   // direct PCM, no local models
+	STTProvider      string // "local" (default) | "deepgram"
 	DeepgramAPIKey   string
 	DeepgramModel    string   // default "nova-3"
 	DeepgramLanguage string   // default "en"
@@ -110,40 +90,32 @@ type Config struct {
 	DeepgramURL      string   // optional override (tests or proxy)
 }
 
-// Engine owns the microphone, models and wake loop. All methods are safe for
+// Engine owns the microphone and speech models. All methods are safe for
 // concurrent use.
 type Engine struct {
 	cfg   Config
 	paths modelPaths
 
-	asrMu sync.Mutex
-	asr   *sherpa.OfflineRecognizer
+	asrMu    sync.Mutex
+	asr      *sherpa.OfflineRecognizer
+	partLast partialResult // published under asrMu before the next decode
 
 	useDeepgram  bool
 	dgCfg        deepgramConfig
 	streamCtx    context.Context
 	streamCancel context.CancelFunc
-	pttStreamMu  sync.Mutex
-	pttStream    *deepgramStream
-
-	kws     *sherpa.KeywordSpotter
-	kwsLine string
-	vad     *sherpa.VoiceActivityDetector // used only by the processor goroutine
-
-	ambVAD *sherpa.VoiceActivityDetector // always-on phrase segmentation (processor goroutine)
-
-	gateMu  sync.Mutex
-	gateVAD *sherpa.VoiceActivityDetector // PTT: skip audio that holds no speech
+	ambVAD       *sherpa.VoiceActivityDetector // always-on phrase segmentation (processor goroutine)
 
 	ring   *ring
 	events chan Event
 
-	wakeEnabled atomic.Bool
-	alwaysOn    atomic.Bool
-	pttActive   atomic.Bool
-	pttMark     atomic.Int64
-	capturing   atomic.Bool // wake capture in progress
-	started     atomic.Bool
+	tapMu sync.Mutex // serializes live capture with tap replacement
+	tap   func([]byte)
+
+	enabledAt atomic.Int64 // oldest sample eligible for transcription, -1 when muted
+	lifecycle sync.Mutex
+	stopMic   context.CancelFunc
+	workers   sync.WaitGroup
 
 	// LoadTime is how long New spent loading models.
 	LoadTime time.Duration
@@ -156,7 +128,6 @@ type Engine struct {
 	partGen      atomic.Uint64
 	partMu       sync.Mutex
 	partJob      *partialJob
-	partLast     partialResult
 	partSig      chan struct{}
 	partStop     chan struct{}
 	emitMu       sync.Mutex
@@ -164,18 +135,9 @@ type Engine struct {
 	partLastGen  uint64
 }
 
-type partialMode int
-
-const (
-	partialPTT partialMode = iota
-	partialWake
-	partialAmbient
-)
-
 type partialJob struct {
 	from, to int64
 	gen      uint64
-	mode     partialMode
 }
 
 type partialResult struct {
@@ -184,33 +146,30 @@ type partialResult struct {
 	gen uint64
 }
 
-// New loads all models (slow; do it once).
+// New loads the models required by the selected speech backend.
 func New(cfg Config) (*Engine, error) {
 	if cfg.Threads <= 0 {
 		cfg.Threads = 4
-	}
-	if cfg.WakeWord == "" {
-		cfg.WakeWord = "omadive"
 	}
 	if cfg.ModelsDir == "" {
 		home, _ := os.UserHomeDir()
 		cfg.ModelsDir = filepath.Join(home, ".local/share/omadive/models")
 	}
 	provider := strings.ToLower(strings.TrimSpace(cfg.STTProvider))
-	if provider == "" {
+	switch {
+	case cfg.NoLocalASR:
+		provider = ""
+	case provider == "" || provider == "local":
 		provider = "local"
-	}
-	switch provider {
-	case "local":
 		if !ModelsPresent(cfg.ModelsDir) {
 			return nil, fmt.Errorf("voice models missing in %s (run EnsureModels)", cfg.ModelsDir)
 		}
-	case "deepgram":
+	case provider == "deepgram":
 		if strings.TrimSpace(cfg.DeepgramAPIKey) == "" {
 			return nil, errors.New("deepgram STT selected but no API key set (set DEEPGRAM_API_KEY or deepgram_api_key)")
 		}
 		if !CoreModelsPresent(cfg.ModelsDir) {
-			return nil, fmt.Errorf("core voice models (VAD/KWS) missing in %s (run EnsureCoreModels)", cfg.ModelsDir)
+			return nil, fmt.Errorf("Silero VAD missing in %s (run EnsureCoreModels)", cfg.ModelsDir)
 		}
 	default:
 		return nil, fmt.Errorf("unknown stt_provider %q (want local or deepgram)", cfg.STTProvider)
@@ -222,16 +181,22 @@ func New(cfg Config) (*Engine, error) {
 	e := &Engine{
 		cfg:          cfg,
 		paths:        pathsFor(cfg.ModelsDir),
-		ring:         newRing(ringSeconds * sampleRate),
 		events:       make(chan Event, 256),
 		partSig:      make(chan struct{}, 1),
 		partStop:     make(chan struct{}),
 		streamCtx:    sctx,
 		streamCancel: scancel,
 	}
-	e.wakeEnabled.Store(cfg.WakeEnabled)
-	e.alwaysOn.Store(cfg.AlwaysOn)
+	if !cfg.AlwaysOn {
+		e.enabledAt.Store(-1)
+	}
+	e.proc = newProcessor(e)
+	if cfg.NoLocalASR {
+		e.LoadTime = time.Since(t0)
+		return e, nil
+	}
 
+	e.ring = newRing(ringSeconds * sampleRate)
 	if provider == "deepgram" {
 		model := strings.TrimSpace(cfg.DeepgramModel)
 		if model == "" {
@@ -252,34 +217,17 @@ func New(cfg Config) (*Engine, error) {
 	} else {
 		e.asr = newASR(e.paths.ASRDir, cfg.Threads)
 		if e.asr == nil {
-			scancel()
+			e.Close()
 			return nil, errors.New("failed to load Parakeet model")
 		}
 	}
-	spotter, line, err := newKWS(e.paths.KWSDir, cfg.WakeWord)
-	if err != nil {
-		scancel()
-		return nil, err
-	}
-	e.kws, e.kwsLine = spotter, line
-	e.vad = newVAD(e.paths.VAD)
-	if e.vad == nil {
-		scancel()
-		return nil, errors.New("failed to load Silero VAD")
-	}
 	e.ambVAD = newAmbientVAD(e.paths.VAD)
 	if e.ambVAD == nil {
-		scancel()
+		e.Close()
 		return nil, errors.New("failed to load Silero VAD (always-on)")
 	}
-	e.gateVAD = newGateVAD(e.paths.VAD)
-	if e.gateVAD == nil {
-		scancel()
-		return nil, errors.New("failed to load Silero VAD (gate)")
-	}
-	e.proc = newProcessor(e)
 	if !e.useDeepgram {
-		go e.partialLoop()
+		e.workers.Go(e.partialLoop)
 	}
 	e.LoadTime = time.Since(t0)
 	return e, nil
@@ -288,6 +236,9 @@ func New(cfg Config) (*Engine, error) {
 // Provider describes the active speech-to-text backend (e.g. "local (parakeet)"
 // or "deepgram (nova-3)").
 func (e *Engine) Provider() string {
+	if e.cfg.NoLocalASR {
+		return "direct (PCM)"
+	}
 	if e.useDeepgram {
 		return "deepgram (" + e.dgCfg.Model + ")"
 	}
@@ -304,9 +255,9 @@ func (e *Engine) newUtterance() {
 
 // requestPartial asks the partial worker to transcribe [from, to). Only the
 // newest request is kept; the worker never queues up behind the speaker.
-func (e *Engine) requestPartial(from, to int64, mode partialMode) {
+func (e *Engine) requestPartial(from, to int64) {
 	e.partMu.Lock()
-	e.partJob = &partialJob{from: from, to: to, gen: e.partGen.Load(), mode: mode}
+	e.partJob = &partialJob{from: from, to: to, gen: e.partGen.Load()}
 	e.partMu.Unlock()
 	select {
 	case e.partSig <- struct{}{}:
@@ -314,57 +265,46 @@ func (e *Engine) requestPartial(from, to int64, mode partialMode) {
 	}
 }
 
-// lastPartial returns the raw text of the newest partial of the current
-// utterance when it covers audio up to at least pos.
-func (e *Engine) lastPartial(pos int64) (string, bool) {
+// finishLocal drops queued partials and reuses a decode already in progress
+// when it covers the end of speech. Starting a second decode on this same
+// recognizer would have to wait for the first to finish anyway.
+func (e *Engine) finishLocal(from, to int64) (string, error) {
 	e.partMu.Lock()
-	defer e.partMu.Unlock()
+	e.partJob = nil
+	e.partMu.Unlock()
+	e.asrMu.Lock()
+	defer e.asrMu.Unlock()
 	p := e.partLast
-	if p.gen != e.partGen.Load() || p.to < pos || p.raw == "" {
-		return "", false
+	gen := e.partGen.Load()
+	e.newUtterance()
+	if p.gen == gen && p.to >= to-samplesOf(ambientSilence-150*time.Millisecond) && p.raw != "" {
+		return p.raw, nil
 	}
-	return p.raw, true
+	return e.decodeLocal(e.ring.Slice(from, to))
 }
 
-func (e *Engine) emitPartial(raw string, gen uint64, mode partialMode) {
-	text, addressed := raw, 0.0
-	switch mode {
-	case partialWake:
-		// Same check as the final transcript: if ASR doesn't hear the
-		// wake word, the keyword spotter misfired and nothing is acted on.
-		if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
-			text = out
-		} else {
-			text = ""
-		}
-	case partialAmbient:
-		if out, ok := StripWakeStrict(raw, e.cfg.WakeWord); ok {
-			text, addressed = out, 1
-		}
-	}
-	text = strings.TrimSpace(text)
-	// A one-word partial is never actionable yet (and local Parakeet can make up
-	// a word on near-silence): wait for at least two words.
-	if len(strings.Fields(text)) < 2 {
+func (e *Engine) emitPartial(raw string, gen uint64) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
 		return
 	}
 	e.emitMu.Lock()
 	defer e.emitMu.Unlock()
-	if gen != e.partGen.Load() {
+	if gen != e.partGen.Load() || !e.AlwaysOn() {
 		return
 	}
 	if text == e.partLastText && gen == e.partLastGen {
 		return
 	}
 	e.partLastText, e.partLastGen = text, gen
-	e.emit(Event{Type: Partial, Text: text, Value: addressed})
+	e.emit(Event{Type: Partial, Text: text})
 }
 
-func (e *Engine) startDeepgramStream(from, pos int64, mode partialMode) *deepgramStream {
+func (e *Engine) startDeepgramStream(from, pos int64) *deepgramStream {
 	gen := e.partGen.Load()
 	preRoll := e.ring.Slice(from, pos)
 	return newDeepgramStream(e.streamCtx, e.dgCfg, preRoll, pos, func(raw string) {
-		e.emitPartial(raw, gen, mode)
+		e.emitPartial(raw, gen)
 	})
 }
 
@@ -379,17 +319,22 @@ func (e *Engine) partialLoop() {
 		job := e.partJob
 		e.partJob = nil
 		e.partMu.Unlock()
-		if job == nil || job.gen != e.partGen.Load() {
+		if job == nil {
 			continue
 		}
-		raw, err := e.Transcribe(e.ring.Slice(job.from, job.to))
-		if err != nil {
+		e.asrMu.Lock()
+		if job.gen != e.partGen.Load() {
+			e.asrMu.Unlock()
 			continue
 		}
-		e.partMu.Lock()
-		e.partLast = partialResult{raw: raw, to: job.to, gen: job.gen}
-		e.partMu.Unlock()
-		e.emitPartial(raw, job.gen, job.mode)
+		raw, err := e.decodeLocal(e.ring.Slice(job.from, job.to))
+		if err == nil {
+			e.partLast = partialResult{raw: raw, to: job.to, gen: job.gen}
+		}
+		e.asrMu.Unlock()
+		if err == nil {
+			e.emitPartial(raw, job.gen)
+		}
 	}
 }
 
@@ -409,22 +354,6 @@ func newASR(dir string, threads int) *sherpa.OfflineRecognizer {
 	return sherpa.NewOfflineRecognizer(&c)
 }
 
-func newVAD(model string) *sherpa.VoiceActivityDetector {
-	c := sherpa.VadModelConfig{}
-	c.SileroVad = sherpa.SileroVadModelConfig{
-		Model:              model,
-		Threshold:          0.5,
-		MinSilenceDuration: float32(wakeSilence) / float32(time.Second),
-		MinSpeechDuration:  0.15,
-		WindowSize:         512,
-		MaxSpeechDuration:  float32(wakeMaxCapture) / float32(time.Second),
-	}
-	c.SampleRate = sampleRate
-	c.NumThreads = 1
-	c.Provider = "cpu"
-	return sherpa.NewVoiceActivityDetector(&c, 30)
-}
-
 func newAmbientVAD(model string) *sherpa.VoiceActivityDetector {
 	c := sherpa.VadModelConfig{}
 	c.SileroVad = sherpa.SileroVadModelConfig{
@@ -441,69 +370,32 @@ func newAmbientVAD(model string) *sherpa.VoiceActivityDetector {
 	return sherpa.NewVoiceActivityDetector(&c, 30)
 }
 
-func newGateVAD(model string) *sherpa.VoiceActivityDetector {
-	c := sherpa.VadModelConfig{}
-	c.SileroVad = sherpa.SileroVadModelConfig{
-		Model: model, Threshold: 0.4, MinSilenceDuration: 0.2, MinSpeechDuration: 0.12,
-		WindowSize: 512, MaxSpeechDuration: 60,
-	}
-	c.SampleRate = sampleRate
-	c.NumThreads = 1
-	c.Provider = "cpu"
-	return sherpa.NewVoiceActivityDetector(&c, 60)
-}
-
-// hasSpeech reports whether Silero finds any speech in samples. Parakeet
-// hallucinates words ("Yeah.") on silence, so PTT audio is gated with this.
-func (e *Engine) hasSpeech(samples []float32) bool {
-	e.gateMu.Lock()
-	defer e.gateMu.Unlock()
-	if e.gateVAD == nil {
-		return true
-	}
-	v := e.gateVAD
-	v.Reset()
-	for i := 0; i < len(samples); i += 512 {
-		j := min(i+512, len(samples))
-		if j-i < 512 {
-			break
-		}
-		v.AcceptWaveform(samples[i:j])
-	}
-	v.Flush()
-	found := !v.IsEmpty()
-	v.Clear()
-	return found
-}
-
 // Close releases native resources. The engine must not be used afterwards.
 func (e *Engine) Close() {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
 	select {
 	case <-e.partStop:
+		return
 	default:
 		close(e.partStop)
+	}
+	if e.stopMic != nil {
+		e.stopMic()
 	}
 	if e.streamCancel != nil {
 		e.streamCancel()
 	}
-	e.pttStreamMu.Lock()
-	if e.pttStream != nil {
-		e.pttStream.Cancel()
-		e.pttStream = nil
-	}
-	e.pttStreamMu.Unlock()
+	e.workers.Wait()
+	e.AudioTap(nil)
 	e.asrMu.Lock()
 	defer e.asrMu.Unlock()
 	if e.proc != nil {
-		e.proc.close()
+		e.proc.cancelAmbStream()
 	}
 	if e.ambVAD != nil {
 		sherpa.DeleteVoiceActivityDetector(e.ambVAD)
 		e.ambVAD = nil
-	}
-	if e.gateVAD != nil {
-		sherpa.DeleteVoiceActivityDetector(e.gateVAD)
-		e.gateVAD = nil
 	}
 	if e.asr != nil {
 		sherpa.DeleteOfflineRecognizer(e.asr)
@@ -529,85 +421,35 @@ func (e *Engine) emit(ev Event) {
 	}
 }
 
-// SetWake enables or disables the wake-word loop.
-func (e *Engine) SetWake(enabled bool) {
-	e.wakeEnabled.Store(enabled)
-	e.proc.requestReset()
-}
-
 // SetAlwaysOn enables or disables always-on listening.
 func (e *Engine) SetAlwaysOn(enabled bool) {
-	e.alwaysOn.Store(enabled)
-	e.proc.requestReset()
+	e.tapMu.Lock()
+	defer e.tapMu.Unlock()
+	if enabled == e.AlwaysOn() {
+		return
+	}
+	// Publish the new state and its sample boundary together. Old chunks
+	// can still be queued while a recognizer finishes the previous phrase.
+	if !enabled {
+		e.enabledAt.Store(-1)
+		e.newUtterance()
+		return
+	}
+	var pos int64
+	if e.ring != nil {
+		pos = e.ring.Pos()
+	}
+	e.enabledAt.Store(pos)
 }
 
 // AlwaysOn reports whether always-on listening is enabled.
-func (e *Engine) AlwaysOn() bool { return e.alwaysOn.Load() }
-
-// BeginPTT marks the start of a push-to-talk recording (with pre-roll).
-func (e *Engine) BeginPTT() {
-	pos := e.ring.Pos()
-	mark := pos - int64(pttPreRoll*sampleRate/time.Second)
-	if mark < 0 {
-		mark = 0
-	}
-	e.newUtterance()
-	e.pttMark.Store(mark)
-	if e.useDeepgram {
-		st := e.startDeepgramStream(mark, pos, partialPTT)
-		e.pttStreamMu.Lock()
-		if e.pttStream != nil {
-			e.pttStream.Cancel()
-		}
-		e.pttStream = st
-		e.pttStreamMu.Unlock()
-	}
-	e.pttActive.Store(true)
-}
-
-// CancelPTT drops a push-to-talk recording.
-func (e *Engine) CancelPTT() {
-	e.newUtterance()
-	e.pttActive.Store(false)
-	e.pttStreamMu.Lock()
-	if e.pttStream != nil {
-		e.pttStream.Cancel()
-		e.pttStream = nil
-	}
-	e.pttStreamMu.Unlock()
-	e.proc.requestReset()
-}
-
-// EndPTT transcribes everything since BeginPTT and returns the trimmed text.
-func (e *Engine) EndPTT() (string, error) {
-	if !e.pttActive.Swap(false) {
-		return "", nil
-	}
-	endPos := e.ring.Pos()
-	samples := e.ring.Slice(e.pttMark.Load(), endPos)
-	e.pttStreamMu.Lock()
-	st := e.pttStream
-	e.pttStream = nil
-	e.pttStreamMu.Unlock()
-	e.newUtterance()
-	e.proc.requestReset()
-	if !e.hasSpeech(samples) {
-		if st != nil {
-			st.Cancel()
-		}
-		return "", nil
-	}
-	if st != nil {
-		st.SendFromRing(e.ring, endPos)
-		ctx, cancel := context.WithTimeout(e.streamCtx, deepgramDialTimeout+deepgramFinishTimeout)
-		defer cancel()
-		return st.Finish(ctx)
-	}
-	return e.Transcribe(samples)
-}
+func (e *Engine) AlwaysOn() bool { return e.enabledAt.Load() >= 0 }
 
 // Transcribe runs speech recognition on 16 kHz mono samples.
 func (e *Engine) Transcribe(samples []float32) (string, error) {
+	if e.cfg.NoLocalASR {
+		return "", errors.New("transcription is disabled for direct audio")
+	}
 	if len(samples)*1000/sampleRate < minTranscribeMs {
 		return "", nil
 	}
@@ -617,11 +459,16 @@ func (e *Engine) Transcribe(samples []float32) (string, error) {
 		defer cancel()
 		return st.Finish(ctx)
 	}
+	e.asrMu.Lock()
+	defer e.asrMu.Unlock()
+	return e.decodeLocal(samples)
+}
+
+// decodeLocal runs under asrMu.
+func (e *Engine) decodeLocal(samples []float32) (string, error) {
 	// Parakeet is happier with a little silence padding at the end.
 	padded := make([]float32, len(samples)+sampleRate/4)
 	copy(padded, samples)
-	e.asrMu.Lock()
-	defer e.asrMu.Unlock()
 	if e.asr == nil {
 		return "", errors.New("engine closed")
 	}
@@ -632,28 +479,59 @@ func (e *Engine) Transcribe(samples []float32) (string, error) {
 	return strings.TrimSpace(st.GetResult().Text), nil
 }
 
-// Start launches the long-lived pw-record process and the wake loop. It
+// Start launches the long-lived pw-record process and the audio processor. It
 // returns once they are running; they stop when ctx is cancelled.
 func (e *Engine) Start(ctx context.Context) error {
-	if !e.started.CompareAndSwap(false, true) {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	select {
+	case <-e.partStop:
+		return errors.New("voice engine closed")
+	default:
+	}
+	if e.stopMic != nil {
 		return errors.New("voice engine already started")
 	}
 	if _, err := exec.LookPath("pw-record"); err != nil {
-		e.started.Store(false)
 		return fmt.Errorf("pw-record not found: %w", err)
 	}
-	chunks := make(chan audioChunk, 400) // 20 s of slack
-	go e.proc.run(ctx, chunks)
-	go e.captureLoop(ctx, chunks)
+	ctx, e.stopMic = context.WithCancel(ctx)
+	backlog := 400 // allow 20 s for local transcription
+	if e.cfg.NoLocalASR {
+		backlog = 10 // only levels are queued, PCM goes directly to the tap
+	}
+	chunks := make(chan audioChunk, backlog)
+	e.workers.Go(func() { e.proc.run(ctx, chunks) })
+	e.workers.Go(func() { e.captureLoop(ctx, chunks) })
 	return nil
 }
 
-// Feed pushes samples through the same path the microphone uses (ring
-// buffer, level, wake loop). Exposed for offline tests; call from one goroutine
-// after starting the processor with startOffline.
-func (e *Engine) feed(chunk []float32) {
+// AudioTap replaces the live 16 kHz mono PCM16LE consumer. Each slice is
+// owned by fn. It runs on the microphone thread and must only enqueue audio
+// without blocking or calling back into Engine. Passing nil detaches it and
+// waits for any in-progress callback to return.
+func (e *Engine) AudioTap(fn func(pcm16k []byte)) {
+	e.tapMu.Lock()
+	defer e.tapMu.Unlock()
+	e.tap = fn
+}
+
+func (e *Engine) record(chunk []float32) int64 {
+	e.tapMu.Lock()
+	defer e.tapMu.Unlock()
+	if e.tap != nil {
+		e.tap(float32ToPCM16(chunk))
+	}
+	if e.ring == nil {
+		return 0 // direct audio has no local transcription buffer
+	}
 	e.ring.Write(chunk)
-	e.proc.handle(chunk, e.ring.Pos())
+	return e.ring.Pos()
+}
+
+// feed runs the microphone path synchronously in offline tests.
+func (e *Engine) feed(chunk []float32) {
+	e.proc.handle(chunk, e.record(chunk))
 }
 
 func (e *Engine) captureLoop(ctx context.Context, out chan<- audioChunk) {
@@ -680,7 +558,11 @@ func (e *Engine) captureLoop(ctx context.Context, out chan<- audioChunk) {
 }
 
 func (e *Engine) runRecord(ctx context.Context, out chan<- audioChunk) error {
-	args := []string{"--raw", "--rate", "16000", "--channels", "1", "--format", "f32", "--latency", "50ms"}
+	n := chunkSamples
+	if e.cfg.NoLocalASR {
+		n = liveSamples
+	}
+	args := []string{"--raw", "--rate", "16000", "--channels", "1", "--format", "f32", "--latency", ms(int64(n)).String()}
 	if e.cfg.Device != "" {
 		args = append(args, "--target", e.cfg.Device)
 	}
@@ -695,12 +577,12 @@ func (e *Engine) runRecord(ctx context.Context, out chan<- audioChunk) error {
 		return err
 	}
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-	buf := make([]byte, chunkSamples*4)
+	buf := make([]byte, n*4)
 	for {
 		if _, err := io.ReadFull(stdout, buf); err != nil {
 			return err
 		}
-		chunk := make([]float32, chunkSamples)
+		chunk := make([]float32, n)
 		for i := range chunk {
 			v := math.Float32frombits(binary.LittleEndian.Uint32(buf[i*4:]))
 			if v != v || v > 4 || v < -4 { // NaN / garbage guard
@@ -708,12 +590,11 @@ func (e *Engine) runRecord(ctx context.Context, out chan<- audioChunk) error {
 			}
 			chunk[i] = v
 		}
-		// Ring is written here, immediately, so PTT never loses audio even if
-		// the processor is busy transcribing.
-		e.ring.Write(chunk)
+		// Keep recording even when the processor is busy transcribing.
+		end := e.record(chunk)
 		select {
-		case out <- audioChunk{chunk, e.ring.Pos()}:
-		default: // processor far behind: drop wake audio, never block the mic
+		case out <- audioChunk{chunk, end}:
+		default: // processor far behind: drop a chunk, never block the mic
 		}
 	}
 }

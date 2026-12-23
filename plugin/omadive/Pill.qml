@@ -134,7 +134,11 @@ Item {
   property real _toX: 0
   property real _toY: 0
   property real _flightMs: 1
-  property double _flightT0: 0
+  property real _startVX: 0        // starting speed, in px per flight
+  property real _startVY: 0
+  property real _flown: 0          // ms of the flight shown so far
+  property real _velX: 0           // px per ms, carried into the next flight
+  property real _velY: 0
   property double _lastMove: 0
   property double _lastFrame: 0
   property var _ringList: []
@@ -145,14 +149,19 @@ Item {
     _toX = x
     _toY = y
     var d = Style.duration(ms)
+    if (!flying) { _velX = 0; _velY = 0 }
     if (d <= 0) {
       orbX = x
       orbY = y
+      _velX = 0
+      _velY = 0
       flying = false
       _lastMove = Date.now()
     } else {
       _flightMs = d
-      _flightT0 = Date.now()
+      _flown = 0
+      _startVX = _velX * d
+      _startVY = _velY * d
       flying = true
     }
     wake()
@@ -165,17 +174,40 @@ Item {
     }
   }
 
+  // Minimum-jerk motion: speeds up and slows down like a hand, and keeps its
+  // speed `v` when a flight is redirected partway. Offset from the start for
+  // progress t, distance d.
+  function glide(t, d, v) {
+    return t * (v + t * t * ((10 * d - 6 * v) + t * ((8 * v - 15 * d) + t * (6 * d - 3 * v))))
+  }
+  function glideSpeed(t, d, v) {
+    return v + t * t * (3 * (10 * d - 6 * v) + t * (4 * (8 * v - 15 * d) + t * 5 * (6 * d - 3 * v)))
+  }
+
   function step() {
     var now = Date.now()
+    // Growing the window to the whole screen can stall a frame. Slow down for
+    // it instead of skipping part of the flight.
+    var dt = Math.min(40, Math.max(0, now - _lastFrame))
     _lastFrame = now
 
     if (flying) {
-      var t = Math.min(1, (now - _flightT0) / _flightMs)
-      var e = 1 - Math.pow(1 - t, 3)
-      orbX = _fromX + (_toX - _fromX) * e
-      orbY = _fromY + (_toY - _fromY) * e
+      _flown += dt
+      var t = Math.min(1, _flown / _flightMs)
+      if (t >= 1) {
+        orbX = _toX
+        orbY = _toY
+        _velX = 0
+        _velY = 0
+        flying = false
+      } else {
+        var dx = _toX - _fromX, dy = _toY - _fromY
+        orbX = _fromX + glide(t, dx, _startVX)
+        orbY = _fromY + glide(t, dy, _startVY)
+        _velX = glideSpeed(t, dx, _startVX) / _flightMs
+        _velY = glideSpeed(t, dy, _startVY) / _flightMs
+      }
       _lastMove = now
-      if (t >= 1) flying = false
     }
 
     // Ripples.
@@ -204,7 +236,12 @@ Item {
   FrameAnimation { running: root.ticking; onTriggered: root.step() }
 
   // ---- events --------------------------------------------------------------------
+  // Stay out for a moment in case another request follows, then head home.
+  readonly property int lingerMs: 1500
+  Timer { id: linger; interval: root.lingerMs; onTriggered: root.endDrive() }
+
   function endDrive() {
+    linger.stop()
     if (!drive) return
     drive = false
     morphIn.stop()
@@ -216,7 +253,8 @@ Item {
       orbY = homeY
       return
     }
-    flyTo(homeX, homeY, 400)
+    var far = Math.sqrt(Math.pow(homeX - orbX, 2) + Math.pow(homeY - orbY, 2))
+    flyTo(homeX, homeY, Math.min(520, 260 + 0.18 * far))
     morphOut.restart()
   }
 
@@ -227,6 +265,7 @@ Item {
 
   function onCursor(x, y, ms) {
     if (!shown || !working) return
+    linger.stop()
     morphOut.stop()
     if (!drive) {
       drive = true
@@ -238,13 +277,13 @@ Item {
 
   function onAction(op, hasPoint, x, y) {
     if (!shown) return
-    if (drive && morph > 0.5) {
-      if (hasPoint && op !== "move") {
+    if (drive) {
+      if (hasPoint && op !== "move" && op !== "scroll") {
         _ringList.push({ x: x, y: y, t0: Date.now() })
         if (_ringList.length > ringMax) _ringList.shift()
         clickAnim.restart()
         wake()
-      } else if (!hasPoint) {
+      } else if (!hasPoint || op === "scroll") {
         hop(false)
       }
     } else {
@@ -265,7 +304,9 @@ Item {
     _prevState = omadiveState
     if (omadiveState === "idle" || omadiveState === "error") {
       var wasDriving = drive
-      endDrive()
+      // The companion needs to be back before it shows a reply or an error.
+      if (drive && omadiveState === "idle" && !replyPending) linger.restart()
+      else endDrive()
       if (omadiveState === "error") {
         // Wait for the cursor to be the companion again before it frowns.
         if (wasDriving) errorDelay.restart()

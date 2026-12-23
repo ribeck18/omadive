@@ -82,12 +82,12 @@ func TestFloat32ToPCM16(t *testing.T) {
 
 func TestDeepgramStreamLivePartialsAndFinalize(t *testing.T) {
 	var (
-		gotAuth    string
-		gotModel   string
-		gotBytes   int
-		gotFin     bool
-		gotClose   bool
-		serverMu   sync.Mutex
+		gotAuth  string
+		gotModel string
+		gotBytes int
+		gotFin   bool
+		gotClose bool
+		serverMu sync.Mutex
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serverMu.Lock()
@@ -287,7 +287,7 @@ func TestNewUnknownSTTProvider(t *testing.T) {
 	}
 }
 
-func TestDeepgramEnginePTTWiring(t *testing.T) {
+func TestDeepgramEngineLiveWiring(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -335,7 +335,7 @@ func TestDeepgramEnginePTTWiring(t *testing.T) {
 
 	sctx, scancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:         Config{WakeWord: "omadive", STTProvider: "deepgram"},
+		cfg:         Config{STTProvider: "deepgram"},
 		useDeepgram: true,
 		dgCfg: deepgramConfig{
 			URL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
@@ -349,81 +349,60 @@ func TestDeepgramEnginePTTWiring(t *testing.T) {
 		events:       make(chan Event, 64),
 		partStop:     make(chan struct{}),
 	}
-	e.proc = &processor{e: e, lastWake: -1 << 40}
+	e.proc = newProcessor(e)
 	defer e.Close()
 
 	if got := e.Provider(); got != "deepgram (nova-3)" {
 		t.Fatalf("Provider() = %q", got)
 	}
 
-	// Pre-roll audio in the ring before PTT starts.
+	// Include speech buffered before VAD starts and stream each new chunk.
 	e.ring.Write(make([]float32, chunkSamples*5))
-	e.BeginPTT()
-	// Stream chunks through the processor path (as the mic goroutine does).
-	for i := 0; i < 4; i++ {
-		e.feed(make([]float32, chunkSamples))
-		time.Sleep(15 * time.Millisecond)
+	st := e.startDeepgramStream(0, e.ring.Pos())
+	defer st.Cancel()
+	for range 4 {
+		e.ring.Write(make([]float32, chunkSamples))
+		st.SendFromRing(e.ring, e.ring.Pos())
 	}
-	got, err := e.EndPTT()
+	select {
+	case ev := <-e.events:
+		if ev.Type != Partial || ev.Text != "do a git" {
+			t.Fatalf("partial before finalization = %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no live partial before finalization")
+	}
+	got, err := st.Finish(t.Context())
 	if err != nil {
-		t.Fatalf("EndPTT: %v", err)
+		t.Fatal(err)
 	}
 	if got != "Do a git pull." {
-		t.Fatalf("EndPTT = %q, want %q", got, "Do a git pull.")
+		t.Fatalf("final = %q, want %q", got, "Do a git pull.")
 	}
 
-	var partials []string
-	for {
-		select {
-		case ev := <-e.events:
-			if ev.Type == Partial {
-				partials = append(partials, ev.Text)
-			}
-		default:
-			goto done
-		}
-	}
-done:
-	if len(partials) == 0 || partials[0] != "do a git" {
-		t.Fatalf("partials = %q, want [\"do a git\"]", partials)
-	}
 }
 
-func TestEmitPartialWakeAndAmbient(t *testing.T) {
-	e := &Engine{
-		cfg:    Config{WakeWord: "omadive"},
-		events: make(chan Event, 16),
-	}
+func TestEmitPartialWithoutDelayOrAddressing(t *testing.T) {
+	e := &Engine{events: make(chan Event, 16)}
 	gen := e.partGen.Load()
-
-	// Wake mode drops partials without wake word and single-word remainders.
-	e.emitPartial("open chrome please", gen, partialWake)
-	e.emitPartial("Omadive open", gen, partialWake)
-	e.emitPartial("Omadive open chrome", gen, partialWake)
-	e.emitPartial("Omadive open chrome", gen, partialWake) // deduped
-
-	// Ambient mode sets Value=1 when addressed by wake word.
-	e.emitPartial("Omadive scroll down", gen, partialAmbient)
-	e.emitPartial("just talking here", gen, partialAmbient)
-
-	// Stale generation is ignored.
+	e.emitPartial(" ", gen)
+	e.emitPartial("Stop", gen)
+	e.emitPartial("Stop", gen)
+	e.emitPartial("Omadive scroll down", gen)
+	e.emitPartial("just talking here", gen)
 	e.newUtterance()
-	e.emitPartial("stale text ignored", gen, partialPTT)
-
-	var got []Event
-	for len(e.events) > 0 {
-		got = append(got, <-e.events)
+	e.emitPartial("stale text ignored", gen)
+	for _, want := range []string{"Stop", "Omadive scroll down", "just talking here"} {
+		select {
+		case ev := <-e.events:
+			if ev.Type != Partial || ev.Text != want || ev.Value != 0 {
+				t.Fatalf("partial = %+v, want %q", ev, want)
+			}
+		default:
+			t.Fatalf("missing %q", want)
+		}
 	}
-	if len(got) != 3 {
-		t.Fatalf("got %d events: %+v", len(got), got)
-	}
-	if got[0].Text != "open chrome" || got[0].Value != 0 {
-		t.Errorf("ev 0 = %+v", got[0])
-	}
-	if got[1].Text != "scroll down" || got[1].Value != 1 {
-		t.Errorf("ev 1 = %+v", got[1])
-	}
-	if got[2].Text != "just talking here" || got[2].Value != 0 {
-		t.Errorf("ev 2 = %+v", got[2])
+	if len(e.events) != 0 {
+		t.Fatalf("unexpected event %+v", <-e.events)
 	}
 }

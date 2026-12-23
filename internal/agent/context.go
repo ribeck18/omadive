@@ -21,12 +21,17 @@ func Cheatsheet(binds []hypr.Bind) string {
 		if b.Mouse || b.Release || strings.HasPrefix(b.Description, "Omadive") {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(b.Key), "mouse") {
+		key := strings.ToLower(b.Key)
+		if strings.HasPrefix(key, "mouse") || strings.HasPrefix(key, "switch:") {
+			continue
+		}
+		if b.Key == "" && b.Keycode == 0 {
 			continue
 		}
 		desc := strings.TrimSpace(b.Description)
 		if desc == "" {
-			continue
+			// Identify occupied chords without leaking executable arguments.
+			desc = "Reserved shortcut (no description)"
 		}
 		combo := b.Combo()
 		k := combo + "|" + desc
@@ -43,6 +48,7 @@ func Cheatsheet(binds []hypr.Bind) string {
 // OmarchyCommand is one entry of `omarchy commands --json`.
 type OmarchyCommand struct {
 	Route        string   `json:"route"`
+	Routes       []string `json:"routes"` // includes aliases and the filename route
 	Group        string   `json:"group"`
 	Summary      string   `json:"summary"`
 	Args         string   `json:"args"`
@@ -63,17 +69,21 @@ var skipGroups = map[string]bool{
 
 // Catalog holds the allowed Omarchy commands.
 type Catalog struct {
-	cmds   []OmarchyCommand
-	routes map[string]bool
+	cmds    []OmarchyCommand
+	routes  map[string]bool
+	blocked map[string]bool
 }
 
-// LoadCatalog runs `omarchy commands --json` (≈150 ms; done once at startup).
+// Include hidden commands so their names can block fallback to an allowed
+// parent. Only approved canonical routes enter the system prompt.
 func LoadCatalog(ctx context.Context) (*Catalog, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "omarchy", "commands", "--json").Output()
+	cmd := exec.CommandContext(ctx, "omarchy", "commands", "--all", "--json")
+	cmd.Env = CommandEnv()
+	out, err := cmd.Output()
 	if err != nil {
-		return &Catalog{routes: map[string]bool{}}, fmt.Errorf("omarchy commands: %w", err)
+		return &Catalog{}, fmt.Errorf("omarchy commands: %w", err)
 	}
 	return ParseCatalog(out)
 }
@@ -88,13 +98,20 @@ func ParseCatalog(b []byte) (*Catalog, error) {
 			if err == nil {
 				err = err2
 			}
-			return &Catalog{routes: map[string]bool{}}, err
+			return &Catalog{}, err
 		}
 		wrap.Commands = list
 	}
-	c := &Catalog{routes: map[string]bool{}}
+	c := &Catalog{routes: map[string]bool{}, blocked: map[string]bool{}}
 	for _, cmd := range wrap.Commands {
-		if cmd.Hidden || cmd.RequiresSudo || skipGroups[cmd.Group] || !strings.HasPrefix(cmd.Route, "omarchy ") {
+		if cmd.Hidden || cmd.RequiresSudo || skipGroups[cmd.Group] {
+			c.blocked[routeKey(cmd.Route)] = true
+			for _, alias := range cmd.Routes {
+				c.blocked[routeKey(alias)] = true
+			}
+			continue
+		}
+		if !strings.HasPrefix(cmd.Route, "omarchy ") {
 			continue
 		}
 		c.cmds = append(c.cmds, cmd)
@@ -103,6 +120,10 @@ func ParseCatalog(b []byte) (*Catalog, error) {
 	sort.Slice(c.cmds, func(i, j int) bool { return c.cmds[i].Route < c.cmds[j].Route })
 	return c, nil
 }
+
+// Omarchy's fast dispatcher joins words with hyphens to find a binary. A
+// denied subcommand must stay denied if any of those hyphens are typed.
+func routeKey(route string) string { return strings.ReplaceAll(route, "-", " ") }
 
 // Prompt renders a compact list for the system prompt.
 func (c *Catalog) Prompt() string {
@@ -148,8 +169,38 @@ func (c *Catalog) Resolve(line string) ([]string, error) {
 	if args[0] != "omarchy" {
 		args = append([]string{"omarchy"}, args...)
 	}
+	// One quoted argument containing spaces cannot name multiple words
+	// of a child executable. Never use it to authorize a denied parent.
+	end := len(args)
+	for i, arg := range args {
+		if strings.ContainsAny(arg, " \t\r\n") {
+			end = i
+			break
+		}
+	}
 	for n := len(args); n >= 2; n-- {
-		if c.routes[strings.Join(args[:n], " ")] {
+		route := strings.Join(args[:n], " ")
+		if c.blocked[routeKey(route)] {
+			break
+		}
+		if n <= end && c.routes[route] {
+			if route == "omarchy launch browser" {
+				launch, err := browserLaunchArgs(args[n:])
+				if err != nil {
+					return nil, err
+				}
+				// Classic callers may execute a catalog entry directly.
+				// Preserve valid flags, never forward a stray positional word.
+				if launch.URL != "" {
+					args = args[:n]
+					if launch.privateBrowser {
+						args = append(args, "--private")
+					} else if launch.Op == "browser_new_window" {
+						args = append(args, "--new-window")
+					}
+					args = append(args, launch.URL)
+				}
+			}
 			return args, nil
 		}
 	}

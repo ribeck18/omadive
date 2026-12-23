@@ -53,9 +53,8 @@ func sampleSpeech(t *testing.T, e *Engine) ([]float32, time.Duration) {
 func TestLivePartialsAlwaysOn(t *testing.T) {
 	e := testEngine(t)
 	speech, dur := sampleSpeech(t, e)
-	e.SetWake(false)
 	e.SetAlwaysOn(true)
-	defer func() { e.SetAlwaysOn(false); e.SetWake(true) }()
+	defer e.SetAlwaysOn(false)
 
 	lead := 1.0
 	evs, at := feedRealtime(e, cat(silence(lead), speech, silence(1.5)), 500*time.Millisecond)
@@ -91,39 +90,11 @@ func TestLivePartialsAlwaysOn(t *testing.T) {
 	}
 }
 
-// TestLivePartialsPTT checks live transcripts while push-to-talk is held.
-func TestLivePartialsPTT(t *testing.T) {
-	e := testEngine(t)
-	speech, _ := sampleSpeech(t, e)
-	e.SetWake(false)
-	defer e.SetWake(true)
-	e.BeginPTT()
-	evs, _ := feedRealtime(e, cat(speech, silence(0.3)), 300*time.Millisecond)
-	text, err := e.EndPTT()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var texts []string
-	for _, ev := range evs {
-		if ev.Type == Partial {
-			texts = append(texts, ev.Text)
-		}
-	}
-	if len(texts) < 5 {
-		t.Fatalf("only %d partials: %q", len(texts), texts)
-	}
-	t.Logf("%d partials; first %q; final %q", len(texts), texts[0], text)
-	if len(texts[len(texts)-1]) <= len(texts[0]) {
-		t.Fatalf("partials did not grow: %q", texts)
-	}
-}
-
 func TestAmbientFallbackKeepsFirstWord(t *testing.T) {
 	e := testEngine(t)
 	speech, _ := sampleSpeech(t, e)
-	e.SetWake(false)
 	e.SetAlwaysOn(true)
-	defer func() { e.SetAlwaysOn(false); e.SetWake(true) }()
+	defer e.SetAlwaysOn(false)
 	feedAll(e, silence(1))
 	// The mic buffered the beginning of "Well" before the detector saw it.
 	delay := samplesOf(700 * time.Millisecond)
@@ -145,4 +116,52 @@ func TestAmbientFallbackKeepsFirstWord(t *testing.T) {
 		}
 	}
 	t.Fatal("no final transcript")
+}
+
+func TestMutedAudioNeverBecomesLeadIn(t *testing.T) {
+	e := testEngine(t)
+	e.SetAlwaysOn(false)
+	defer e.SetAlwaysOn(false)
+	speech, _ := sampleSpeech(t, e)
+	// Backlog left by an earlier recognition should never enter a new one.
+	old := e.ring.Pos()
+	e.record(speech)
+	e.SetAlwaysOn(true)
+	first := e.ring.Pos()
+	for i := 0; i+chunkSamples <= len(speech); i += chunkSamples {
+		e.proc.handle(speech[i:i+chunkSamples], old+int64(i+chunkSamples))
+	}
+	if e.proc.ambSpeaking {
+		t.Fatal("queued audio from mute started recognition")
+	}
+	for i := 0; i+chunkSamples <= len(speech); i += chunkSamples {
+		e.feed(speech[i : i+chunkSamples])
+		if e.proc.ambSpeaking {
+			if e.proc.ambStart < first {
+				t.Fatal("VAD lead-in included muted samples")
+			}
+			if e.proc.lastPartial != e.ring.Pos() {
+				t.Fatal("first live partial was delayed after speech detection")
+			}
+			return
+		}
+	}
+	t.Fatal("live speech was missed after unmuting")
+}
+
+func TestFinalReusesDecoderResultAndDropsQueuedWork(t *testing.T) {
+	const end = sampleRate
+	// No recognizer is loaded, so an unnecessary second decode is an error.
+	e := &Engine{
+		ring:     newRing(end),
+		partJob:  &partialJob{to: end},
+		partLast: partialResult{raw: "open mail", to: end - samplesOf(200*time.Millisecond)},
+	}
+	got, err := e.finishLocal(0, end)
+	if got != "open mail" || err != nil {
+		t.Fatalf("final = %q, %v", got, err)
+	}
+	if e.partJob != nil || e.partGen.Load() == e.partLast.gen {
+		t.Fatal("queued partial or old generation survived finalization")
+	}
 }

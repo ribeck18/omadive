@@ -12,11 +12,13 @@ post_install() {
 
 ==> Omadive is installed. Open it from the app launcher, or run as your user:
 
-    omadive setup    # OpenRouter key, speech models (~650 MB, once), bar plugin
+    omadive setup    # provider, API key, optional speech models and bar plugin
     omadive start
 
-    Hold Super+Alt+Space to talk, or say "Omadive, ...". Moving the mouse or
-    Super+Ctrl+Escape stops it. Omadive does not start at login unless you run:
+    Omadive listens continuously by default. OpenAI receives
+    microphone audio while listening and screenshots with requests. Use Super+Ctrl+Escape
+    or omadive stop to pause and omadive live on to resume.
+    Omadive does not start at login unless you run:
       systemctl --user enable omadive.service
 
     If Omadive can't open /dev/uinput, log out and back in once.
@@ -26,6 +28,8 @@ EOF
 post_upgrade() {
   udevadm control --reload 2>/dev/null || true
   _trigger_pointers
+  echo "==> Omadive now listens continuously by default. OpenAI receives mic audio while listening and screenshots with requests."
+  echo "==> Use omadive stop to pause or set always_live = false (always_on = false for OpenRouter) to start paused."
   echo "==> Restart Omadive to use the new version: omadive quit && omadive start"
 }
 

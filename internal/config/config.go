@@ -1,12 +1,14 @@
-// Package config loads ~/.config/omadive/config.toml and finds the OpenRouter key.
+// Package config loads ~/.config/omadive/config.toml and resolves provider keys.
 package config
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +16,17 @@ import (
 )
 
 type Config struct {
+	// Direct providers share audio and screen updates while listening.
+	Provider       string  `toml:"provider"`
+	OpenAIAPIKey   string  `toml:"openai_api_key"`
+	OpenAIModel    string  `toml:"openai_model"`
+	OpenAIFastMode bool    `toml:"openai_fast_mode"`
+	AlwaysLive     bool    `toml:"always_live"`
+	StreamFPSMax   float64 `toml:"stream_fps_max"`
+	StreamFPSIdle  float64 `toml:"stream_fps_idle"`
+	FastCursor     bool    `toml:"fast_cursor"`
+	DesktopContext string  `toml:"desktop_context"`
+
 	// OpenRouter
 	APIKey       string `toml:"api_key"`    // prefer OPENROUTER_API_KEY or the keyring
 	BaseURL      string `toml:"base_url"`   // default https://openrouter.ai/api/v1
@@ -37,16 +50,10 @@ type Config struct {
 	DeepgramModel    string   `toml:"deepgram_model"`    // default "nova-3"
 	DeepgramLanguage string   `toml:"deepgram_language"` // default "en" ("multi" for multilingual)
 	DeepgramKeyterms []string `toml:"deepgram_keyterms"` // extra terms boosted on nova-3
-	WakeWord         string   `toml:"wake_word"`
-	WakeEnabled      bool     `toml:"wake_enabled"`
-	// Always-on: listen to every phrase, no wake word or key. A decision
-	// model on OpenRouter judges whether each phrase is a command.
-	AlwaysOn      bool    `toml:"always_on"`
-	GateModel     string  `toml:"gate_model"`
-	GateThreshold float64 `toml:"gate_threshold"` // command probability needed (0..1)
-	MicDevice     string  `toml:"mic_device"`
-	ASRThreads    int     `toml:"asr_threads"`
-	ModelsDir     string  `toml:"models_dir"`
+	AlwaysOn         bool     `toml:"always_on"`         // OpenRouter listening on startup
+	MicDevice        string   `toml:"mic_device"`
+	ASRThreads       int      `toml:"asr_threads"`
+	ModelsDir        string   `toml:"models_dir"`
 
 	// Screen
 	ShotWidth   int `toml:"screenshot_width"`
@@ -60,7 +67,6 @@ type Config struct {
 	WindowWorkspace string `toml:"window_workspace"`
 
 	// Hyprland binds (registered at runtime, never written to your config)
-	BindPushToTalk string `toml:"bind_push_to_talk"`
 	BindStop       string `toml:"bind_stop"`
 	BindCommandBar string `toml:"bind_command_bar"`
 	CommandBarCmd  string `toml:"command_bar_command"`
@@ -75,6 +81,28 @@ type Config struct {
 	Character    string `toml:"character"`     // one of Characters
 	Palette      string `toml:"palette"`       // one of Palettes
 	PillPosition string `toml:"pill_position"` // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
+}
+
+// Providers are the supported agent backends. The first is the fresh-install default.
+var Providers = []string{"openai", "openrouter"}
+
+// ErrGemini reports a config from a build that offered Gemini. Load still
+// returns the other settings with it, so setup can offer another provider.
+// Never pick one silently, because that would send audio to a new service.
+var ErrGemini = errors.New("Gemini isn't supported yet. Choose another provider with `omadive setup` or `omadive provider openai`")
+
+// Direct reports whether the selected provider accepts audio and images directly.
+func (c Config) Direct() bool { return c.Provider == "openai" }
+
+// ProviderModel returns the model ID for the selected provider.
+func (c Config) ProviderModel() string {
+	switch c.Provider {
+	case "openai":
+		return c.OpenAIModel
+	case "openrouter":
+		return c.Model
+	}
+	return ""
 }
 
 // STTProviders are the supported speech-to-text backends. The first is the default.
@@ -113,41 +141,42 @@ func (c Config) PaletteName() string { return oneOf(c.Palette, Palettes) }
 func Default() Config {
 	home, _ := os.UserHomeDir()
 	return Config{
-		BaseURL:         "https://openrouter.ai/api/v1",
-		Model:           "anthropic/claude-haiku-5.5",
-		DeepModel:       "anthropic/claude-sonnet-5.5",
-		Reasoning:       "none",
-		DeepEffort:      "low",
-		MaxSteps:        25,
-		ProviderSort:    "latency",
-		ProviderOrder:   []string{},
+		Provider:         Providers[0],
+		OpenAIModel:      "gpt-6.1-terra",
+		AlwaysLive:       true,
+		StreamFPSMax:     5,
+		FastCursor:       true,
+		BaseURL:          "https://openrouter.ai/api/v1",
+		Model:            "anthropic/claude-haiku-5.5",
+		DeepModel:        "anthropic/claude-sonnet-5.5",
+		Reasoning:        "none",
+		DeepEffort:       "low",
+		MaxSteps:         0,
+		ProviderSort:     "latency",
+		ProviderOrder:    []string{},
 		LiveLoop:         true,
 		STTProvider:      "local",
 		DeepgramModel:    "nova-3",
 		DeepgramLanguage: "en",
 		DeepgramKeyterms: []string{},
-		WakeWord:         "omadive",
-		WakeEnabled:     true,
-		GateModel:       "typesafe/jev-1.16",
-		GateThreshold:   0.6,
-		ASRThreads:      4,
-		ModelsDir:       filepath.Join(dataHome(home), "omadive", "models"),
-		ShotWidth:       1280,
-		ShotHeight:      800,
-		ShotQuality:     70,
-		CDPPort:         9222,
-		WindowWorkspace: "current",
-		BindPushToTalk:  "SUPER + ALT + SPACE",
-		BindStop:        "SUPER + CTRL + ESCAPE",
-		BindCommandBar:  "SUPER + ALT + J",
-		CommandBarCmd:   "omarchy-shell shell toggle omadive.panel",
-		StopOnMouseMove: true,
-		CursorGlideMs:   110,
-		HideCursor:      true,
-		PillEnabled:     true,
-		Character:       "pill",
-		Palette:         "aurora",
-		PillPosition:    "bottom-center",
+		AlwaysOn:         true,
+		ASRThreads:       4,
+		ModelsDir:        filepath.Join(dataHome(home), "omadive", "models"),
+		ShotWidth:        1280,
+		ShotHeight:       800,
+		ShotQuality:      70,
+		CDPPort:          9222,
+		WindowWorkspace:  "current",
+		BindStop:         "SUPER + CTRL + ESCAPE",
+		BindCommandBar:   "SUPER + ALT + J",
+		CommandBarCmd:    "omarchy-shell shell toggle omadive.panel",
+		StopOnMouseMove:  false,
+		CursorGlideMs:    110,
+		HideCursor:       true,
+		PillEnabled:      true,
+		Character:        "pill",
+		Palette:          "aurora",
+		PillPosition:     "bottom-center",
 	}
 }
 
@@ -181,47 +210,96 @@ func Path() string {
 
 // Load reads the config file over the defaults. A missing file is not an error.
 func Load() (Config, error) {
-	c := Default()
 	b, err := os.ReadFile(Path())
 	if errors.Is(err, os.ErrNotExist) {
-		return c, nil
+		return Default(), nil
 	}
 	if err != nil {
-		return c, err
+		return Config{}, err
 	}
-	if _, err := toml.Decode(string(b), &c); err != nil {
+	return decode(string(b))
+}
+
+func decode(text string) (Config, error) {
+	c := Default()
+	// A pre-streaming file must never opt the user into sending raw audio
+	// to a different service. New files explicitly set the provider.
+	c.Provider = "openrouter"
+	if _, err := toml.Decode(text, &c); err != nil {
+		// A missing quote can make the TOML parser echo the key into logs.
+		if pe, ok := err.(toml.ParseError); ok && strings.HasSuffix(strings.ToLower(pe.LastKey), "api_key") {
+			return Config{}, fmt.Errorf("toml: line %d: invalid API key setting, expected a quoted string", pe.Position.Line)
+		}
+		return Config{}, err
+	}
+	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
+	c.OpenAIModel = strings.TrimSpace(c.OpenAIModel)
+	// Previous versions wrote a conversational model into generated configs.
+	if strings.HasPrefix(c.OpenAIModel, "gpt-realtime") {
+		c.OpenAIModel = Default().OpenAIModel
+	}
+	if err := c.validate(); errors.Is(err, ErrGemini) {
 		return c, err
+	} else if err != nil {
+		return Config{}, err
 	}
 	return c, nil
 }
 
-// Save writes c as a documented template: settings that differ from the
-// defaults are active, the rest are listed commented out (mode 0600: it may
-// hold the key).
+func (c Config) validate() error {
+	switch {
+	case c.Provider == "gemini":
+		return ErrGemini
+	case !slices.Contains(Providers, c.Provider):
+		return fmt.Errorf("provider must be one of %s", strings.Join(Providers, ", "))
+	case c.Direct() && strings.TrimSpace(c.ProviderModel()) == "":
+		return fmt.Errorf("%s_model must not be empty", c.Provider)
+	case !(c.StreamFPSMax >= 0.001 && c.StreamFPSMax <= 30):
+		return errors.New("stream_fps_max must be between 0.001 and 30")
+	case c.StreamFPSIdle != 0 && !(c.StreamFPSIdle >= 0.001 && c.StreamFPSIdle <= c.StreamFPSMax):
+		return errors.New("stream_fps_idle must be zero or between 0.001 and stream_fps_max")
+	case c.MaxSteps < 0:
+		return errors.New("max_steps must be nonnegative (0 for unlimited)")
+	}
+	return nil
+}
+
+// Save replaces the file with a documented template (mode 0600).
 func Save(c Config) error {
+	if err := c.validate(); err != nil {
+		return err
+	}
 	return writeAtomic(Path(), []byte(Template(c)))
 }
 
-// APIKey finds the OpenRouter key: env, then Secret Service, then the config file.
-func (c Config) ResolveAPIKey() string {
-	if k := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); k != "" {
-		return k
+// ResolveProviderKey looks up only the selected provider's credentials.
+func (c Config) ResolveProviderKey() string {
+	switch c.Provider {
+	case "openai":
+		return resolveKey("openai", c.OpenAIAPIKey)
+	case "openrouter":
+		return c.ResolveAPIKey()
 	}
-	if k := keyringLookup("openrouter"); k != "" {
-		return k
-	}
-	return strings.TrimSpace(c.APIKey)
+	return ""
 }
 
-// ResolveDeepgramAPIKey finds the Deepgram key: env, then Secret Service, then the config file.
+// ResolveAPIKey finds the OpenRouter key.
+func (c Config) ResolveAPIKey() string { return resolveKey("openrouter", c.APIKey) }
+
+// ResolveDeepgramAPIKey finds the Deepgram key.
 func (c Config) ResolveDeepgramAPIKey() string {
-	if k := strings.TrimSpace(os.Getenv("DEEPGRAM_API_KEY")); k != "" {
+	return resolveKey("deepgram", c.DeepgramAPIKey)
+}
+
+// Prefer environment overrides, then Secret Service, then the local config.
+func resolveKey(name, fallback string) string {
+	if k := strings.TrimSpace(os.Getenv(strings.ToUpper(name) + "_API_KEY")); k != "" {
 		return k
 	}
-	if k := keyringLookup("deepgram"); k != "" {
+	if k := keyringLookup(name); k != "" {
 		return k
 	}
-	return strings.TrimSpace(c.DeepgramAPIKey)
+	return strings.TrimSpace(fallback)
 }
 
 func keyringLookup(key string) string {
@@ -235,6 +313,17 @@ func keyringLookup(key string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// StoreProviderKey stores an agent provider's API key under its own service key.
+func StoreProviderKey(provider, key string) error {
+	switch provider {
+	case "openai":
+		return storeKeyringKey("Omadive OpenAI API key", provider, key)
+	case "openrouter":
+		return StoreKey(key)
+	}
+	return errors.New("unsupported keyring provider")
 }
 
 // StoreKey saves the OpenRouter key in the Secret Service keyring.
@@ -255,9 +344,5 @@ func storeKeyringKey(label, keyName, secret string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "secret-tool", "store", "--label="+label, "service", "omadive", "key", keyName)
 	cmd.Stdin = strings.NewReader(secret)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return errors.New(strings.TrimSpace(string(out)) + ": " + err.Error())
-	}
-	return nil
+	return cmd.Run()
 }

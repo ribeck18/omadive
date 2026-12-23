@@ -186,7 +186,7 @@ func TestLiveSessionRealModel(t *testing.T) {
 		LLM: llm.New(cfg.BaseURL, key),
 		Settings: Settings{Model: cfg.Model, Reasoning: "none", MaxSteps: 8, Live: true,
 			ProviderSort: cfg.ProviderSort, ProviderOrder: cfg.ProviderOrder},
-		Hands: &Hands{Pointer: &nopPointer{}, Keys: keys, Run: execRunner, Apps: LoadApps(),
+		Hands: &Hands{Pointer: &nopPointer{}, Keys: keys, Run: RunCommand, Apps: LoadApps(),
 			TypeText: func(_ context.Context, s string) error { keys.rec("type " + s); return nil },
 			Start:    func(name string, args ...string) error { keys.rec(name + " " + strings.Join(args, " ")); return nil }},
 		Shoot: func(ctx context.Context) (*screen.Shot, error) {

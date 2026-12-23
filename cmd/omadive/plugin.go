@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -15,20 +14,39 @@ import (
 // pluginID and pluginDir must match plugin/omadive/manifest.json.
 const pluginID = "omadive.panel"
 
-// pluginSource finds the plugin shipped with the package, or the repo copy
-// when running from a checkout.
+// A checkout build and its bundled QML must speak the same protocol, even
+// when the user also has an older system package installed.
 func pluginSource() (string, error) {
-	cands := []string{"/usr/share/omadive/omarchy-plugin/omadive.panel"}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		cands = append(cands, filepath.Join(dir, "..", "plugin", "omadive"), filepath.Join(dir, "..", "..", "plugin", "omadive"))
-	}
-	for _, c := range cands {
-		if _, err := os.Stat(filepath.Join(c, "manifest.json")); err == nil {
-			return filepath.Clean(c), nil
+	exe, _ := os.Executable()
+	return findPlugin(exe, "/usr/share/omadive/omarchy-plugin/omadive.panel")
+}
+
+func findPlugin(exe, installed string) (string, error) {
+	if exe != "" {
+		root := filepath.Dir(exe)
+		// Only ascend for the known bin/ and cmd/omadive/ layouts. Never
+		// auto-enable QML found next to a binary in a shared directory.
+		dirs := []string{root}
+		switch {
+		case filepath.Base(root) == "bin":
+			dirs = append(dirs, filepath.Dir(root))
+		case filepath.Base(root) == "omadive" && filepath.Base(filepath.Dir(root)) == "cmd":
+			dirs = append(dirs, filepath.Dir(filepath.Dir(root)))
+		}
+		for _, dir := range dirs {
+			if st, err := os.Stat(dir); err != nil || st.Mode().Perm()&0o002 != 0 {
+				continue
+			}
+			src := filepath.Join(dir, "plugin", "omadive")
+			if _, err := os.Stat(filepath.Join(src, "manifest.json")); err == nil {
+				return src, nil
+			}
 		}
 	}
-	return "", errors.New("plugin files not found (expected /usr/share/omadive/omarchy-plugin/omadive.panel)")
+	if _, err := os.Stat(filepath.Join(installed, "manifest.json")); err == nil {
+		return installed, nil
+	}
+	return "", fmt.Errorf("plugin files not found (expected %s)", installed)
 }
 
 // pluginLink is where the Omarchy shell looks for the plugin.

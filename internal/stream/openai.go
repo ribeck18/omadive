@@ -1,0 +1,256 @@
+package stream
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// OpenAI sends audio only to transcription sessions. Desktop inference is
+// independent of the microphone and works without a WebSocket for typed tasks.
+type OpenAI struct {
+	URL          string // transcription endpoint override for tests
+	ResponsesURL string // ws(s) enables live Responses, http(s) uses POST only
+}
+
+func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error) {
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	if cfg.APIKey == "" {
+		return nil, errors.New("missing OpenAI API key")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	responsesEndpoint := p.ResponsesURL
+	if strings.HasPrefix(responsesEndpoint, "ws") {
+		responsesEndpoint = "http" + strings.TrimPrefix(responsesEndpoint, "ws")
+	}
+	client := newResponsesClient(responsesEndpoint, cfg)
+	var asr *socket
+	var endpoint string
+	if cfg.LiveTranscription {
+		if p.URL == "" {
+			p.URL = "wss://api.openai.com/v1/realtime"
+		}
+		u, err := url.Parse(p.URL)
+		if err != nil {
+			return nil, errors.New("invalid OpenAI transcription endpoint")
+		}
+		q := u.Query()
+		q.Set("intent", "transcription")
+		u.RawQuery = q.Encode()
+		endpoint = u.String()
+		asr, err = dial(ctx, endpoint, http.Header{"Authorization": {"Bearer " + cfg.APIKey}})
+		if err != nil {
+			return nil, err
+		}
+		setup, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := configureOpenAI(setup, asr, transcriptionConfig(false)); err != nil {
+			asr.Close()
+			return nil, redactKey(err, cfg.APIKey)
+		}
+	}
+	lifetime, cancel := context.WithCancel(ctx)
+	s := &openAISession{
+		ctx: lifetime, cancel: cancel, events: make(chan Event, 32),
+		asr: asr, speech: openAISpeech{endpoint: endpoint},
+		client: client, prompt: cfg.SystemPrompt, tools: cfg.Tools,
+	}
+	if asr != nil && (p.ResponsesURL == "" || strings.HasPrefix(p.ResponsesURL, "ws")) {
+		ready := make(chan struct{})
+		s.live = &liveResponses{ctx: lifetime, key: cfg.APIKey, url: strings.Replace(client.endpoint, "http", "ws", 1), ready: ready}
+		s.workers.Go(func() {
+			defer close(ready)
+			s.live.warm()
+		})
+	}
+	go s.run()
+	return s, nil
+}
+
+type openAISession struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	events chan Event
+	asr    *socket
+	client responsesClient
+	live   *liveResponses
+	tools  []ToolDecl
+
+	// Audio never waits on HTTP. If both locks are needed, take audioMu first.
+	audioMu sync.Mutex
+	pcm     pcm24
+	speech  openAISpeech
+
+	mu      sync.Mutex
+	workers sync.WaitGroup
+	prompt  string
+	frame   []byte
+	history []exchange
+	turn    *desktopTurn
+}
+
+func (s *openAISession) Events() <-chan Event { return s.events }
+
+func (s *openAISession) Close() error {
+	s.cancel()
+	if s.asr != nil {
+		return s.asr.Close()
+	}
+	return nil
+}
+
+func (s *openAISession) emit(e Event) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	e.Err = redactKey(e.Err, s.client.key)
+	select {
+	case s.events <- e:
+	case <-s.ctx.Done():
+	}
+}
+
+func (s *openAISession) run() {
+	defer close(s.events)
+	if s.asr == nil {
+		<-s.ctx.Done()
+	} else {
+		for s.ctx.Err() == nil {
+			b, err := s.asr.read(s.ctx)
+			if err == nil {
+				err = s.handle(b)
+			}
+			if err != nil {
+				s.emit(Event{Kind: EventError, Err: err})
+				break
+			}
+		}
+	}
+	s.Close()
+	s.closeSpeech()
+	// Requests are started under mu only while the session is alive.
+	s.mu.Lock()
+	if s.turn != nil {
+		s.turn.cancel()
+	}
+	s.mu.Unlock()
+	s.workers.Wait()
+	if s.live != nil {
+		s.live.close()
+	}
+}
+
+type openAIError struct{ Code, Message string }
+
+func (e openAIError) Error() string {
+	return fmt.Sprintf("OpenAI transcription %s: %s", e.Code, e.Message)
+}
+
+type openAIEvent struct {
+	Type, Delta, Transcript string
+	ItemID                  string `json:"item_id"`
+	AudioStartMS            *int64 `json:"audio_start_ms"`
+	Error                   openAIError
+}
+
+// Live transcription has no server VAD. The committed transcription socket
+// supplies boundaries and an independent final transcript, even after loss
+// of a provisional connection.
+func transcriptionConfig(live bool) map[string]any {
+	transcription := map[string]any{
+		"model":     "gpt-transcribe",
+		"languages": []string{"en"},
+		"prompt":    "Spoken instructions and dictation to Omadive on the Omarchy Linux desktop.",
+		"keywords":  []string{"Omadive", "Omarchy", "Hyprland"},
+	}
+	var vad any = map[string]any{"type": "server_vad", "silence_duration_ms": 300}
+	if live {
+		transcription["model"] = "gpt-live-transcribe"
+		transcription["delay"] = "minimal"
+		vad = nil
+	}
+	input := map[string]any{
+		"format":         map[string]any{"type": "audio/pcm", "rate": 24000},
+		"transcription":  transcription,
+		"turn_detection": vad,
+	}
+	return map[string]any{"type": "transcription", "audio": map[string]any{"input": input}}
+}
+
+func configureOpenAI(ctx context.Context, s *socket, session map[string]any) error {
+	if err := s.send(ctx, map[string]any{"type": "session.update", "session": session}); err != nil {
+		return err
+	}
+	// session.created only acknowledges the socket, not our configuration.
+	for {
+		b, err := s.read(ctx)
+		if err != nil {
+			return err
+		}
+		var e openAIEvent
+		if err := json.Unmarshal(b, &e); err != nil {
+			return err
+		}
+		switch e.Type {
+		case "session.updated":
+			return nil
+		case "error":
+			return e.Error
+		}
+	}
+}
+
+func (s *openAISession) LiveTranscription() bool { return s.asr != nil }
+
+func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
+	if len(pcm)%2 != 0 {
+		return errors.New("incomplete PCM16 sample")
+	}
+	if len(pcm) == 0 || s.asr == nil {
+		return nil
+	}
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	data := s.pcm.resample(pcm)
+	s.feedSpeech(data)
+	return s.asr.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": data})
+}
+
+// pcm24 linearly interpolates 16 kHz PCM at a ratio of 3:2. Carry both
+// phase and the last sample across packets, including odd sample counts.
+type pcm24 struct {
+	prev int32
+	odd  bool
+	init bool
+}
+
+func (p *pcm24) resample(src []byte) []byte {
+	dst := make([]byte, 0, len(src)/2*3+1)
+	for len(src) > 0 {
+		v := int32(int16(binary.LittleEndian.Uint16(src)))
+		src = src[2:]
+		if !p.init {
+			p.prev, p.init = v, true
+		}
+		if p.odd {
+			dst = binary.LittleEndian.AppendUint16(dst, uint16((2*p.prev+v)/3))
+			dst = binary.LittleEndian.AppendUint16(dst, uint16(v))
+		} else {
+			dst = binary.LittleEndian.AppendUint16(dst, uint16((p.prev+2*v)/3))
+		}
+		p.prev, p.odd = v, !p.odd
+	}
+	return dst
+}

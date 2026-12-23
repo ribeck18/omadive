@@ -2,10 +2,33 @@ package ipc
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+// QML uses these exact keys and must see zero values when sharing stops.
+func TestStreamStatusWireFormat(t *testing.T) {
+	for _, s := range []Status{
+		{Provider: "openai", AlwaysLive: true, StreamConnected: true, StreamFPS: 4.5},
+		{Provider: "openai", StreamConnected: true},
+		{Provider: "openrouter"},
+	} {
+		data, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["provider"] != s.Provider || got["always_live"] != s.AlwaysLive ||
+			got["stream_connected"] != s.StreamConnected || got["stream_fps"] != s.StreamFPS {
+			t.Errorf("unexpected stream status %s", data)
+		}
+	}
+}
 
 func TestCallAndSubscribe(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "c.sock")

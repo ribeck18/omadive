@@ -1,0 +1,207 @@
+package agent
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/ribeck18/omadive/internal/input"
+)
+
+// ParseStreamTool translates the direct providers' shared tool vocabulary to
+// Hands actions. Validate before moving or pressing anything. Never decode an
+// arbitrary Action from a model, especially its op or coordinate space.
+func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
+	args = bytes.TrimSpace(args)
+	if name == "done" && len(args) == 0 {
+		return Action{Op: name}, nil // some providers omit empty arguments
+	}
+	if len(args) == 0 || args[0] != '{' {
+		return Action{}, fmt.Errorf("%s needs an argument object", name)
+	}
+	decode := func(dst any) error {
+		d := json.NewDecoder(bytes.NewReader(args))
+		d.DisallowUnknownFields()
+		if err := d.Decode(dst); err != nil {
+			return fmt.Errorf("%s arguments: %w", name, err)
+		}
+		if len(bytes.TrimSpace(args[d.InputOffset():])) > 0 {
+			return fmt.Errorf("%s: trailing arguments", name)
+		}
+		return nil
+	}
+	a := Action{Op: name}
+	switch name {
+	case "click", "click_icon":
+		var p struct {
+			X, Y          *float64
+			Label, Target *string
+			Button        string
+			Count         *int
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		a.Op = "click"
+		if name == "click" && p.Label != nil {
+			a.Label = strings.TrimSpace(*p.Label)
+			if !validTarget(a.Label) || p.Target != nil {
+				return Action{}, fmt.Errorf("click needs one exact visible label")
+			}
+			// Keep model coordinates apart from a located target. They are
+			// a fallback that needs a close-up check before any press.
+			if validPoint(p.X, p.Y) {
+				a.GuessX, a.GuessY = p.X, p.Y
+			}
+		} else {
+			if !validPoint(p.X, p.Y) || p.Label != nil {
+				return Action{}, fmt.Errorf("%s needs x,y in 0..1000", name)
+			}
+			if name == "click_icon" {
+				if p.Target == nil || !validTarget(strings.TrimSpace(*p.Target)) {
+					return Action{}, fmt.Errorf("click_icon needs a visual description")
+				}
+				a.Icon = strings.TrimSpace(*p.Target)
+			} else if p.Target != nil {
+				return Action{}, fmt.Errorf("click needs label")
+			}
+			a.X, a.Y = p.X, p.Y
+		}
+		a.Normalized = true
+		a.Count = 1
+		switch p.Button {
+		case "", "left":
+			a.Button = input.Left
+		case "right":
+			a.Button = input.Right
+		case "middle":
+			a.Button = input.Middle
+		default:
+			return Action{}, fmt.Errorf("invalid click button")
+		}
+		if p.Count != nil {
+			if *p.Count < 1 || *p.Count > 3 {
+				return Action{}, fmt.Errorf("click count must be 1..3")
+			}
+			a.Count = *p.Count
+		}
+	case "drag":
+		var p struct{ X1, Y1, X2, Y2 *float64 }
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		if !validPoint(p.X1, p.Y1) || !validPoint(p.X2, p.Y2) {
+			return Action{}, fmt.Errorf("drag needs x1,y1 and x2,y2 in 0..1000")
+		}
+		a.X, a.Y, a.EndX, a.EndY, a.Normalized = p.X1, p.Y1, p.X2, p.Y2, true
+	case "scroll":
+		var p struct {
+			X, Y   *float64
+			DX, DY int
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		if (p.X != nil || p.Y != nil) && !validPoint(p.X, p.Y) {
+			return Action{}, fmt.Errorf("scroll position needs x,y in 0..1000")
+		}
+		if p.DX < -50 || p.DX > 50 || p.DY < -50 || p.DY > 50 || (p.DX == 0 && p.DY == 0) {
+			return Action{}, fmt.Errorf("scroll needs motion within 50 notches")
+		}
+		a.X, a.Y, a.Normalized, a.DX, a.DY = p.X, p.Y, true, p.DX, p.DY
+	case "type":
+		var p struct {
+			Text   string
+			Submit bool
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		if p.Text == "" {
+			return Action{}, fmt.Errorf("type needs text")
+		}
+		// Use wtype's existing newline handling.
+		a.Text = strings.ReplaceAll(strings.ReplaceAll(p.Text, "\r\n", "\n"), "\r", "\n")
+		if p.Submit && !strings.HasSuffix(a.Text, "\n") {
+			a.Text += "\n"
+		}
+	case "key", "launch", "open_url", "omarchy", "shell", "reply", "done":
+		var p struct{ Combo, App, URL, Command, Text, Say string }
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		var arg string
+		switch name {
+		case "key":
+			a.Keys, arg = p.Combo, p.Combo
+		case "launch":
+			a.App, arg = p.App, p.App
+			a.URL = p.URL
+		case "open_url":
+			a.URL, arg = p.URL, p.URL
+		case "omarchy", "shell":
+			a.Command, arg = p.Command, p.Command
+		case "reply":
+			a.Text, arg = p.Text, p.Text
+		case "done":
+			a.Text = p.Say
+			return a, nil
+		}
+		if strings.TrimSpace(arg) == "" {
+			return Action{}, fmt.Errorf("%s needs a nonempty argument", name)
+		}
+	case "browser":
+		var p struct {
+			Op      string
+			Element *int
+			Text    *string
+			Submit  bool
+			URL, JS string
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		switch p.Op {
+		case "elements":
+		case "click", "type":
+			if p.Element == nil || *p.Element < 0 {
+				return Action{}, fmt.Errorf("browser %s needs an element", p.Op)
+			}
+			a.Element = p.Element
+			if p.Op == "type" {
+				if p.Text == nil {
+					return Action{}, fmt.Errorf("browser type needs text")
+				}
+				a.Text, a.Submit = *p.Text, p.Submit
+			}
+		case "new_window", "navigate":
+			if p.Op == "navigate" && strings.TrimSpace(p.URL) == "" {
+				return Action{}, fmt.Errorf("browser navigate needs a URL")
+			}
+			if p.Element != nil || p.Text != nil || p.JS != "" || p.Submit {
+				return Action{}, fmt.Errorf("browser %s only accepts a URL", p.Op)
+			}
+			a.URL = strings.TrimSpace(p.URL)
+		case "eval":
+			if strings.TrimSpace(p.JS) == "" {
+				return Action{}, fmt.Errorf("browser eval needs js")
+			}
+			a.JS = p.JS
+		default:
+			return Action{}, fmt.Errorf("unknown browser operation %q", p.Op)
+		}
+		a.Op = "browser_" + p.Op
+	default:
+		return Action{}, fmt.Errorf("unknown tool %q", name)
+	}
+	return canonicalBrowserAction(a)
+}
+
+func validPoint(x, y *float64) bool {
+	return x != nil && *x >= 0 && *x <= 1000 && y != nil && *y >= 0 && *y <= 1000
+}
+
+func validTarget(s string) bool {
+	return s != "" && len(s) <= 192 && !strings.ContainsAny(s, "\x00\r\n")
+}

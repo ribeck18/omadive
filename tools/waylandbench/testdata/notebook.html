@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Offline notebook</title>
+<style>
+  body { margin: 150px; background: white; font: 18px sans-serif }
+  button { font: inherit; background: #c2e7ff; border: 0; border-radius: 18px; width: 156px; height: 56px }
+  input { font: inherit; padding: 16px; width: 360px }
+</style>
+<h1>Notebook</h1>
+<button id="rename">Rename</button>
+<input id="title" placeholder="Notebook title" hidden>
+<script>
+  const editor = document.querySelector('#title');
+  window.clicks = [];
+  window.trustedInput = 0;
+  document.addEventListener('click', event => {
+    clicks.push([event.target.id, event.isTrusted]);
+    if (event.isTrusted && event.target.id === 'rename') {
+      event.target.hidden = true;
+      editor.hidden = false;
+      editor.focus();
+    }
+  });
+  editor.addEventListener('input', event => {
+    if (event.isTrusted) window.trustedInput++;
+  });
+</script>
+</html>

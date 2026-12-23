@@ -21,21 +21,29 @@ Item {
   // Connected and subscribed.
   property bool connected: false
   property string state: "idle"
-  property bool wake: false
   property bool ready: false
   property string model: ""
+  // A daemon can be connected while the provider session is idle.
+  property string provider: ""
+  property bool alwaysLive: false
+  property bool streamConnected: false
+  property real streamFPS: 0
   property string transcript: ""
   property string reply: ""
   property string errorText: ""
+  // A rejected switch leaves daemon state unchanged. Keep its explanation
+  // separate so routine status pushes (e.g. FPS) cannot immediately erase it.
+  property string commandError: ""
+  property int _commandID: 0
   property string actionSummary: ""
   property int step: 0
   property real since: 0
   // Microphone level 0..1, smoothed; falls back to 0 when not listening.
   property real level: 0
-  // Always-on listening (no wake word or key) and, within it, "someone is
-  // speaking, not yet judged a command".
+  // OpenRouter uses local speech detection. Direct providers keep a socket open.
   property bool alwaysOn: false
   property bool hearing: false
+  readonly property bool listeningEnabled: connected && (provider === "openrouter" ? alwaysOn : alwaysLive)
   // The floating companion (Pill.qml), from the daemon's config.toml.
   property bool pillEnabled: false
   property string pillCharacter: "pill"  // see Looks.js characterNames
@@ -68,29 +76,57 @@ Item {
 
   function send(request) {
     var payload = Object.assign({ v: 1 }, request)
-    var sock = oneShot.createObject(root, { line: JSON.stringify(payload) })
+    commandError = ""
+    _commandID++
+    var sock = oneShot.createObject(root, { line: JSON.stringify(payload), commandID: _commandID })
     sock.connected = true
+  }
+
+  function handleCommandReply(id, line) {
+    if (id !== _commandID) return
+    var result
+    try { result = JSON.parse(line) } catch (e) { return }
+    if (result && result.ok === false && typeof result.error === "string") {
+      commandError = result.error.slice(0, 512)
+      dismissError.restart()
+    }
+  }
+
+  Timer {
+    id: dismissError
+    interval: 8000
+    onTriggered: root.commandError = ""
   }
 
   function stop() { send({ cmd: "stop" }) }
   function ask(text) { send({ cmd: "ask", text: String(text) }) }
-  function setWake(enabled) { send({ cmd: "wake", enabled: enabled === true }) }
-  function setAlwaysOn(enabled) { send({ cmd: "always_on", enabled: enabled === true }) }
-  function startDaemon() { Quickshell.execDetached(["omadive", "start"]) }
+  function setLive(enabled) { send({ cmd: "live", enabled: enabled === true }) }
+  function startDaemon() {
+    // A development checkout can coexist with an older system package.
+    const launcher = Qt.resolvedUrl("start.sh").toString()
+    if (launcher.startsWith("file://"))
+      Quickshell.execDetached(["bash", decodeURIComponent(launcher.slice(7))])
+    else
+      Quickshell.execDetached(["omadive", "start"])
+  }
 
   function applyStatus(s) {
     if (!s) return
     if (typeof s.state === "string") state = s.state
-    if (typeof s.wake === "boolean") wake = s.wake
-    if (typeof s.ready === "boolean") ready = s.ready
+    ready = s.ready === true
     if (typeof s.model === "string") model = s.model
+    provider = typeof s.provider === "string" ? s.provider : ""
+    alwaysLive = s.always_live === true
+    streamConnected = s.stream_connected === true
+    streamFPS = streamConnected && typeof s.stream_fps === "number" && isFinite(s.stream_fps)
+      ? Math.max(0, s.stream_fps) : 0
     if (typeof s.transcript === "string") transcript = s.transcript
     if (typeof s.reply === "string") reply = s.reply
     if (typeof s.error === "string") errorText = s.error
     if (typeof s.step === "number") step = s.step
     if (typeof s.since === "number") since = s.since
-    if (typeof s.always_on === "boolean") alwaysOn = s.always_on
-    if (typeof s.hearing === "boolean") hearing = s.hearing
+    alwaysOn = s.always_on === true
+    hearing = s.hearing === true
     var p = s.pill
     if (p && typeof p === "object") {
       if (typeof p.enabled === "boolean") pillEnabled = p.enabled
@@ -157,6 +193,14 @@ Item {
         root.connected = true
       } else {
         root.connected = false
+        root._commandID++
+        root.commandError = ""
+        root.provider = ""
+        root.ready = false
+        root.alwaysOn = false
+        root.alwaysLive = false
+        root.streamConnected = false
+        root.streamFPS = 0
         root.state = "idle"
         root.level = 0
         root.hearing = false
@@ -187,9 +231,11 @@ Item {
     Socket {
       id: shot
       property string line: ""
+      property int commandID
       path: root.socketPath
       parser: SplitParser {
         onRead: function(data) {
+          root.handleCommandReply(shot.commandID, data)
           shot.connected = false
           shot.destroy(50)
         }

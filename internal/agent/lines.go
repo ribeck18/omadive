@@ -2,7 +2,6 @@ package agent
 
 import (
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -185,6 +184,8 @@ func parseLine(line string) parsedLine {
 		return needText("launch", Action{App: rest})
 	case "open", "open_url", "goto":
 		return needText("open_url", Action{URL: rest})
+	case "new_window":
+		return act(Action{Op: "browser_new_window", URL: rest})
 	case "nav", "navigate":
 		return needText("browser_navigate", Action{URL: rest})
 	case "omarchy":
@@ -235,6 +236,8 @@ func (a Action) Line() string {
 		return "launch " + a.App
 	case "open_url":
 		return "open " + a.URL
+	case "browser_new_window":
+		return strings.TrimSpace("new_window " + a.URL)
 	case "browser_navigate":
 		return "nav " + a.URL
 	case "browser_click":
@@ -255,53 +258,4 @@ func (a Action) Line() string {
 		return fmt.Sprintf("wait %d", a.Ms)
 	}
 	return a.Summary()
-}
-
-// heldWhileSpeaking reports whether an action could commit something the user
-// hasn't finished asking for (send, submit, delete, close, run a command), so
-// it must wait until the transcript is final.
-func heldWhileSpeaking(a Action) bool {
-	switch a.Op {
-	case "shell", "omarchy", "browser_eval":
-		return true
-	case "browser_type":
-		return a.Submit
-	case "type":
-		return strings.Contains(a.Text, "\n")
-	case "key":
-		combo := normCombo(a.Keys)
-		parts := strings.Split(combo, "+")
-		switch parts[len(parts)-1] {
-		case "return", "enter", "kp_enter", "delete":
-			return true
-		}
-		return riskyCombos[combo]
-	}
-	return false
-}
-
-var riskyCombos = func() map[string]bool {
-	m := map[string]bool{}
-	for _, c := range []string{"alt+F4", "ctrl+w", "ctrl+q", "super+w", "super+q", "ctrl+shift+w", "ctrl+shift+q", "ctrl+s"} {
-		m[normCombo(c)] = true
-	}
-	return m
-}()
-
-// normCombo lower-cases a key combo and sorts its modifiers: "Shift+Ctrl+W"
-// and "ctrl+shift+w" compare equal.
-func normCombo(c string) string {
-	parts := strings.Split(strings.ToLower(strings.ReplaceAll(c, " ", "")), "+")
-	key := parts[len(parts)-1]
-	mods := parts[:len(parts)-1]
-	for i, m := range mods {
-		switch m {
-		case "control":
-			mods[i] = "ctrl"
-		case "meta", "win", "mod4":
-			mods[i] = "super"
-		}
-	}
-	sort.Strings(mods)
-	return strings.Join(append(mods, key), "+")
 }

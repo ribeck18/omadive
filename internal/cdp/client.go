@@ -22,6 +22,9 @@ import (
 // ErrNoTab is returned when no page tab exists or matches a lookup.
 var ErrNoTab = errors.New("cdp: no matching page tab")
 
+// ErrNoFocusedTab means that exactly one visible, focused page could not be confirmed.
+var ErrNoFocusedTab = errors.New("cdp: no uniquely focused, visible page")
+
 // defaultTimeout applies to calls whose context has no deadline.
 const defaultTimeout = 3 * time.Second
 
@@ -104,17 +107,29 @@ func (c *Client) Tabs(ctx context.Context) ([]Tab, error) {
 // probed concurrently: a focused page beats a visible one, and ties go to the
 // first page in /json/list order. If no probe answers, the first page wins.
 func (c *Client) ActiveTab(ctx context.Context) (*Tab, error) {
+	return c.selectTab(ctx, false)
+}
+
+// FocusedTab requires a single page with both visibility and document focus.
+// Use it for actions that must never fall back to a background tab.
+func (c *Client) FocusedTab(ctx context.Context) (*Tab, error) {
+	return c.selectTab(ctx, true)
+}
+
+func (c *Client) selectTab(ctx context.Context, requireFocus bool) (*Tab, error) {
 	tabs, err := c.Tabs(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if len(tabs) == 0 {
+		if requireFocus {
+			return nil, ErrNoFocusedTab
+		}
 		return nil, ErrNoTab
 	}
 
 	const probe = `[document.visibilityState === 'visible', document.hasFocus()]`
 	scores := make([]int, len(tabs))
-	ok := make([]bool, len(tabs))
 	var wg sync.WaitGroup
 	for i := range tabs {
 		wg.Add(1)
@@ -130,7 +145,6 @@ func (c *Client) ActiveTab(ctx context.Context) (*Tab, error) {
 			if json.Unmarshal([]byte(raw), &st) != nil {
 				return
 			}
-			ok[i] = true
 			switch {
 			case st[1] && st[0]:
 				scores[i] = 3
@@ -143,11 +157,17 @@ func (c *Client) ActiveTab(ctx context.Context) (*Tab, error) {
 	}
 	wg.Wait()
 
-	best := 0
+	best, focused := 0, 0
 	for i := range tabs {
-		if ok[i] && scores[i] > scores[best] {
+		if scores[i] == 3 {
+			focused++
+		}
+		if scores[i] > scores[best] {
 			best = i
 		}
+	}
+	if requireFocus && focused != 1 {
+		return nil, ErrNoFocusedTab
 	}
 	t := tabs[best]
 	return &t, nil
