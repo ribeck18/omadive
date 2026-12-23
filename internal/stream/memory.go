@@ -15,7 +15,7 @@ import (
 type Memory struct {
 	mu      sync.Mutex
 	entries []pastRequest
-	version uint64 // changes when an entry already sent to the model is rewritten
+	version uint64 // advances whenever rendered memory items change
 }
 
 type pastRequest struct {
@@ -27,6 +27,15 @@ type pastRequest struct {
 	bytes    int
 }
 
+func (p pastRequest) visible() bool {
+	return p.text != "" || len(p.items) != 0
+}
+
+func entryBytes(p pastRequest) int {
+	b, _ := json.Marshal(p.items)
+	return len(b) + len(p.text)
+}
+
 const (
 	memoryAge      = 30 * time.Minute
 	memoryBytes    = 256 << 10
@@ -35,39 +44,113 @@ const (
 
 func NewMemory() *Memory { return &Memory{} }
 
+func (m *Memory) evictExpiredLocked(now time.Time) bool {
+	evictedVisible := false
+	m.entries = slices.DeleteFunc(m.entries, func(p pastRequest) bool {
+		if now.Sub(p.at) <= memoryAge {
+			return false
+		}
+		if p.visible() {
+			evictedVisible = true
+		}
+		return true
+	})
+	return evictedVisible
+}
+
+func trimCut(entries []pastRequest) int {
+	// Evict whole requests, never a call without its result. Keep the newest
+	// request even if it alone exceeds memoryBytes.
+	total := 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		total += entries[i].bytes
+		if i < len(entries)-1 && (total > memoryBytes || len(entries)-i > memoryRequests) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func anyVisible(entries []pastRequest) bool {
+	for _, p := range entries {
+		if p.visible() {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Memory) add(p pastRequest) {
-	b, _ := json.Marshal(p.items)
-	p.bytes = len(b) + len(p.text)
+	p.text = strings.TrimSpace(p.text)
+	if (!p.visible() && p.id == "") || time.Since(p.at) > memoryAge {
+		return
+	}
+	p.items = slices.Clone(p.items)
+	p.bytes = entryBytes(p)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.entries = append(m.entries, p)
-	// Evict whole requests, never a call without its result.
-	total := 0
-	for i := len(m.entries) - 1; i >= 0; i-- {
-		total += m.entries[i].bytes
-		if i < len(m.entries)-1 && (total > memoryBytes || len(m.entries)-i > memoryRequests) {
-			m.entries = slices.Delete(m.entries, 0, i+1)
-			return
+	now := time.Now()
+	changed := m.evictExpiredLocked(now)
+	if now.Sub(p.at) <= memoryAge {
+		m.entries = append(m.entries, p)
+		if p.visible() {
+			changed = true
 		}
+		if cut := trimCut(m.entries); cut > 0 {
+			if anyVisible(m.entries[:cut]) {
+				changed = true
+			}
+			m.entries = slices.Delete(m.entries, 0, cut)
+		}
+	}
+	if changed {
+		m.version++
 	}
 }
 
 // amend supplies the final words of a request that was interrupted before
 // its transcript arrived, e.g. by a short pause in the middle of a sentence.
 func (m *Memory) amend(id, text string) {
+	if id == "" {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
+	changed := m.evictExpiredLocked(now)
 	for i := range m.entries {
 		p := &m.entries[i]
-		if id == "" || p.id != id {
+		if p.id != id {
 			continue
 		}
 		p.id = ""
-		if text = strings.TrimSpace(text); text != "" && text != p.text {
+		text = strings.TrimSpace(text)
+		if text != "" && text != p.text {
+			wasVisible := p.visible()
 			p.text = text
-			m.version++
+			p.bytes = entryBytes(*p)
+			if cut := trimCut(m.entries); cut > 0 {
+				if i >= cut {
+					changed = true
+				} else {
+					for j := range cut {
+						if (j == i && wasVisible) || (j != i && m.entries[j].visible()) {
+							changed = true
+							break
+						}
+					}
+				}
+				m.entries = slices.Delete(m.entries, 0, cut)
+			} else {
+				changed = true
+			}
+		} else if !p.visible() {
+			m.entries = slices.Delete(m.entries, i, i+1)
 		}
-		return
+		break
+	}
+	if changed {
+		m.version++
 	}
 }
 
@@ -75,10 +158,12 @@ func (m *Memory) amend(id, text string) {
 func (m *Memory) items() ([]any, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.entries = slices.DeleteFunc(m.entries, func(p pastRequest) bool { return time.Since(p.at) > memoryAge })
+	if m.evictExpiredLocked(time.Now()) {
+		m.version++
+	}
 	var out []any
 	for _, p := range m.entries {
-		if p.text == "" && len(p.items) == 0 {
+		if !p.visible() {
 			continue // no words yet
 		}
 		state := "finished"

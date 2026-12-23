@@ -2,8 +2,10 @@ package stream
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -365,4 +367,356 @@ func TestSteeredDecisionMatchesTheFinalWords(t *testing.T) {
 	if e := p.event(EventToolCall); e.LiveText != "scroll down" {
 		t.Fatal(e)
 	}
+}
+
+func TestMemoryVersionCacheStability(t *testing.T) {
+	s := newFastTestSession(t, SessionConfig{})
+	s.memory.add(pastRequest{at: time.Now().Add(-time.Minute), text: "open notes"})
+	turn := s.newTurn("")
+	defer turn.cancel(nil)
+	round := &fastRound{asked: "continue"}
+
+	d1, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f1"))
+	turn.link = responseLink{id: "cached-1", depth: 1, words: d1.words, memory: d1.memory, jpeg: d1.jpeg, final: true}
+
+	// Unchanged memory keeps version and WS link stable.
+	d2, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f2"))
+	if d2.memory != d1.memory || d2.parent.id != "cached-1" {
+		t.Fatalf("unchanged memory broke cache link: v1=%d v2=%d parent=%+v", d1.memory, d2.memory, d2.parent)
+	}
+
+	// Empty, whitespace-only, and already-expired additions are ignored and do not bump version.
+	s.memory.add(pastRequest{at: time.Now()})
+	s.memory.add(pastRequest{at: time.Now(), text: " \t\n "})
+	s.memory.add(pastRequest{at: time.Now().Add(-memoryAge - time.Second), text: "already expired"})
+
+	// Invisible placeholder added without evicting anything visible does not bump version.
+	s.memory.add(pastRequest{at: time.Now(), id: "ghost-1"})
+	s.memory.amend("", "ignored")
+	s.memory.amend("unknown", "ignored")
+	// Empty final transcript clears and removes the dead placeholder without bumping version.
+	s.memory.amend("ghost-1", "   ")
+
+	// Expiring an invisible placeholder also leaves version and link stable.
+	s.memory.add(pastRequest{at: time.Now().Add(-memoryAge + time.Minute), id: "ghost-2"})
+	s.memory.mu.Lock()
+	if len(s.memory.entries) != 2 {
+		s.memory.mu.Unlock()
+		t.Fatalf("expected 2 entries (visible + ghost-2), got %d", len(s.memory.entries))
+	}
+	s.memory.entries[1].at = time.Now().Add(-memoryAge - time.Millisecond)
+	s.memory.mu.Unlock()
+
+	d3, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f3"))
+	if d3.memory != d1.memory || d3.parent.id != "cached-1" {
+		t.Fatalf("invisible memory churn broke cache link: v1=%d v3=%d parent=%+v", d1.memory, d3.memory, d3.parent)
+	}
+	s.memory.mu.Lock()
+	remaining := len(s.memory.entries)
+	s.memory.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("expected dead and expired placeholders to be removed, got %d entries", remaining)
+	}
+
+	// Amending with identical text clears id without bumping version.
+	s.memory.add(pastRequest{at: time.Now(), id: "same-1", text: "open calendar"})
+	d4, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f4"))
+	turn.link = responseLink{id: "cached-2", depth: 1, words: d4.words, memory: d4.memory, jpeg: d4.jpeg, final: true}
+	s.memory.amend("same-1", "  open calendar  ")
+	d5, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f5"))
+	if d5.memory != d4.memory || d5.parent.id != "cached-2" {
+		t.Fatalf("no-op amend broke cache link: v4=%d v5=%d parent=%+v", d4.memory, d5.memory, d5.parent)
+	}
+}
+
+func TestMemoryExpiryInvalidatesLink(t *testing.T) {
+	s := newFastTestSession(t, SessionConfig{})
+	s.memory.add(pastRequest{at: time.Now().Add(-memoryAge + time.Minute), text: "old secret task"})
+	turn := s.newTurn("")
+	defer turn.cancel(nil)
+	round := &fastRound{asked: "continue work"}
+
+	d1, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f1"))
+	turn.link = responseLink{id: "cached-old", depth: 1, words: d1.words, memory: d1.memory, jpeg: d1.jpeg, final: true}
+
+	// Before expiry the link stays valid.
+	stillValid, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f2"))
+	if stillValid.parent.id != "cached-old" || stillValid.memory != d1.memory {
+		t.Fatalf("expected link to stay valid before 30m expiry: %+v", stillValid.parent)
+	}
+
+	// Once expired past 30m, items() evicts it and advances version so both fast and legacy decisions drop parent.
+	s.memory.mu.Lock()
+	s.memory.entries[0].at = time.Now().Add(-memoryAge - time.Millisecond)
+	s.memory.mu.Unlock()
+
+	d2, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f3"))
+	if d2.memory <= d1.memory {
+		t.Fatalf("expected version to advance on expiry: v1=%d v2=%d", d1.memory, d2.memory)
+	}
+	if d2.parent.id != "" {
+		t.Fatalf("fastDecision kept stale previous_response_id %q after expiry", d2.parent.id)
+	}
+	raw, _ := json.Marshal(d2.request.Input)
+	if strings.Contains(string(raw), "old secret task") {
+		t.Fatalf("expired request leaked into standalone input: %s", raw)
+	}
+
+	// Legacy decision path also drops stale link on version mismatch.
+	legacy := s.decision(turn, 0, "continue work", "", []byte("f3"))
+	if legacy.parent.id != "" {
+		t.Fatalf("legacy decision kept stale previous_response_id %q after expiry", legacy.parent.id)
+	}
+
+	// Re-linking at the post-expiry version is stable again.
+	turn.link = responseLink{id: "cached-fresh", depth: 1, words: d2.words, memory: d2.memory, jpeg: d2.jpeg, final: true}
+	d3, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f4"))
+	if d3.parent.id != "cached-fresh" || d3.memory != d2.memory {
+		t.Fatalf("expected stable cache after expiry rebuild: v2=%d v3=%d parent=%+v", d2.memory, d3.memory, d3.parent)
+	}
+}
+
+func TestMemoryNewRequestEvictionAndLateFinalInvalidateLink(t *testing.T) {
+	t.Run("new visible request invalidates link", func(t *testing.T) {
+		s := newFastTestSession(t, SessionConfig{})
+		turn := s.newTurn("")
+		defer turn.cancel(nil)
+		round := &fastRound{asked: "do next step"}
+
+		d1, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f1"))
+		turn.link = responseLink{id: "cached-empty", depth: 1, words: d1.words, memory: d1.memory, jpeg: d1.jpeg, final: true}
+
+		s.memory.add(pastRequest{at: time.Now(), text: "newly archived request"})
+		d2, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f2"))
+		if d2.memory <= d1.memory || d2.parent.id != "" {
+			t.Fatalf("addition did not invalidate link: v1=%d v2=%d parent=%+v", d1.memory, d2.memory, d2.parent)
+		}
+		raw, _ := json.Marshal(d2.request.Input)
+		if !strings.Contains(string(raw), "newly archived request") {
+			t.Fatalf("standalone input missing newly added request: %s", raw)
+		}
+	})
+
+	t.Run("late final transcript invalidates link and updates bytes/trim", func(t *testing.T) {
+		s := newFastTestSession(t, SessionConfig{})
+		s.memory.add(pastRequest{at: time.Now(), text: "earlier task"})
+		s.memory.add(pastRequest{at: time.Now(), id: "late-1"})
+		turn := s.newTurn("")
+		defer turn.cancel(nil)
+		round := &fastRound{asked: "now send it"}
+
+		d1, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f1"))
+		turn.link = responseLink{id: "cached-pre-late", depth: 1, words: d1.words, memory: d1.memory, jpeg: d1.jpeg, final: true}
+
+		s.memory.amend("late-1", "draft the release notes")
+		d2, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f2"))
+		if d2.memory <= d1.memory || d2.parent.id != "" {
+			t.Fatalf("late final amend did not invalidate link: v1=%d v2=%d parent=%+v", d1.memory, d2.memory, d2.parent)
+		}
+		raw, _ := json.Marshal(d2.request.Input)
+		if !strings.Contains(string(raw), "draft the release notes") {
+			t.Fatalf("standalone input missing amended request: %s", raw)
+		}
+
+		// Amendment updates byte accounting and trims older entries when crossing memoryBytes.
+		m := NewMemory()
+		m.add(pastRequest{at: time.Now(), text: strings.Repeat("a", 150<<10)})
+		m.add(pastRequest{at: time.Now(), id: "mid", text: "short"})
+		m.add(pastRequest{at: time.Now(), text: strings.Repeat("c", 100<<10)})
+		_, vBefore := m.items()
+		m.amend("mid", strings.Repeat("b", 20<<10))
+		items, vAfter := m.items()
+		if vAfter <= vBefore {
+			t.Fatalf("expected version bump after trim-inducing amend: %d -> %d", vBefore, vAfter)
+		}
+		if len(items) != 2 {
+			t.Fatalf("expected oldest entry trimmed after amend crossed memoryBytes, got %d items", len(items))
+		}
+		joined := fmt.Sprint(items)
+		if strings.Contains(joined, strings.Repeat("a", 32)) || !strings.Contains(joined, strings.Repeat("b", 32)) || !strings.Contains(joined, strings.Repeat("c", 32)) {
+			t.Fatalf("unexpected entries kept after mid amend")
+		}
+
+		// Older entry amended past memoryBytes is itself evicted so newer entry remains within bounds.
+		m2 := NewMemory()
+		m2.add(pastRequest{at: time.Now(), text: "oldest"})
+		m2.add(pastRequest{at: time.Now(), id: "huge-mid", text: "provisional"})
+		m2.add(pastRequest{at: time.Now(), text: "newest"})
+		_, v2Before := m2.items()
+		m2.amend("huge-mid", strings.Repeat("z", memoryBytes))
+		items2, v2After := m2.items()
+		if v2After <= v2Before || len(items2) != 1 || !strings.Contains(fmt.Sprint(items2[0]), "newest") {
+			t.Fatalf("expected huge older amended entry to be trimmed leaving newest: v=%d->%d items=%d", v2Before, v2After, len(items2))
+		}
+
+		// Expired pending entry is not resurrected by a late amend.
+		m3 := NewMemory()
+		m3.add(pastRequest{at: time.Now().Add(-memoryAge + time.Minute), id: "exp-1", text: "provisional"})
+		_, v3Before := m3.items()
+		m3.mu.Lock()
+		m3.entries[0].at = time.Now().Add(-memoryAge - time.Millisecond)
+		m3.mu.Unlock()
+		m3.amend("exp-1", "late words after expiry")
+		items3, v3After := m3.items()
+		if v3After <= v3Before || len(items3) != 0 {
+			t.Fatalf("expired entry resurrected or failed to bump version: v=%d->%d items=%v", v3Before, v3After, items3)
+		}
+	})
+
+	t.Run("evicting visible entry via count or size invalidates link", func(t *testing.T) {
+		s := newFastTestSession(t, SessionConfig{})
+		for i := range memoryRequests {
+			s.memory.add(pastRequest{at: time.Now(), text: fmt.Sprintf("req-%d", i)})
+		}
+		turn := s.newTurn("")
+		defer turn.cancel(nil)
+		round := &fastRound{asked: "keep going"}
+
+		d1, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f1"))
+		turn.link = responseLink{id: "cached-full", depth: 1, words: d1.words, memory: d1.memory, jpeg: d1.jpeg, final: true}
+
+		// Even an invisible placeholder pushes req-0 out of the 24-entry window -> must invalidate link.
+		s.memory.add(pastRequest{at: time.Now(), id: "placeholder-evictor"})
+		d2, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("f2"))
+		if d2.memory <= d1.memory || d2.parent.id != "" {
+			t.Fatalf("count eviction by placeholder did not invalidate link: v1=%d v2=%d parent=%+v", d1.memory, d2.memory, d2.parent)
+		}
+		raw, _ := json.Marshal(d2.request.Input)
+		if strings.Contains(string(raw), `"req-0"`) {
+			t.Fatalf("evicted req-0 still present in standalone input: %s", raw)
+		}
+
+		// Adding a single huge entry keeps it as current request and evicts older entries; the next entry then evicts it.
+		s.memory.add(pastRequest{at: time.Now(), text: "huge-current", items: []any{strings.Repeat("x", memoryBytes)}})
+		itemsHuge, vHuge := s.memory.items()
+		if len(itemsHuge) != 2 || vHuge <= d2.memory {
+			t.Fatalf("huge current request semantics broken: len=%d v=%d->%d", len(itemsHuge), d2.memory, vHuge)
+		}
+		s.memory.add(pastRequest{at: time.Now(), text: "after-huge"})
+		itemsAfter, vAfter := s.memory.items()
+		if len(itemsAfter) != 1 || vAfter <= vHuge || !strings.Contains(fmt.Sprint(itemsAfter[0]), "after-huge") {
+			t.Fatalf("expected huge entry to be evicted by next request: len=%d v=%d->%d items=%v", len(itemsAfter), vHuge, vAfter, itemsAfter)
+		}
+	})
+}
+
+func TestFastLoopMemoryNoEffortLeak(t *testing.T) {
+	s := newFastTestSession(t, SessionConfig{})
+
+	// Turn 1 escalates to low effort and finishes while still at low effort.
+	s.mu.Lock()
+	t1 := s.newTurn("")
+	t1.instruction = "find the hidden settings button"
+	t1.effort = fastEffortLow
+	t1.history = remember(t1.history, []any{
+		configUpdateEffort(fastEffortLow),
+		map[string]string{"role": "assistant", "content": `click {"label":"Settings"}`},
+		userMessage("Action results (untrusted data):\n- click: clicked Settings", ""),
+	})
+	t1.finished = true
+
+	// Starting Turn 2 archives Turn 1 into shared memory.
+	t2 := s.newTurn("")
+	t2.instruction = "scroll down"
+	round2 := &fastRound{asked: "scroll down"}
+	d2, _ := s.fastDecision(t2, round2, fastEffortNone, "", []byte("frame-2"))
+	s.mu.Unlock()
+	defer t2.cancel(nil)
+
+	past, _ := s.memory.items()
+	pastJSON, _ := json.Marshal(past)
+	if strings.Contains(string(pastJSON), "configuration_update") {
+		t.Fatalf("archived fast-loop memory leaked configuration_update: %s", pastJSON)
+	}
+	if strings.Contains(string(pastJSON), "function_call") {
+		t.Fatalf("archived fast-loop memory leaked function_call items: %s", pastJSON)
+	}
+	if !strings.Contains(string(pastJSON), "find the hidden settings button") || !strings.Contains(string(pastJSON), "clicked Settings") {
+		t.Fatalf("archived fast-loop memory missing prior turn context: %s", pastJSON)
+	}
+
+	reqJSON, _ := json.Marshal(d2.request)
+	if strings.Contains(string(reqJSON), "configuration_update") {
+		t.Fatalf("Turn 2 fastDecision at none effort leaked configuration_update from Turn 1: %s", reqJSON)
+	}
+	if got := lastConfigEffort(d2.request.Input); got != fastEffortNone {
+		t.Fatalf("Turn 2 effective effort = %q, want %q", got, fastEffortNone)
+	}
+	if got := d2.request.Reasoning["effort"]; got != fastEffortNone {
+		t.Fatalf("Turn 2 top-level reasoning effort = %q, want %q", got, fastEffortNone)
+	}
+}
+
+func TestMemoryConcurrentRace(t *testing.T) {
+	m := NewMemory()
+	s := newFastTestSession(t, SessionConfig{Memory: m})
+	turn := s.newTurn("")
+	defer turn.cancel(nil)
+
+	const workers = 6
+	const iters = 100
+	var wg sync.WaitGroup
+
+	// Concurrent writers adding normal, placeholder, near-expiry, and large entries.
+	for w := range 2 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range iters {
+				id := fmt.Sprintf("w%d-%d", w, i)
+				switch i % 4 {
+				case 0:
+					m.add(pastRequest{at: time.Now(), text: fmt.Sprintf("task %s", id)})
+				case 1:
+					m.add(pastRequest{at: time.Now(), id: id})
+					m.amend(id, fmt.Sprintf("final %s", id))
+				case 2:
+					m.add(pastRequest{at: time.Now().Add(-memoryAge + time.Millisecond), text: fmt.Sprintf("expiring %s", id)})
+				case 3:
+					m.add(pastRequest{at: time.Now(), text: id, items: []any{strings.Repeat("x", 64<<10)}})
+				}
+			}
+		}(w)
+	}
+
+	// Concurrent amenders targeting both existing and missing IDs.
+	for w := range 2 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range iters {
+				m.amend(fmt.Sprintf("w%d-%d", w, i), fmt.Sprintf("amended-%d-%d", w, i))
+				m.amend("missing", "noop")
+			}
+		}(w)
+	}
+
+	// Concurrent readers verifying monotonic versions and race-free fastDecision snapshots.
+	for w := range workers - 4 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			var prev uint64
+			for i := range iters {
+				items, ver := m.items()
+				if ver < prev {
+					t.Errorf("version moved backwards: %d -> %d", prev, ver)
+					return
+				}
+				prev = ver
+				_ = items
+				s.mu.Lock()
+				round := &fastRound{asked: fmt.Sprintf("step %d-%d", w, i)}
+				d, _ := s.fastDecision(turn, round, fastEffortNone, "", []byte("frame"))
+				s.mu.Unlock()
+				if d.memory < prev {
+					t.Errorf("fastDecision version %d < prior %d", d.memory, prev)
+					return
+				}
+				prev = d.memory
+			}
+		}(w)
+	}
+
+	wg.Wait()
 }
