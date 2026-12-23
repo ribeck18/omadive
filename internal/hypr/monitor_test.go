@@ -14,11 +14,11 @@ import (
 func TestResolveMonitor(t *testing.T) {
 	// Mixed scale, negative origins, rotated monitor, and a disabled output.
 	monitors := []Monitor{
-		{ID: 0, Name: "DP-1", Width: 5120, Height: 2880, Scale: 2, X: -2560, Y: 0, Focused: false},       // [-2560, 0) x [0, 1440)
-		{ID: 1, Name: "eDP-1", Width: 2880, Height: 1800, Scale: 1.5, X: 0, Y: 0, Focused: true},         // [0, 1920) x [0, 1200)
-		{ID: 2, Name: "HDMI-A-1", Width: 3840, Height: 2160, Scale: 2, X: 1920, Y: 0, Transform: 1},      // [1920, 3000) x [0, 1920)
-		{ID: 3, Name: "DP-2", Width: 1920, Height: 1080, Scale: 1, X: 0, Y: -1080, Focused: false},       // [0, 1920) x [-1080, 0)
-		{ID: 4, Name: "DP-OFF", Width: 1920, Height: 1080, Scale: 1, X: 0, Y: 1200, Disabled: true},      // disabled: ignored
+		{ID: 0, Name: "DP-1", Width: 5120, Height: 2880, Scale: 2, X: -2560, Y: 0, Focused: false},  // [-2560, 0) x [0, 1440)
+		{ID: 1, Name: "eDP-1", Width: 2880, Height: 1800, Scale: 1.5, X: 0, Y: 0, Focused: true},    // [0, 1920) x [0, 1200)
+		{ID: 2, Name: "HDMI-A-1", Width: 3840, Height: 2160, Scale: 2, X: 1920, Y: 0, Transform: 1}, // [1920, 3000) x [0, 1920)
+		{ID: 3, Name: "DP-2", Width: 1920, Height: 1080, Scale: 1, X: 0, Y: -1080, Focused: false},  // [0, 1920) x [-1080, 0)
+		{ID: 4, Name: "DP-OFF", Width: 1920, Height: 1080, Scale: 1, X: 0, Y: 1200, Disabled: true}, // disabled: ignored
 	}
 
 	cases := []struct {
@@ -153,6 +153,11 @@ func (f *fakeHyprSocket) dispatches() []string {
 }
 
 func TestFocusMonitorValidateDispatchVerify(t *testing.T) {
+	switchTo := func(c *Client, ctx context.Context, target string) (Monitor, bool, error) {
+		return SwitchMonitor(ctx, c.Monitors, func(_ context.Context, name string) error {
+			return c.FocusMonitorByName(name)
+		}, target)
+	}
 	initial := []Monitor{
 		{ID: 0, Name: "DP-1", Width: 5120, Height: 2880, Scale: 2, X: -2560, Y: 0, Focused: false},
 		{ID: 1, Name: "eDP-1", Width: 1920, Height: 1080, Scale: 1, X: 0, Y: 0, Focused: true},
@@ -160,7 +165,7 @@ func TestFocusMonitorValidateDispatchVerify(t *testing.T) {
 
 	t.Run("rejects invalid target without dispatching", func(t *testing.T) {
 		c, fake := startFakeHypr(t, initial, nil)
-		if _, err := c.FocusMonitor(t.Context(), "HDMI-99"); err == nil {
+		if _, _, err := switchTo(c, t.Context(), "HDMI-99"); err == nil {
 			t.Fatal("expected error for unknown monitor")
 		}
 		if d := fake.dispatches(); len(d) != 0 {
@@ -177,11 +182,11 @@ func TestFocusMonitorValidateDispatchVerify(t *testing.T) {
 			}
 			return "bad cmd"
 		})
-		got, err := c.FocusMonitor(t.Context(), "left")
+		got, changed, err := switchTo(c, t.Context(), "left")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Name != "DP-1" || !got.Focused {
+		if !changed || got.Name != "DP-1" || !got.Focused {
 			t.Fatalf("got %+v, want focused DP-1", got)
 		}
 		if d := fake.dispatches(); len(d) != 1 || d[0] != `dispatch hl.dsp.focus({monitor="DP-1"})` {
@@ -201,11 +206,11 @@ func TestFocusMonitorValidateDispatchVerify(t *testing.T) {
 			}
 			return "bad cmd"
 		})
-		got, err := c.FocusMonitor(t.Context(), "0")
+		got, changed, err := switchTo(c, t.Context(), "0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Name != "DP-1" || !got.Focused {
+		if !changed || got.Name != "DP-1" || !got.Focused {
 			t.Fatalf("got %+v", got)
 		}
 		if d := fake.dispatches(); len(d) != 2 {
@@ -215,8 +220,8 @@ func TestFocusMonitorValidateDispatchVerify(t *testing.T) {
 
 	t.Run("already focused skips dispatch", func(t *testing.T) {
 		c, fake := startFakeHypr(t, initial, nil)
-		got, err := c.FocusMonitor(t.Context(), "eDP-1")
-		if err != nil || got.Name != "eDP-1" {
+		got, changed, err := switchTo(c, t.Context(), "eDP-1")
+		if err != nil || changed || got.Name != "eDP-1" {
 			t.Fatalf("got %+v, %v", got, err)
 		}
 		if d := fake.dispatches(); len(d) != 0 {
@@ -228,7 +233,7 @@ func TestFocusMonitorValidateDispatchVerify(t *testing.T) {
 		c, _ := startFakeHypr(t, initial, func(cmd string) string {
 			return "ok" // claims ok, never moves focus
 		})
-		_, err := c.FocusMonitor(t.Context(), "DP-1")
+		_, _, err := switchTo(c, t.Context(), "DP-1")
 		if err == nil || !strings.Contains(err.Error(), "verification failed") {
 			t.Fatalf("expected verification error, got %v", err)
 		}
@@ -239,13 +244,33 @@ func TestFocusMonitorValidateDispatchVerify(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(t.Context())
 		stop := errors.New("paused")
 		cancel(stop)
-		if _, err := c.FocusMonitor(ctx, "DP-1"); !errors.Is(err, stop) {
+		if _, _, err := switchTo(c, ctx, "DP-1"); !errors.Is(err, stop) {
 			t.Fatalf("got %v, want %v", err, stop)
 		}
 		if d := fake.dispatches(); len(d) != 0 {
 			t.Fatalf("dispatched after cancel: %q", d)
 		}
 	})
+}
+
+func TestSwitchMonitorRequiresOneFocusedOutput(t *testing.T) {
+	ms := []Monitor{{Name: "a", Width: 800, Height: 600}, {Name: "b", Width: 800, Height: 600, X: 800}}
+	if _, err := ResolveMonitor(ms, "right"); err == nil {
+		t.Fatal("direction resolved without a focused output")
+	}
+	ms[0].Focused, ms[1].Focused = true, true
+	if _, err := ResolveMonitor(ms, "right"); err == nil {
+		t.Fatal("direction resolved with ambiguous focus")
+	}
+	attempts := 0
+	m, err := VerifyFocusedMonitor(t.Context(), func() ([]Monitor, error) {
+		attempts++
+		ms[0].Focused = attempts == 1
+		return ms, nil
+	}, "b")
+	if err != nil || m.Name != "b" || attempts != 2 {
+		t.Fatalf("focused %q after %d checks, want b after 2, err=%v", m.Name, attempts, err)
+	}
 }
 
 func TestFormatMonitors(t *testing.T) {

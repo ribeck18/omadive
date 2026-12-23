@@ -223,42 +223,15 @@ func (h *Hands) switchMonitor(ctx context.Context, a Action) (string, error) {
 	if h.Monitors == nil || h.FocusMonitor == nil {
 		return "", errors.New("monitor switching unavailable")
 	}
-	ms, err := h.Monitors()
+	m, changed, err := hypr.SwitchMonitor(ctx, h.Monitors, h.FocusMonitor, a.Text)
 	if err != nil {
 		return "", err
 	}
-	want, err := hypr.ResolveMonitor(ms, a.Text)
-	if err != nil {
-		return "", err
-	}
-	if soleFocusedMonitor(hypr.ActiveMonitors(ms), want.Name) {
-		return "already focused on monitor " + hypr.FormatMonitor(want), nil
-	}
-	if err := context.Cause(ctx); err != nil {
-		return "", err
-	}
-	if err := h.FocusMonitor(ctx, want.Name); err != nil {
-		return "", err
-	}
-	got, err := hypr.VerifyFocusedMonitor(ctx, h.Monitors, want.Name)
-	if err != nil {
-		return "", err
+	if !changed {
+		return "already focused on monitor " + hypr.FormatMonitor(m), nil
 	}
 	h.Rebaseline()
-	return "focused monitor " + hypr.FormatMonitor(got), nil
-}
-
-func soleFocusedMonitor(active []hypr.Monitor, name string) bool {
-	found := false
-	for _, m := range active {
-		if m.Focused {
-			if m.Name != name {
-				return false
-			}
-			found = true
-		}
-	}
-	return found
+	return "focused monitor " + hypr.FormatMonitor(m), nil
 }
 
 func validNormCoord(p *float64) bool {

@@ -65,15 +65,14 @@ func ResolveMonitor(monitors []Monitor, target string) (Monitor, error) {
 		}
 	}
 
-	// Direction relative to the currently focused active monitor.
+	// Direction relative to the one focused active monitor. A disabled or
+	// disconnected focused output, or several focused outputs, leave no
+	// trustworthy anchor, so refuse rather than guess.
 	switch dir := strings.ToLower(raw); dir {
 	case "left", "right", "up", "down":
-		cur := active[0]
-		for _, m := range active {
-			if m.Focused {
-				cur = m
-				break
-			}
+		cur, ok := soleFocused(active)
+		if !ok {
+			return Monitor{}, fmt.Errorf("cannot resolve %s: exactly one active monitor must be focused (active: %s)", dir, monitorSummaryList(active))
 		}
 		next, ok := neighborMonitor(active, cur, dir)
 		if !ok {
@@ -294,8 +293,32 @@ func (c *Client) FocusMonitorByName(name string) error {
 	return err
 }
 
-// VerifyFocusedMonitor polls list until the output named wantName is focused
-// or the bounded verification window / ctx expires.
+// soleFocused returns the active output when exactly one active output is
+// focused.
+func soleFocused(active []Monitor) (Monitor, bool) {
+	var cur Monitor
+	n := 0
+	for _, m := range active {
+		if m.Focused {
+			cur = m
+			n++
+		}
+	}
+	return cur, n == 1
+}
+
+func focusedNames(active []Monitor) string {
+	var names []string
+	for _, m := range active {
+		if m.Focused {
+			names = append(names, m.Name)
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
+// VerifyFocusedMonitor polls list until the output named wantName is the only
+// focused active output or the bounded verification window / ctx expires.
 func VerifyFocusedMonitor(ctx context.Context, list func() ([]Monitor, error), wantName string) (Monitor, error) {
 	if err := context.Cause(ctx); err != nil {
 		return Monitor{}, err
@@ -321,15 +344,11 @@ func VerifyFocusedMonitor(ctx context.Context, list func() ([]Monitor, error), w
 			continue
 		}
 		lastErr = nil
-		lastFocused = ""
-		for _, m := range ActiveMonitors(ms) {
-			if m.Focused {
-				if m.Name == wantName {
-					return m, nil
-				}
-				lastFocused = m.Name
-			}
+		active := ActiveMonitors(ms)
+		if m, ok := soleFocused(active); ok && m.Name == wantName {
+			return m, nil
 		}
+		lastFocused = focusedNames(active)
 	}
 	if lastErr != nil {
 		return Monitor{}, fmt.Errorf("verify focused monitor %s: %w", wantName, lastErr)
@@ -340,43 +359,36 @@ func VerifyFocusedMonitor(ctx context.Context, list func() ([]Monitor, error), w
 	return Monitor{}, fmt.Errorf("monitor focus verification failed: %s is not focused", wantName)
 }
 
-// FocusMonitor validates target against actual active outputs, dispatches the
-// focus change, and verifies that the requested output became focused.
-func (c *Client) FocusMonitor(ctx context.Context, target string) (Monitor, error) {
+// SwitchMonitor is the one monitor-switch routine: it validates target against
+// the active outputs, reports changed=false without dispatching when the target
+// is already the only focused output, otherwise dispatches focus and verifies
+// that the target became the only focused output.
+func SwitchMonitor(ctx context.Context, list func() ([]Monitor, error), focus func(ctx context.Context, name string) error, target string) (m Monitor, changed bool, err error) {
 	if err := context.Cause(ctx); err != nil {
-		return Monitor{}, err
+		return Monitor{}, false, err
 	}
-	ms, err := c.Monitors()
+	ms, err := list()
 	if err != nil {
-		return Monitor{}, err
+		return Monitor{}, false, err
 	}
 	want, err := ResolveMonitor(ms, target)
 	if err != nil {
-		return Monitor{}, err
+		return Monitor{}, false, err
 	}
-	if alreadySoleFocused(ActiveMonitors(ms), want.Name) {
-		return want, nil
+	if cur, ok := soleFocused(ActiveMonitors(ms)); ok && cur.Name == want.Name {
+		return cur, false, nil
 	}
 	if err := context.Cause(ctx); err != nil {
-		return Monitor{}, err
+		return Monitor{}, false, err
 	}
-	if err := c.FocusMonitorByName(want.Name); err != nil {
-		return Monitor{}, err
+	if err := focus(ctx, want.Name); err != nil {
+		return Monitor{}, false, err
 	}
-	return VerifyFocusedMonitor(ctx, c.Monitors, want.Name)
-}
-
-func alreadySoleFocused(active []Monitor, name string) bool {
-	found := false
-	for _, m := range active {
-		if m.Focused {
-			if m.Name != name {
-				return false
-			}
-			found = true
-		}
+	got, err := VerifyFocusedMonitor(ctx, list, want.Name)
+	if err != nil {
+		return Monitor{}, false, err
 	}
-	return found
+	return got, true, nil
 }
 
 // FormatMonitor returns a concise one-line description of one output.
