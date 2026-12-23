@@ -13,10 +13,12 @@ import (
 )
 
 const (
-	fastEffortNone        = "none"
-	fastEffortLow         = "low"
-	fastMaxConcurrency    = 5
-	fastMaxInvalidRetries = 1
+	fastEffortNone     = "none"
+	fastEffortLow      = "low"
+	fastMaxConcurrency = 5
+	// Looks in a row that may fail. Those in flight often fail together, so
+	// only the one after a full burst shows that the trouble persists.
+	fastMaxFailures = fastMaxConcurrency
 )
 
 var (
@@ -25,6 +27,7 @@ var (
 	fastRecoveryDelay = 500 * time.Millisecond
 
 	errSiblingWon  = errors.New("another look won")
+	errRoundFailed = errors.New("another look failed for good")
 	errStepFailed  = errors.New("step failed")
 	errPaused      = errors.New("paused")
 	errEscalated   = errors.New("escalated")
@@ -62,8 +65,9 @@ type fastRound struct {
 	recoveryGen   uint64
 	recoveryDone  bool
 
-	invalidRetries int
-	closed         bool
+	failures  int       // looks that failed since one last succeeded
+	invalidAt time.Time // the first malformed one of them, retried once
+	closed    bool
 }
 
 // fastCandidate represents one in-flight look within a fastRound and implements
@@ -1162,39 +1166,10 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 
 	if err != nil {
 		s.decidedFast(c, out, err)
-		if len(r.candidates) > 0 {
-			if errors.Is(err, errInvalidOutput) && len(out.begun) == 0 && len(c.sent) == 0 {
-				t.effort = fastEffortLow
-				t.clearLink()
-			}
-			s.maybeScheduleFastLook(t, r, false)
-			return
-		}
-		if c.revision != 0 && t.committed {
-			out.timing.Dropped = "failed"
-			out.timing.Effort = c.effort
-			r.close(nil)
-			t.round = nil
-			s.post(t, Event{Kind: EventTurnEnd, Live: c.revision, Decision: out.timing})
-			s.resumeDeferredFinalFast(t)
-			return
-		}
-		// Bounded low-effort recovery on a malformed response when NO valid
-		// command has been exposed to the desktop. Never retry exposed actions.
-		if errors.Is(err, errInvalidOutput) && len(out.begun) == 0 && len(c.sent) == 0 && r.invalidRetries < fastMaxInvalidRetries {
-			r.invalidRetries++
-			t.effort = fastEffortLow
-			t.clearLink()
-			r.stopTimers()
-			r.lastLookFrame = nil
-			s.launchFastLook(t, r, s.roundFrame(t, r))
-			return
-		}
-		r.close(nil)
-		t.round = nil
-		s.post(t, Event{Kind: EventError, Err: err, Live: c.revision})
+		s.failCandidate(c, out, err)
 		return
 	}
+	r.failures, r.invalidAt = 0, time.Time{} // even a yield is a working answer
 
 	var actionable []Event
 	var hasYield, hasEscalate bool
@@ -1317,6 +1292,66 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		}
 		s.maybeScheduleFastLook(t, r, false)
 	}
+}
+
+// Under s.mu. A look has failed while its round has no winner, so nothing has
+// reached the desktop yet. Another look may still do better, unless the provider
+// turned us down for good or the retries didn't help either.
+func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err error) {
+	t, r := c.t, c.round
+	r.failures++
+	fail := func(err error) {
+		r.close(errRoundFailed)
+		t.round = nil
+		s.post(t, Event{Kind: EventError, Err: err, Live: c.revision})
+	}
+	if errors.Is(err, errProviderRejected) {
+		fail(explainRejection(err))
+		return
+	}
+
+	// Once the user stops or resumes speaking, the next request takes over.
+	// This round starts no more looks and its failures must not end that one.
+	others := len(r.candidates) > 0
+	superseded := c.revision != 0 && t.committed || c.revision == 0 && !t.finalized
+	if superseded && !others {
+		r.close(nil)
+		t.round = nil
+		if c.revision != 0 {
+			out.timing.Dropped = "failed"
+			out.timing.Effort = c.effort
+			s.post(t, Event{Kind: EventTurnEnd, Live: c.revision, Decision: out.timing})
+		}
+		s.resumeDeferredFinalFast(t)
+		return
+	}
+
+	// A malformed response gets a single retry at low effort. Looks already in
+	// flight by then were not that retry.
+	malformed := errors.Is(err, errInvalidOutput)
+	retry := others
+	if malformed {
+		retry = r.invalidAt.IsZero() || c.started.Before(r.invalidAt)
+	}
+	exposed := len(out.begun) != 0 || len(c.sent) != 0
+	if !superseded && (!retry || exposed || r.failures > fastMaxFailures) {
+		fail(err)
+		return
+	}
+	if malformed {
+		if r.invalidAt.IsZero() {
+			r.invalidAt = time.Now()
+		}
+		t.effort = fastEffortLow
+		t.clearLink()
+		if !others {
+			r.stopTimers()
+			r.lastLookFrame = nil
+			s.launchFastLook(t, r, s.roundFrame(t, r))
+			return
+		}
+	}
+	s.maybeScheduleFastLook(t, r, false)
 }
 
 // Under s.mu. Finalizes the winning candidate once its response stream has ended.

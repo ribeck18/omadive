@@ -198,12 +198,8 @@ func (c responsesClient) decode(resp *http.Response) (responseData, error) {
 	var data responseData
 	// Never send error bodies (which can quote user input) to the daemon log.
 	err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data)
-	if resp.StatusCode != http.StatusOK || data.Error.Code != "" {
-		code := data.Error.Code
-		if code == "" {
-			code = data.Error.Type
-		}
-		return data, redactKey(fmt.Errorf("OpenAI Responses HTTP %d %s", resp.StatusCode, code), c.key)
+	if resp.StatusCode != http.StatusOK || data.Error.Code != "" || data.Error.Type != "" {
+		return data, httpFailure(resp.StatusCode, data.Error.Code, data.Error.Type, c.key)
 	}
 	if err != nil {
 		return data, fmt.Errorf("OpenAI Responses: %w", err)
@@ -277,8 +273,8 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 		case "response.incomplete":
 			return out, fmt.Errorf("%w: incomplete response", errInvalidOutput)
 		case "response.failed", "error":
-			code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code, e.Response.Error.Type, e.Error.Type)
-			return out, redactKey(fmt.Errorf("OpenAI Responses failed %s", code), c.key)
+			code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
+			return out, httpFailure(http.StatusOK, code, firstNonEmpty(e.Response.Error.Type, e.Error.Type), c.key)
 		}
 		if err := calls.event(e); err != nil {
 			return out, err
