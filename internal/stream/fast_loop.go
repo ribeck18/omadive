@@ -1216,7 +1216,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 	}
 
 	// Plaintext assistant reply with no command calls (final/typed only).
-	if out.text != "" && !hasYield && !hasEscalate && c.revision == 0 {
+	if strings.TrimSpace(out.text) != "" && !hasYield && !hasEscalate && c.revision == 0 {
 		r.winner = c
 		r.winnerDone = true
 		r.stopTimers()
