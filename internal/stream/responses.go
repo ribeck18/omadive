@@ -396,6 +396,7 @@ type commandItem struct {
 	Type    string        `json:"type"`
 	Role    string        `json:"role"`
 	Status  string        `json:"status"`
+	Phase   string        `json:"phase"`
 	Content []commandPart `json:"content"`
 }
 
@@ -418,6 +419,7 @@ type callReader struct {
 	msgIndex    int
 	msgID       string
 	msgDone     bool
+	msgPhase    string
 	partBound   bool
 	partIndex   int
 	partDone    bool
@@ -517,7 +519,27 @@ func (r *callReader) flushHeld() error {
 	return nil
 }
 
-func (r *callReader) bindCommandMessage(outputIndex int, itemID string) error {
+// afterMessage reports an event that follows the finished command message.
+// A second message often restates the first (phase commentary, then
+// final_answer) and nothing on the wire tells that from a continuation, so
+// running its lines could repeat a click. Only the event type, indexes and
+// known phases are reported, never IDs or text from the provider.
+func (r *callReader) afterMessage(e responseEvent, item commandItem) error {
+	phase := func(p string) string {
+		switch p {
+		case "commentary", "final_answer":
+			return p
+		case "":
+			return "unset"
+		}
+		return "unknown"
+	}
+	return fmt.Errorf("command stream event after message completed: %s output=%d phase=%s, completed output=%d phase=%s, same_id=%t",
+		e.Type, e.OutputIndex, phase(item.Phase), r.msgIndex, phase(r.msgPhase), item.ID != "" && item.ID == r.msgID)
+}
+
+func (r *callReader) bindCommandMessage(e responseEvent, item commandItem) error {
+	outputIndex, itemID := e.OutputIndex, item.ID
 	if outputIndex < 0 {
 		return r.failCmd(errors.New("negative output index in command stream"))
 	}
@@ -525,7 +547,7 @@ func (r *callReader) bindCommandMessage(outputIndex int, itemID string) error {
 		return r.failCmd(errors.New("command stream output index collides with non-message item"))
 	}
 	if r.msgDone {
-		return r.failCmd(errors.New("command stream event after message completed"))
+		return r.failCmd(r.afterMessage(e, item))
 	}
 	if r.msgBound {
 		if outputIndex != r.msgIndex {
@@ -616,7 +638,7 @@ func (r *callReader) validateMessageParts(parts []commandPart, done bool) (text 
 func (r *callReader) commandEvent(e responseEvent) error {
 	switch e.Type {
 	case "response.output_text.delta":
-		if err := r.bindCommandMessage(e.OutputIndex, e.ItemID); err != nil {
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
 			return err
 		}
 		if err := r.bindCommandPart(e.ContentIndex, false); err != nil {
@@ -638,7 +660,7 @@ func (r *callReader) commandEvent(e responseEvent) error {
 			return r.failCmd(err)
 		}
 	case "response.output_text.done":
-		if err := r.bindCommandMessage(e.OutputIndex, e.ItemID); err != nil {
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
 			return err
 		}
 		if err := r.bindCommandPart(e.ContentIndex, true); err != nil {
@@ -655,7 +677,7 @@ func (r *callReader) commandEvent(e responseEvent) error {
 		r.hasDoneText = true
 		r.doneText = e.Text
 	case "response.content_part.added", "response.content_part.done":
-		if err := r.bindCommandMessage(e.OutputIndex, e.ItemID); err != nil {
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
 			return err
 		}
 		var part commandPart
@@ -692,7 +714,7 @@ func (r *callReader) commandEvent(e responseEvent) error {
 			return r.failCmd(fmt.Errorf("unexpected content part %q in command stream", part.Type))
 		}
 	case "response.refusal.delta", "response.refusal.done":
-		if err := r.bindCommandMessage(e.OutputIndex, e.ItemID); err != nil {
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
 			return err
 		}
 		if e.ContentIndex < 0 {
@@ -735,7 +757,7 @@ func (r *callReader) commandEvent(e responseEvent) error {
 			} else if item.Status != "" && item.Status != "in_progress" && item.Status != "completed" {
 				return r.failCmd(fmt.Errorf("invalid message item status %q", item.Status))
 			}
-			if err := r.bindCommandMessage(e.OutputIndex, item.ID); err != nil {
+			if err := r.bindCommandMessage(e, item); err != nil {
 				return err
 			}
 			text, hasText, hasRefusal, textIdx, err := r.validateMessageParts(item.Content, isDone)
@@ -757,7 +779,7 @@ func (r *callReader) commandEvent(e responseEvent) error {
 				}
 			}
 			if isDone {
-				r.msgDone = true
+				r.msgDone, r.msgPhase = true, item.Phase
 			}
 		default:
 			return r.failCmd(fmt.Errorf("unexpected output item %q in command stream", item.Type))
