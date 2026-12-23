@@ -10,15 +10,17 @@ otherwise empty desktop and take private windows out of view.
 
 ## Start the checkout
 
-Build in the repository, then switch to the new binary when it is safe to
+Use the repository root. The build step is optional if you already have
+the current `bin/omadive-fast` binary. Switch only when it is safe to
 interrupt the running session. The checkout launcher also links the shell
-plugin. The daemon can start listening immediately.
+plugin. The daemon can start listening immediately. A provider spending
+limit must be cleared before any paid decision or speech trial.
 
 ```sh
-go build -o bin/omadive ./cmd/omadive
-./bin/omadive quit
-./bin/omadive start
-./bin/omadive status --json
+go build -trimpath -buildmode=pie -o bin/omadive-fast ./cmd/omadive
+./bin/omadive-fast quit
+./bin/omadive-fast start
+./bin/omadive-fast status --json
 xdg-open "$PWD/tools/fast-loop-check.html"
 ```
 
@@ -27,11 +29,11 @@ Start with `openai_fast_mode = false`, `fast_cursor = true` and
 `stream_fps_max = 30`. An explicit frame limit in an existing config
 still applies. The fast loop runs at either service tier. Setting
 `openai_fast_mode = true` requests a higher-priced tier. Use
-`./bin/omadive config-reload` after changing that switch or
+`./bin/omadive-fast config-reload` after changing that switch or
 `pointer_speed`. Restart after changing the capture rate.
 
-**Super + Ctrl + Escape** or `./bin/omadive stop` cancels the task and
-pauses listening. Use `./bin/omadive live on` to resume listening.
+**Super + Ctrl + Escape** or `./bin/omadive-fast stop` cancels the task and
+pauses listening. Use `./bin/omadive-fast live on` to resume listening.
 Moving the mouse temporarily pauses a task. Listening can stay on.
 The task resumes on its own. If clicks or scrolling fail to pause it,
 check physical pointer permissions. Cursor-position fallback can miss
@@ -104,6 +106,12 @@ For a packaged service, select a matching period from the journal.
 ```sh
 journalctl --user -u omadive --since '10 minutes ago' -o cat --no-pager | go run ./cmd/loopstats
 ```
+
+For a game run, check `wait_only` (model decisions calling only the wait
+tool), `standalone` and `click_with_wait` (executed waits). All three should
+be zero. Record `bare_wait` separately for looks that only yielded.
+`dropped_yield` counts replies that also contained an action or a request
+for more reasoning. Neither kind of yield starts a timer.
 
 The summary groups tool outcomes, waits, click methods, timing, effort,
 service tier and observed token usage. Raw logs contain transcripts. Avoid

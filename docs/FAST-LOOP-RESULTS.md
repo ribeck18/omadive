@@ -91,10 +91,14 @@ independently recorded trusted browser input and the target bounds.
 | Standard | 6/6 | 0/6 | 0/6 | 1,303 / 1,722 ms | 1,114 / 1,568 ms | 29 / 52 ms |
 | Fast | 6/6 | 6/6 | 2/6 | 789 / 913 ms | 543 / 675 ms | 15 / 27 ms |
 
-There were **zero timed wait actions**. Each tier still produced **19
+In the original Krillion log, 26 of 56 decisions called only a wait tool.
+Eight clicks also included a wait. Those waits checked the screen for a
+change, a stable image or text.
+
+The private game used **zero wait tools**. Each tier still produced **19
 discarded yields** and one canceled look. A yield neither sleeps nor takes
-a desktop step. The model can still charge for it. This distinction matters
-if success means eliminating every model response spent waiting.
+a desktop step. The model can still charge for it. This is a different
+game, so the result does not establish the Krillion acceptance criterion.
 
 The click measurement includes checking the nominated point against a
 fresh screenshot. Irreversible controls and icons also require a close-up
@@ -131,6 +135,24 @@ The API key reached its spending limit during a later rerun. The three
 inbox retries were rejected by the provider. Those attempts contribute
 no timing data. The final changes to speech and interruption handling
 were checked offline.
+
+### Checks on the integrated build
+
+- A scripted model on a private Wayland desktop delayed its first answer.
+  The next look won and clicked the right target once in 218 ms. This
+  measures the local loop with scripted timing, not the speed of Terra.
+- A private browser accepted Rename, typing `copper sky` and Return once
+  per run in eight consecutive runs without a test delay after the click.
+  Save skipped the close-up. Send, Delete and the pin icon each received
+  exactly one click. Hover and pixel changes sometimes required another
+  close-up or a fresh decision.
+- The annotation layer drew four shapes on the requested second output
+  at 2× scale and cleared them on expiry. The first output was unchanged.
+  This used private Sway and Quickshell sessions with test theme values.
+- The shuffled Go race suite and `go vet ./...` passed. Regression tests
+  cover corrections during an active response, holding the next text
+  chunk on “stop”, returning to the same task after a pointer pause, and
+  rejecting late context from a previous speech segment.
 
 ## Usage and cache behavior
 
