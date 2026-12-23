@@ -63,6 +63,8 @@ const (
 	rescanEvery = time.Second
 	pollMs      = 100
 	eventSize   = 24 // struct input_event on 64-bit
+	// keyBitmapBytes covers Linux key codes 0..maxKeyCode (0x2ff), including BTN_LEFT..BTN_TASK.
+	keyBitmapBytes = (maxKeyCode + 1 + 7) / 8
 )
 
 // bitmap is a sysfs capability mask ("1943", "3 0 fffe": most significant
@@ -155,6 +157,8 @@ type activity struct {
 	px, py       int32 // position at the last report
 	havePrev     bool
 	lifted       bool // finger or pen left in this report
+	dropped      bool // skipping incomplete events between SYN_DROPPED and next SYN_REPORT
+	needSync     bool // set on the SYN_REPORT after SYN_DROPPED to trigger EVIOCGKEY resync
 }
 
 func (a *activity) held() bool { return a.buttons != 0 }
@@ -179,6 +183,23 @@ func (a *activity) trigger(at time.Time) bool {
 // during the active tail. Resting a finger on a touchpad, or lifting it and
 // touching down elsewhere, is not motion. Keyboard keys are ignored.
 func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
+	if typ == evSyn && code == synDropped {
+		a.havePrev = false
+		a.haveX, a.haveY = false, false
+		a.lifted = false
+		a.buttons = 0
+		a.dropped = true
+		return false
+	}
+	if a.dropped {
+		// Events between SYN_DROPPED and the next SYN_REPORT belong to an
+		// incomplete frame; skip them and resync button state on SYN_REPORT.
+		if typ == evSyn && code == synReport {
+			a.dropped = false
+			a.needSync = true
+		}
+		return false
+	}
 	switch typ {
 	case evKey:
 		if code >= btnMouseFirst && code <= btnMouseLast {
@@ -225,9 +246,6 @@ func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
 		}
 	case evSyn:
 		switch code {
-		case synDropped:
-			a.havePrev = false
-			a.buttons = 0
 		case synReport:
 			if a.lifted { // the next touch starts afresh
 				a.lifted, a.havePrev = false, false
@@ -288,6 +306,7 @@ type watchThresholds struct {
 	rel, relTail int
 	absFraction  float64
 	absDefault   int
+	syncButtons  bool // sync pressed mouse buttons via EVIOCGKEY on open and SYN_DROPPED resync
 }
 
 var (
@@ -302,12 +321,14 @@ var (
 		relTail:     fastRelTailThreshold,
 		absFraction: fastAbsFraction,
 		absDefault:  fastAbsDefault,
+		syncButtons: true,
 	}
 )
 
 type pointerWatch struct {
 	sysDir, devDir string
 	thresh         watchThresholds
+	queryButtons   func(fd int) (uint32, bool)
 	open           map[string]*openNode
 	denied         map[string]bool
 }
@@ -356,7 +377,14 @@ func watchPointers(ctx context.Context, sysDir, devDir string) (<-chan struct{},
 }
 
 func watchPointersWith(ctx context.Context, sysDir, devDir string, thresh watchThresholds) (<-chan struct{}, int, int) {
-	w := &pointerWatch{sysDir: sysDir, devDir: devDir, thresh: thresh, open: map[string]*openNode{}, denied: map[string]bool{}}
+	return watchPointersWithQuery(ctx, sysDir, devDir, thresh, mouseButtonState)
+}
+
+func watchPointersWithQuery(ctx context.Context, sysDir, devDir string, thresh watchThresholds, query func(int) (uint32, bool)) (<-chan struct{}, int, int) {
+	if query == nil {
+		query = mouseButtonState
+	}
+	w := &pointerWatch{sysDir: sysDir, devDir: devDir, thresh: thresh, queryButtons: query, open: map[string]*openNode{}, denied: map[string]bool{}}
 	w.scan()
 	readable, unreadable := len(w.open), len(w.denied) // before the loop owns w
 	ch := make(chan struct{}, 1)
@@ -364,7 +392,24 @@ func watchPointersWith(ctx context.Context, sysDir, devDir string, thresh watchT
 	return ch, readable, unreadable
 }
 
+func (w *pointerWatch) syncNodeButtons(on *openNode, at time.Time) bool {
+	if !w.thresh.syncButtons || w.queryButtons == nil {
+		return false
+	}
+	buttons, ok := w.queryButtons(on.fd)
+	if !ok {
+		return false
+	}
+	on.act.buttons = buttons
+	if buttons != 0 {
+		on.act.lastActive = at
+		return true
+	}
+	return false
+}
+
 func (w *pointerWatch) scan() {
+	now := time.Now()
 	for _, n := range scanPointers(w.sysDir, w.devDir) {
 		if w.open[n.path] != nil {
 			continue
@@ -384,6 +429,7 @@ func (w *pointerWatch) scan() {
 				on.act.absThreshold = max(1, int(float64(hi-lo)*w.thresh.absFraction))
 			}
 		}
+		w.syncNodeButtons(on, now)
 		w.open[n.path] = on
 	}
 }
@@ -411,12 +457,34 @@ func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 		default:
 		}
 	}
+	notifyHeld := func() {
+		held := false
+		now := time.Now()
+		for _, on := range w.open {
+			if on.act.held() {
+				held = true
+			}
+		}
+		if !held {
+			lastHold = time.Time{}
+		} else if lastHold.IsZero() || now.Sub(lastHold) >= holdHeartbeat {
+			for _, on := range w.open {
+				if on.act.held() {
+					on.act.lastActive = now
+				}
+			}
+			notify()
+		}
+	}
+	// If a button was already pressed before the watcher opened, notify right away.
+	notifyHeld()
 	lastScan := time.Now()
 	buf := make([]byte, eventSize*64)
 	for ctx.Err() == nil {
 		if time.Since(lastScan) >= rescanEvery {
 			w.scan()
 			lastScan = time.Now()
+			notifyHeld()
 		}
 		paths := make([]string, 0, len(w.open))
 		fds := make([]unix.PollFd, 0, len(w.open))
@@ -447,23 +515,7 @@ func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 				w.drop(paths[i]) // unplugged
 			}
 		}
-		held := false
-		now := time.Now()
-		for _, on := range w.open {
-			if on.act.held() {
-				held = true
-			}
-		}
-		if !held {
-			lastHold = time.Time{}
-		} else if lastHold.IsZero() || now.Sub(lastHold) >= holdHeartbeat {
-			for _, on := range w.open {
-				if on.act.held() {
-					on.act.lastActive = now
-				}
-			}
-			notify()
-		}
+		notifyHeld()
 	}
 }
 
@@ -489,8 +541,15 @@ func (w *pointerWatch) read(on *openNode, buf []byte, notify func()) (gone bool)
 			typ := binary.NativeEndian.Uint16(e[16:18])
 			code := binary.NativeEndian.Uint16(e[18:20])
 			val := int32(binary.NativeEndian.Uint32(e[20:24]))
-			if on.act.feed(typ, code, val, time.Unix(sec, usec*1000)) {
+			at := time.Unix(sec, usec*1000)
+			if on.act.feed(typ, code, val, at) {
 				hit = true
+			}
+			if on.act.needSync {
+				on.act.needSync = false
+				if w.syncNodeButtons(on, at) {
+					hit = true
+				}
 			}
 		}
 		if hit {
@@ -498,6 +557,22 @@ func (w *pointerWatch) read(on *openNode, buf []byte, notify func()) (gone bool)
 		}
 	}
 	return false
+}
+
+// mouseButtonState reads currently held mouse buttons via EVIOCGKEY.
+// Returns ok=false when the fd does not support evdev ioctls (e.g. test FIFOs).
+func mouseButtonState(fd int) (buttons uint32, ok bool) {
+	var bits [keyBitmapBytes]byte
+	req := uintptr(2<<30 | uintptr(len(bits))<<16 | 'E'<<8 | 0x18)
+	if err := ioctl(uintptr(fd), req, uintptr(unsafe.Pointer(&bits[0]))); err != nil {
+		return 0, false
+	}
+	for code := btnMouseFirst; code <= btnMouseLast; code++ {
+		if bits[code/8]&(1<<(code%8)) != 0 {
+			buttons |= uint32(1) << (code - btnMouseFirst)
+		}
+	}
+	return buttons, true
 }
 
 // absRange reads an absolute axis's min and max (EVIOCGABS).

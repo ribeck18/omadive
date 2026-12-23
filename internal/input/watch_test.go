@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -557,4 +558,120 @@ func TestFastPointerThresholds(t *testing.T) {
 	if !frame(&tp, 2500, 520, 500) {
 		t.Fatal("small deliberate touchpad slide missed by fast watcher")
 	}
+}
+
+func TestFastPointerButtonSyncOnOpenAndSynDropped(t *testing.T) {
+	t.Run("held before open", func(t *testing.T) {
+		t.Parallel()
+		sys, dev := t.TempDir(), t.TempDir()
+		writeDev(t, sys, "event3", "Test Mouse", "7", "ff0000 0 0 0 0", "3", "0")
+		node := filepath.Join(dev, "event3")
+		if err := unix.Mkfifo(node, 0o600); err != nil {
+			t.Skipf("mkfifo: %v", err)
+		}
+		w, err := os.OpenFile(node, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		var state atomic.Uint32
+		state.Store(1) // BTN_LEFT already physically held before watcher opens
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		moved, readable, _ := watchPointersWithQuery(ctx, sys, dev, fastThresholds, func(int) (uint32, bool) {
+			return state.Load(), true
+		})
+		if readable != 1 {
+			t.Fatalf("readable=%d", readable)
+		}
+
+		// Immediate notification on open plus follow-up keepalive while still held.
+		select {
+		case <-moved:
+		case <-time.After(time.Second):
+			t.Fatal("pre-held button not reported on open")
+		}
+		select {
+		case <-moved:
+		case <-time.After(3 * holdHeartbeat):
+			t.Fatal("missing keepalive for pre-held button")
+		}
+
+		// Releasing clears the held state and stops keepalives.
+		state.Store(0)
+		writeInputEvent(t, w, evKey, btnLeft, 0)
+		writeInputEvent(t, w, evSyn, synReport, 0)
+		select {
+		case <-moved:
+		case <-time.After(time.Second):
+			t.Fatal("release of pre-held button not reported")
+		}
+		select {
+		case <-moved:
+			t.Fatal("unexpected keepalive after releasing pre-held button")
+		case <-time.After(2*holdHeartbeat + 150*time.Millisecond):
+		}
+	})
+
+	t.Run("resync after SYN_DROPPED skips bad events", func(t *testing.T) {
+		t.Parallel()
+		sys, dev := t.TempDir(), t.TempDir()
+		writeDev(t, sys, "event3", "Test Mouse", "7", "ff0000 0 0 0 0", "3", "0")
+		node := filepath.Join(dev, "event3")
+		if err := unix.Mkfifo(node, 0o600); err != nil {
+			t.Skipf("mkfifo: %v", err)
+		}
+		w, err := os.OpenFile(node, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		var state atomic.Uint32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		moved, _, _ := watchPointersWithQuery(ctx, sys, dev, fastThresholds, func(int) (uint32, bool) {
+			return state.Load(), true
+		})
+
+		// SYN_DROPPED with bad events before SYN_REPORT, while kernel still reports button held.
+		state.Store(1)
+		writeInputEvent(t, w, evSyn, synDropped, 0)
+		writeInputEvent(t, w, evRel, relX, 200) // bad event in dropped frame, must be skipped
+		writeInputEvent(t, w, evKey, btnLeft, 0)
+		select {
+		case <-moved:
+			t.Fatal("bad event between SYN_DROPPED and SYN_REPORT triggered activity")
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Next SYN_REPORT triggers EVIOCGKEY resync and keeps held button paused.
+		writeInputEvent(t, w, evSyn, synReport, 0)
+		select {
+		case <-moved:
+		case <-time.After(time.Second):
+			t.Fatal("resync after SYN_DROPPED+SYN_REPORT did not report held button")
+		}
+		select {
+		case <-moved:
+		case <-time.After(3 * holdHeartbeat):
+			t.Fatal("missing keepalive for button still held after SYN_DROPPED resync")
+		}
+
+		// Next SYN_DROPPED + SYN_REPORT when button is now released stops keepalives.
+		state.Store(0)
+		writeInputEvent(t, w, evSyn, synDropped, 0)
+		writeInputEvent(t, w, evSyn, synReport, 0)
+		time.Sleep(pollMs*time.Millisecond + 50*time.Millisecond)
+		select {
+		case <-moved:
+		default:
+		}
+		select {
+		case <-moved:
+			t.Fatal("unexpected keepalive after resyncing released button")
+		case <-time.After(2*holdHeartbeat + 150*time.Millisecond):
+		}
+	})
 }
