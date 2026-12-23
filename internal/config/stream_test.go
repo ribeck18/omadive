@@ -16,8 +16,8 @@ func TestDirectDefaultsAndMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !c.Direct() || c.Provider != "openai" || c.ProviderModel() != "gpt-6.1-terra" ||
-		c.StreamFPSMax != 5 || c.StreamFPSIdle != 0 || c.MaxSteps != 0 || c.StopOnMouseMove ||
-		!c.AlwaysLive || !c.FastCursor {
+		c.StreamFPSMax != 30 || c.StreamFPSIdle != 0 || c.MaxSteps != 0 || c.StopOnMouseMove ||
+		!c.AlwaysLive || !c.FastCursor || c.PointerSpeed != "normal" || c.PointerSpeedName() != "normal" {
 		t.Fatal("unexpected fresh-install defaults")
 	}
 	if _, err := Sync(); err != nil {
@@ -102,8 +102,10 @@ fast_cursor = false
 		"provider = \"openai\"\nopenai_model = \" \"",
 		"stream_fps_max = 0", "stream_fps_max = -1", "stream_fps_max = 31",
 		"stream_fps_max = nan", "stream_fps_idle = nan", "stream_fps_idle = inf",
-		"stream_fps_idle = -0.1", "stream_fps_idle = 5.1",
+		"stream_fps_idle = -0.1", "stream_fps_idle = 30.1",
+		"stream_fps_max = 5\nstream_fps_idle = 5.1",
 		"max_steps = -1",
+		`pointer_speed = "turbo"`, `pointer_speed = ""`,
 	} {
 		if _, err := decode(invalid); err == nil {
 			t.Errorf("accepted %q", invalid)
@@ -282,5 +284,32 @@ func TestOpenAIUsesResponsesModel(t *testing.T) {
 		if err != nil || cfg.ProviderModel() != want {
 			t.Fatalf("%s: got %s, %v", model, cfg.ProviderModel(), err)
 		}
+	}
+}
+
+func TestPointerSpeedConfig(t *testing.T) {
+	if got := (Config{}).PointerSpeedName(); got != "normal" {
+		t.Fatalf("zero config PointerSpeedName = %q, want normal", got)
+	}
+	if got := (Config{PointerSpeed: "unknown"}).PointerSpeedName(); got != "normal" {
+		t.Fatalf("unknown PointerSpeedName = %q, want normal", got)
+	}
+	for _, preset := range PointerSpeeds {
+		c, err := decode("provider = \"openai\"\npointer_speed = \"  " + strings.ToUpper(preset) + " \"\n")
+		if err != nil || c.PointerSpeed != preset || c.PointerSpeedName() != preset {
+			t.Fatalf("preset %q: got %q (%v)", preset, c.PointerSpeed, err)
+		}
+		got, err := decode(Template(c))
+		if err != nil || got.PointerSpeed != preset {
+			t.Fatalf("preset %q round-trip: got %q (%v)", preset, got.PointerSpeed, err)
+		}
+	}
+	// Existing configs setting cursor_glide_ms or fast_cursor without pointer_speed stay intact.
+	c, err := decode("provider = \"openai\"\ncursor_glide_ms = 0\nfast_cursor = false\nstream_fps_max = 5\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PointerSpeed != "normal" || c.CursorGlideMs != 0 || c.FastCursor || c.StreamFPSMax != 5 {
+		t.Fatalf("existing config values altered: %+v", c)
 	}
 }

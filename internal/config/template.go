@@ -24,7 +24,7 @@ const header = `# Omadive settings.
 # Other commented settings follow Omadive's defaults as they improve.
 #
 # Apply changes with:  omadive quit && omadive start
-# (desktop preferences, window workspace, pill and cursor settings also apply with: omadive config-reload)
+# (desktop preferences, window workspace, pill, cursor, pointer_speed and openai_fast_mode settings also apply with: omadive config-reload)
 `
 
 // legacyHeader starts files written by Omadive 0.1.0's setup, which pinned every
@@ -62,9 +62,9 @@ var settings = []setting{
 	{"openai_model", "Direct streaming", "OpenAI Responses model for desktop actions. Audio goes to transcription only."},
 	{"openai_fast_mode", "Direct streaming", "Set true to request OpenAI Fast processing for desktop decisions at higher rates.\nFalse keeps the OpenAI project's default tier."},
 	{"always_live", "Direct streaming", "Start listening at startup. OpenAI receives microphone audio while listening and the latest frame with decisions.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
-	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30)."},
+	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30). Default 30 (~33 ms) lets waits and follow-up decisions notice changes promptly."},
 	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},
-	{"fast_cursor", "Direct streaming", "Move the real pointer in one step while the companion glides to it. Named clicks wait for it to arrive."},
+	{"fast_cursor", "Direct streaming", "Move the real pointer in one step while the companion glides to it."},
 	{"desktop_context", "Direct streaming", "Optional preferences sent to the model, such as your usual webmail service or editor. Omit credentials."},
 
 	{"api_key", "OpenRouter", "OpenRouter API key. Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
@@ -106,6 +106,7 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 	{"command_bar_command", "Keybinds", "What the command-bar bind runs."},
 
 	{"stop_on_mouse_move", "Drive mode", "Interrupt desktop actions when you move, click or scroll your mouse or touchpad."},
+	{"pointer_speed", "Drive mode", `Pointer glide speed preset: "instant" | "fast" | "normal" | "slow". Affects the drawn pointer and real pointer glides.`},
 	{"cursor_glide_ms", "Drive mode", "How long the pointer glides on long moves, in ms. 0 = jump instantly (fastest)."},
 	{"hide_cursor", "Drive mode", "Hide the real cursor while Omadive drives; the companion's pointer stands in for it."},
 

@@ -53,7 +53,7 @@ func TestTemplateDefaults(t *testing.T) {
 	if m := missing(text); len(m) != 0 {
 		t.Fatalf("template omits %v", m)
 	}
-	for _, want := range []string{"# always_on = true", "# always_live = true", "# max_steps = 0", "# stop_on_mouse_move = false", `# character = "pill"`, `# palette = "aurora"`, "# cursor_glide_ms = 110"} {
+	for _, want := range []string{"# always_on = true", "# always_live = true", "# max_steps = 0", "# stop_on_mouse_move = false", `# pointer_speed = "normal"`, `# character = "pill"`, `# palette = "aurora"`, "# cursor_glide_ms = 110", "# stream_fps_max = 30"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("template lacks %q", want)
 		}
