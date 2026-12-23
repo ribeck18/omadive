@@ -319,6 +319,14 @@ func (t *desktopTurn) setLiveWords(id, fullText string) {
 	}
 }
 
+// Under s.mu. A caption arriving from now on must not affect this turn.
+func (t *desktopTurn) stopAwaiting() {
+	if t.awaiting != nil {
+		t.awaiting.cancel()
+		t.awaiting = nil
+	}
+}
+
 func (t *desktopTurn) usableProvisional() (string, bool) {
 	if t.liveUnavailable {
 		return "", false
@@ -334,6 +342,9 @@ func (t *desktopTurn) usableProvisional() (string, bool) {
 	all := t.said(t.heard)
 	if all == "" || fastStopPhrase.MatchString(all) {
 		return "", false
+	}
+	if t.actionRounds == 0 && speechLeadIn.MatchString(all) {
+		return "", false // "Open my" was cut off, as in RespondLive
 	}
 	return all, true
 }
@@ -757,6 +768,12 @@ func (s *openAISession) respondLiveFast(t *desktopTurn, req LiveRequest) error {
 	}
 	if s.paused {
 		s.post(t, Event{Kind: EventTurnEnd, Live: req.Revision, Decision: DecisionTiming{Dropped: "paused"}})
+		return nil
+	}
+	if fastWordsMatch(t.settled, req.Text) {
+		// The caption only gained punctuation after the request was carried
+		// out. Any added word fails this check and gets a decision.
+		s.post(t, Event{Kind: EventTurnEnd, Live: req.Revision, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 		return nil
 	}
 	frame := firstFrame(req.JPEG, s.frame)

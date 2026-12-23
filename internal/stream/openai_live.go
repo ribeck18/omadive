@@ -45,8 +45,12 @@ type openAILiveTurn struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	id     string
-	pcm    chan []byte
+	pcm    chan []byte // closed by awaitCaption once speech has ended
 }
+
+// A short request can end before its first caption arrives. This bounds the
+// wait for one. The final transcript normally ends it sooner.
+var liveCaptionWait = 2 * time.Second
 
 func (l *openAISpeech) stop() {
 	if l.turn != nil {
@@ -148,7 +152,7 @@ func (s *openAISession) newTranscriber() *openAILiveTurn {
 				s.heardLive(t.id, text)
 				s.publishLive(Event{Kind: EventLiveTranscript, ID: t.id, Text: text})
 			}
-		})
+		}, func(text string) { s.lateCaption(t, text) })
 		s.audioMu.Lock()
 		defer s.audioMu.Unlock()
 		if l.standby == t {
@@ -231,19 +235,49 @@ func (s *openAISession) feedSpeech(data []byte) {
 	}
 }
 
-func (s *openAISession) commitSpeech(id string) bool {
+// commitSpeech detaches the live transcriber, so that audio from after the
+// utterance can't reach it. The caller has to cancel it or await its caption.
+func (s *openAISession) commitSpeech(id string) (live *openAILiveTurn, ok bool) {
 	l := &s.speech
 	if id == "" || id != l.vadID {
-		return false
+		return nil, false
 	}
-	l.stop()
+	live, l.turn = l.turn, nil
 	l.retireVAD(id)
 	l.vadID = ""
 	l.lastCommit = l.written
-	return true
+	return live, true
 }
 
-func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
+// Under audioMu and mu. The detached transcriber works through the audio it
+// already has, even if it is still connecting, and then captions all of it.
+func (s *openAISession) awaitCaption(t *desktopTurn, live *openAILiveTurn) {
+	t.awaiting = live
+	close(live.pcm)
+	time.AfterFunc(liveCaptionWait, live.cancel)
+}
+
+// lateCaption stands in for the final transcript until that arrives, exactly
+// like a caption from before the end of speech. More speech, another request
+// or the final transcript itself stop the wait under mu, so none of them can
+// be overridden here.
+func (s *openAISession) lateCaption(live *openAILiveTurn, text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.turn
+	if s.ctx.Err() != nil || t == nil || t.awaiting != live {
+		return
+	}
+	t.awaiting = nil
+	if part := t.segment(live.id); part != nil {
+		part.text = text
+	}
+	_ = s.finishSpeechFast(t)
+}
+
+// run calls publish for each partial. After pcm is closed it calls finish at
+// most once, with the whole utterance.
+func (t *openAILiveTurn) run(endpoint, key string, publish, finish func(string)) error {
 	conn, err := dial(t.ctx, endpoint, http.Header{"Authorization": {"Bearer " + key}})
 	if err != nil {
 		return err
@@ -267,6 +301,8 @@ func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
 			if e.Delta != "" {
 				conn.emit(Event{Kind: EventTranscript, Text: e.Delta})
 			}
+		case "conversation.item.input_audio_transcription.completed":
+			conn.emit(Event{Kind: EventTranscript, Text: e.Transcript, Final: true})
 		}
 		return nil
 	})
@@ -274,11 +310,19 @@ func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
 		return conn.send(t.ctx, map[string]any{"type": "input_audio_buffer.append", "audio": pcm})
 	}
 	var text strings.Builder
+	audio := t.pcm
 	for {
 		select {
 		case <-t.ctx.Done():
 			return t.ctx.Err()
-		case pcm := <-t.pcm:
+		case pcm, ok := <-audio:
+			if !ok {
+				audio = nil
+				if err := conn.send(t.ctx, map[string]any{"type": "input_audio_buffer.commit"}); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := send(pcm); err != nil {
 				return err
 			}
@@ -288,6 +332,13 @@ func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
 			}
 			if event.Err != nil {
 				return event.Err
+			}
+			if event.Final {
+				if audio != nil {
+					continue // not the end of this utterance
+				}
+				finish(strings.TrimSpace(event.Text))
+				return nil
 			}
 			text.WriteString(event.Text)
 			publish(text.String())

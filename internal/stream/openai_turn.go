@@ -70,6 +70,7 @@ type desktopTurn struct {
 	provisional     bool
 	provisionalText string
 	liveUnavailable bool
+	awaiting        *openAILiveTurn // committed without a usable caption, one may still come
 	modelActed      bool
 	localAttempted  map[string]bool
 	localExecuted   map[string]bool
@@ -126,6 +127,7 @@ const abandonedAfter = 5 * time.Second
 // resume continues an unfinished request with the next speech item. Whatever
 // is being decided or done goes on.
 func (t *desktopTurn) resume(id string) {
+	t.stopAwaiting()
 	t.id = id
 	t.heard = append(t.heard, segment{id: id})
 	t.committed, t.transcribed, t.handedOff, t.finalized, t.due, t.finished = false, false, false, false, false, false
@@ -209,6 +211,7 @@ func (s *openAISession) newTurn(id string) *desktopTurn {
 		if id == "" {
 			cause = errReplaced
 		}
+		prev.stopAwaiting()
 		prev.closeFastRound(cause)
 		prev.invalidate()
 		prev.cancel(cause)
@@ -402,16 +405,20 @@ func (s *openAISession) handle(b []byte) error {
 	case "input_audio_buffer.committed":
 		s.audioMu.Lock()
 		defer s.audioMu.Unlock()
-		liveBroken := s.speech.vadID == e.ItemID && s.speech.turn == nil
-		if !s.commitSpeech(e.ItemID) {
+		live, ok := s.commitSpeech(e.ItemID)
+		if !ok {
 			return nil
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		t := s.turn
 		t.committed = true
-		if liveBroken {
+		if live == nil {
 			t.liveUnavailable = true
+		} else if _, usable := t.usableProvisional(); s.FastLoop() && !usable {
+			s.awaitCaption(t, live)
+		} else {
+			live.cancel()
 		}
 		t.discardPlan()
 		s.post(t, Event{Kind: EventSpeechEnd, ID: t.id})
@@ -468,6 +475,7 @@ func (s *openAISession) handle(b []byte) error {
 		if !t.committed {
 			return nil
 		}
+		t.stopAwaiting()
 		if !completed {
 			return e.Error
 		}
