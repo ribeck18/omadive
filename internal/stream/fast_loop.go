@@ -462,16 +462,6 @@ func clipFastText(s string, limit int) string {
 	return string(r[:limit]) + "…"
 }
 
-func formatFastAction(e Event) string {
-	if e.Typing != nil {
-		return fmt.Sprintf("type %q", clipFastText(e.Typing.Written(), 240))
-	}
-	if args := strings.TrimSpace(string(e.Args)); args != "" && args != "{}" {
-		return fmt.Sprintf("%s %s", e.Name, clipFastText(args, 240))
-	}
-	return e.Name
-}
-
 func formatFastActionsMessage(records []fastActionRecord) any {
 	lines := make([]string, 0, len(records))
 	for _, r := range records {
@@ -536,8 +526,9 @@ func commitFastBatchHistory(t *desktopTurn, batch *fastBatch) {
 			items = append(items, configUpdateEffort(effort))
 		}
 	}
-	items = append(items, formatFastActionsMessage(batch.records))
-	resMsg := formatFastResultsMessage(batch.records, nil)
+	records := t.recordWork(batch)
+	items = append(items, formatFastActionsMessage(records))
+	resMsg := formatFastResultsMessage(records, nil)
 	if resMsg != nil {
 		items = append(items, resMsg)
 	}
@@ -987,11 +978,16 @@ func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 
 // Under s.mu.
 func (s *openAISession) launchFastLook(t *desktopTurn, r *fastRound, frame []byte) {
+	s.launchLook(t, r, frame, t.effort, "")
+}
+
+// Under s.mu. A nudge is for this look only and follows everything else.
+func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame []byte, effort, nudge string) {
 	if s.ctx.Err() != nil || s.paused || r.closed || r.winner != nil || len(r.candidates) >= fastMaxConcurrency {
 		return
 	}
-	effort := capEffort(t.effort)
-	d, promptVer := s.fastDecision(t, r, effort, frame)
+	effort = capEffort(effort)
+	d, promptVer := s.fastDecision(t, r, effort, nudge, frame)
 	cctx, ccancel := context.WithCancelCause(r.ctx)
 	now := time.Now()
 	c := &fastCandidate{
@@ -1028,7 +1024,7 @@ func (s *openAISession) launchFastLook(t *desktopTurn, r *fastRound, frame []byt
 // Top-level reasoning.effort is always "none"; effective effort transitions use
 // configuration_update items before changed user content to preserve the
 // developer prefix cache across none -> low -> none.
-func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort string, jpeg []byte) (decision, uint64) {
+func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge string, jpeg []byte) (decision, uint64) {
 	effort = capEffort(effort)
 	prompt, promptVer := s.prompt, s.promptVer
 	client := s.requestClient()
@@ -1042,19 +1038,8 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort string
 	req.Input = append(req.Input, past...)
 
 	words, focus := r.asked, r.focus
-	text := words
-	if r.revision != 0 {
-		text = fmt.Sprintf("Current request at %s. Speech so far, still evolving (%d ms): %q\nFocused window (untrusted): %q\nAct on clear steps immediately. Yield with wait if nothing is clear yet.", clock(t.started), time.Since(t.started).Milliseconds(), words, focus)
-	} else if t.id != "" {
-		if t.progress != "" {
-			text = fmt.Sprintf("Spoken request at %s: %q\n%s", clock(t.started), words, t.progress)
-		} else {
-			text = fmt.Sprintf("Spoken request at %s: %q", clock(t.started), words)
-		}
-	} else if len(past) != 0 {
-		text = fmt.Sprintf("Current typed request at %s:\n%s", clock(t.started), words)
-	}
-	req.Input = append(req.Input, userMessage(text, ""))
+	opening, update := t.requestText(r, len(past) != 0)
+	req.Input = append(req.Input, userMessage(opening, ""))
 	for _, x := range t.history {
 		req.Input = append(req.Input, x.items...)
 	}
@@ -1073,9 +1058,11 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort string
 			statusText = fmt.Sprintf("Elapsed since last action: %d ms.", elapsedMS)
 		}
 	}
+	statusText = joinLines(statusText, nudge)
 	img := imageURL(jpeg)
-	if statusText != "" || img != "" {
-		req.Input = append(req.Input, userMessage(statusText, img))
+	// The latest wording comes after every action and result it adds to.
+	if latest := joinLines(update, statusText); latest != "" || img != "" {
+		req.Input = append(req.Input, userMessage(latest, img))
 	}
 
 	link := t.link
@@ -1096,7 +1083,7 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort string
 	if link.id != "" {
 		if link.words == "" {
 			// Continuing from a warm prefill that has no user wording yet.
-			deltaText = text
+			deltaText = joinLines(opening, update)
 		} else {
 			tail, extends := WordsAfter(link.words, words)
 			more := len(spokenWords(tail)) != 0
@@ -1110,19 +1097,13 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort string
 				}
 				deltaText = fmt.Sprintf("%s (%d ms)\nFocused window (untrusted): %q", next, time.Since(t.started).Milliseconds(), focus)
 			case more:
-				deltaText = fmt.Sprintf("Speech ended. The user added: %q\nThe whole request is now %q.", tail, words)
-				if t.progress != "" {
-					deltaText += " " + t.progress
-				}
+				deltaText = t.updateText(r, link.words)
 			case !link.final:
 				wording := "The wording is confirmed."
 				if !SameSpeech(link.words, words) {
 					wording = fmt.Sprintf("The final wording is %q.", words)
 				}
-				deltaText = "Speech ended. " + wording
-				if t.progress != "" {
-					deltaText += " " + t.progress
-				}
+				deltaText = joinLines("The user has stopped speaking. "+wording+" Do everything still outstanding now.", t.progress)
 			}
 		}
 	}
@@ -1134,13 +1115,7 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort string
 		if effort != linkEff {
 			d.delta = append(d.delta, configUpdateEffort(effort))
 		}
-		if statusText != "" {
-			if deltaText != "" {
-				deltaText += "\n" + statusText
-			} else {
-				deltaText = statusText
-			}
-		}
+		deltaText = joinLines(deltaText, statusText)
 		deltaImg := ""
 		if len(jpeg) != 0 && !bytes.Equal(d.parent.jpeg, jpeg) {
 			deltaImg = img
@@ -1265,6 +1240,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		}
 		items = append(items, map[string]string{"role": "assistant", "content": out.text})
 		t.history = remember(t.history, items)
+		t.work = fastWork{asked: c.asked, ended: true}
 		if out.link.id != "" && c.promptVer == s.promptVer {
 			t.link = out.link
 			t.linkEffort = c.effort
@@ -1334,6 +1310,9 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			r.close(nil)
 			t.round = nil
 			s.resumeDeferredFinalFast(t)
+			return
+		}
+		if s.reconcileYield(t, r) {
 			return
 		}
 		s.maybeScheduleFastLook(t, r, false)
@@ -1659,7 +1638,7 @@ func (s *openAISession) resumeDeferredFinalFast(t *desktopTurn) {
 		}
 		return
 	}
-	if fastWordsMatch(t.done, t.instruction) || fastWordsMatch(t.settled, t.instruction) {
+	if t.settledFor(t.instruction) {
 		if t.isTranscribed() {
 			t.finished = true
 			s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
@@ -1868,7 +1847,7 @@ func (s *openAISession) finishSpeechFast(t *desktopTurn) error {
 			t.due = true
 			return nil
 		}
-		if fastWordsMatch(t.done, liveWords) || fastWordsMatch(t.settled, liveWords) {
+		if t.settledFor(liveWords) {
 			// Already done for the provisional caption; wait for final transcript.
 			return nil
 		}
@@ -1894,7 +1873,7 @@ func (s *openAISession) finishSpeechFast(t *desktopTurn) error {
 		s.post(t, Event{Kind: EventTurnEnd})
 		return nil
 	}
-	if fastWordsMatch(t.done, t.instruction) || fastWordsMatch(t.settled, t.instruction) {
+	if t.settledFor(t.instruction) {
 		t.finished = true
 		s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 		return nil
@@ -1990,8 +1969,7 @@ func (s *openAISession) onFastFinalTranscript(t *desktopTurn, finalWords string)
 		if fastWordsMatch(prev, finalWords) {
 			t.stale = false
 			if t.round == nil && len(t.pending) == 0 {
-				if (t.settled != "" && fastWordsMatch(t.settled, finalWords)) ||
-					(t.done != "" && fastWordsMatch(t.done, finalWords)) {
+				if t.settledFor(finalWords) {
 					t.due = false
 					t.finished = true
 					s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})

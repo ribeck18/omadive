@@ -64,6 +64,8 @@ type desktopTurn struct {
 	effort          string // effective reasoning effort ("none" or "low")
 	linkEffort      string // effective effort active on link.id
 	linkPromptVer   uint64 // promptVer active on link.id
+	work            fastWork
+	reconciled      string // wording that already got its extra look, see reconcileYield
 	round           *fastRound
 	fastBatch       *fastBatch
 	lastActionAt    time.Time
