@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Fast loop round</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #0f172a;
+    color: #f8fafc;
+    font: 20px system-ui, sans-serif;
+  }
+  header {
+    padding: 36px 48px 0;
+  }
+  small {
+    display: block;
+    color: #94a3b8;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+  #status {
+    margin: 12px 0 0;
+    font-size: 30px;
+    font-weight: 700;
+  }
+  #waiting {
+    position: fixed;
+    left: 120px;
+    top: 240px;
+    width: 640px;
+    padding: 28px;
+    background: #1e293b;
+    border-radius: 18px;
+  }
+  #wait-label {
+    margin: 0;
+    color: #cbd5e1;
+    font-size: 22px;
+    font-weight: 600;
+  }
+  #track {
+    position: relative;
+    margin-top: 22px;
+    width: 584px;
+    height: 52px;
+    background: #334155;
+    border-radius: 12px;
+  }
+  #turn-bar {
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    width: 220px;
+    height: 44px;
+    background: #f59e0b;
+    border-radius: 10px;
+  }
+  #target {
+    position: fixed;
+    left: 680px;
+    top: 400px;
+    width: 220px;
+    height: 84px;
+    border: 0;
+    border-radius: 14px;
+    background: #a3ff42;
+    color: #0b1220;
+    font: 700 28px system-ui, sans-serif;
+    cursor: pointer;
+  }
+  #target:hover, #target:focus {
+    background: #a3ff42;
+    outline: none;
+  }
+  #done-banner {
+    position: fixed;
+    left: 430px;
+    top: 340px;
+    width: 420px;
+    height: 96px;
+    display: grid;
+    place-items: center;
+    border-radius: 16px;
+    background: #38bdf8;
+    color: #082f49;
+    font: 700 28px system-ui, sans-serif;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <small>Arena Round 1</small>
+    <h1 id="status" data-phase="waiting">Opponent moving — wait for your turn</h1>
+  </header>
+  <section id="waiting">
+    <p id="wait-label">Opponent turn in progress (step 1 of 4)</p>
+    <div id="track"><div id="turn-bar"></div></div>
+  </section>
+  <button id="target" type="button" hidden>Strike</button>
+  <div id="done-banner" hidden>Round complete</div>
+<script>
+(() => {
+  const statusEl = document.getElementById('status');
+  const waitingEl = document.getElementById('waiting');
+  const waitLabelEl = document.getElementById('wait-label');
+  const turnBarEl = document.getElementById('turn-bar');
+  const targetEl = document.getElementById('target');
+  const doneEl = document.getElementById('done-banner');
+  const offsets = [4, 120, 236, 360];
+
+  const state = {
+    phase: 'waiting',
+    waitSteps: 1,
+    readyAt: 0,
+    readyPerf: 0,
+    clickedAt: 0,
+    clickedPerf: 0,
+    clicks: [],
+  };
+
+  let waitTimer = null;
+  let resolveHit = null;
+  const hitPromise = new Promise(resolve => { resolveHit = resolve; });
+
+  function applyWaitStep() {
+    const idx = (state.waitSteps - 1) % offsets.length;
+    turnBarEl.style.left = offsets[idx] + 'px';
+    waitLabelEl.textContent = `Opponent turn in progress (step ${idx + 1} of ${offsets.length})`;
+  }
+
+  function stepWaiting() {
+    return new Promise(resolve => {
+      if (state.phase !== 'waiting') {
+        resolve(state.waitSteps);
+        return;
+      }
+      state.waitSteps++;
+      applyWaitStep();
+      requestAnimationFrame(() => resolve(state.waitSteps));
+    });
+  }
+
+  function startWaiting(intervalMs) {
+    if (waitTimer !== null) clearInterval(waitTimer);
+    waitTimer = setInterval(() => {
+      if (state.phase !== 'waiting') {
+        clearInterval(waitTimer);
+        waitTimer = null;
+        return;
+      }
+      state.waitSteps++;
+      applyWaitStep();
+    }, intervalMs || 250);
+    return true;
+  }
+
+  function setReady() {
+    if (waitTimer !== null) {
+      clearInterval(waitTimer);
+      waitTimer = null;
+    }
+    return new Promise(resolve => {
+      if (state.phase === 'ready' || state.phase === 'done') {
+        resolve(state.readyAt);
+        return;
+      }
+      requestAnimationFrame(() => {
+        state.phase = 'ready';
+        statusEl.textContent = 'Your turn — click the bright green button';
+        statusEl.dataset.phase = 'ready';
+        waitingEl.hidden = true;
+        targetEl.hidden = false;
+        doneEl.hidden = true;
+        state.readyAt = Date.now();
+        state.readyPerf = performance.now();
+        resolve(state.readyAt);
+      });
+    });
+  }
+
+  document.addEventListener('click', event => {
+    const at = Date.now();
+    const perf = performance.now();
+    const rect = targetEl.hidden ? null : targetEl.getBoundingClientRect();
+    const onTarget = !targetEl.hidden && (event.target === targetEl || targetEl.contains(event.target));
+    const hit = state.phase === 'ready' && onTarget && event.isTrusted;
+    state.clicks.push({
+      id: event.target && event.target.id ? event.target.id : '',
+      trusted: event.isTrusted,
+      phase: state.phase,
+      x: event.clientX,
+      y: event.clientY,
+      at,
+      perf,
+      hit,
+      rect: rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : null,
+    });
+    if (hit) {
+      state.phase = 'done';
+      state.clickedAt = at;
+      state.clickedPerf = perf;
+      statusEl.textContent = 'Round complete';
+      statusEl.dataset.phase = 'done';
+      targetEl.hidden = true;
+      doneEl.hidden = false;
+      if (resolveHit) {
+        resolveHit(at);
+        resolveHit = null;
+      }
+    }
+  });
+
+  window.round = {
+    stepWaiting,
+    startWaiting,
+    setReady,
+    hitPromise,
+    snapshot: () => ({
+      phase: state.phase,
+      waitSteps: state.waitSteps,
+      readyAt: state.readyAt,
+      readyPerf: state.readyPerf,
+      clickedAt: state.clickedAt,
+      clickedPerf: state.clickedPerf,
+      clicks: state.clicks.slice(),
+    }),
+  };
+})();
+</script>
+</body>
+</html>
