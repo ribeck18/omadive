@@ -11,11 +11,33 @@ import (
 	"time"
 
 	"github.com/ribeck18/omadive/internal/agent"
+	"github.com/ribeck18/omadive/internal/config"
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/ipc"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
 )
+
+type fastLoopSession interface {
+	FastLoop() bool
+}
+
+type fastModeSetter interface {
+	SetFastMode(bool)
+}
+
+func isFastSession(s stream.Session) bool {
+	f, ok := s.(fastLoopSession)
+	return ok && f.FastLoop()
+}
+
+func directFPS(cfg config.Config) float64 {
+	fps := stream.FrameRate(cfg.Provider, cfg.StreamFPSMax)
+	if fps <= 0 {
+		fps = stream.FrameRate(cfg.Provider, config.Default().StreamFPSMax)
+	}
+	return fps
+}
 
 // directController serializes listening, typed requests and mic handoff. The owner
 // of the tap is always the current run, even while its socket is connecting.
@@ -26,6 +48,7 @@ type directController struct {
 	provider   stream.Provider
 	memory     *stream.Memory // survives stops, pauses and reconnects
 	newScreen  func(context.CancelCauseFunc) screen.Stream
+	fastLoop   bool // production plain-command OpenAI fast loop
 
 	mu      sync.Mutex
 	mic     microphone
@@ -46,11 +69,12 @@ func newDirectController(ctx context.Context, d *Daemon) *directController {
 	p, _ := stream.NewProvider(cfg.Provider) // validated by config.Load
 	return &directController{
 		ctx: ctx, d: d, key: cfg.ResolveProviderKey(), model: cfg.ProviderModel(), provider: p, always: cfg.AlwaysLive,
-		memory: stream.NewMemory(),
+		fastLoop: cfg.Provider == "openai",
+		memory:   stream.NewMemory(),
 		newScreen: func(cancel context.CancelCauseFunc) screen.Stream {
 			return screen.NewStream(screen.StreamOptions{
 				Options: d.shotOpts, FocusedMonitor: d.hypr.FocusedMonitor,
-				FPSMax: stream.FrameRate(cfg.Provider, cfg.StreamFPSMax), FPSIdle: cfg.StreamFPSIdle,
+				FPSMax: directFPS(cfg), FPSIdle: cfg.StreamFPSIdle,
 				Ignore: d.companionOn, OnError: func(err error) {
 					if errors.Is(err, screen.ErrCaptureStopped) {
 						cancel(err)
@@ -63,16 +87,29 @@ func newDirectController(ctx context.Context, d *Daemon) *directController {
 }
 
 func (d *Daemon) setPrompts(cheats string) {
-	catalog := d.hands.Catalog.Prompt()
-	d.agent.SetPrompts(cheats, catalog)
+	var catalog, fastCatalog string
+	if d.hands != nil {
+		catalog = d.hands.Catalog.Prompt()
+		fastCatalog = d.hands.Catalog.FastPrompt()
+	}
+	if d.agent != nil {
+		d.agent.SetPrompts(cheats, catalog)
+	}
+	d.mu.Lock()
+	d.cheats, d.haveCheats = cheats, true
+	preferences := d.cfg.DesktopContext
+	d.mu.Unlock()
 	if c := d.direct; c != nil {
-		d.mu.Lock()
-		preferences := d.cfg.DesktopContext
-		d.mu.Unlock()
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.render = func(devTools bool) string {
-			return stream.DesktopPrompt(cheats, catalog, preferences, devTools)
+		if c.fastLoop {
+			c.render = func(bool) string {
+				return stream.FastPrompt(cheats, fastCatalog, preferences)
+			}
+		} else {
+			c.render = func(devTools bool) string {
+				return stream.DesktopPrompt(cheats, catalog, preferences, devTools)
+			}
 		}
 		c.rebuildPrompt()
 	}
@@ -93,6 +130,9 @@ func (c *directController) update(prompt string) {
 
 // Under mu.
 func (c *directController) setPrompt(prompt string) {
+	if c.fastLoop && prompt == c.prompt {
+		return
+	}
 	c.prompt = prompt
 	if r := c.current; r != nil {
 		select {
@@ -100,6 +140,18 @@ func (c *directController) setPrompt(prompt string) {
 		default:
 		}
 		r.updates <- prompt
+	}
+}
+
+func (c *directController) setFastMode(on bool) {
+	c.mu.Lock()
+	var s stream.Session
+	if c.current != nil {
+		s = c.current.session
+	}
+	c.mu.Unlock()
+	if setter, ok := s.(fastModeSetter); ok {
+		setter.SetFastMode(on)
 	}
 }
 
@@ -211,6 +263,10 @@ func (c *directController) begin(text string) ipc.Reply {
 		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
 		if prev != nil && prev.continuous && prev.ready && len(prev.text) == 0 && prev.ctx.Err() == nil && d.snapshot().StreamConnected {
 			prev.ready = false
+			prev.lastActivity = time.Now()
+			if prev.armTask != nil {
+				prev.armTask()
+			}
 			prev.text <- text
 			d.setState("thinking", func(s *ipc.Status) { s.Transcript, s.Reply, s.Step = text, "", 0 })
 			return ipc.Reply{OK: true}
@@ -255,6 +311,11 @@ type directRun struct {
 	// Protected by controller.mu.
 	lastActivity    time.Time
 	ready, speaking bool
+	paused          bool
+	waiting         bool
+	waitSince       time.Time
+	session         stream.Session
+	armTask         func()
 	screen          screen.Stream
 }
 
@@ -318,7 +379,14 @@ func (r *directRun) run(prev *directRun) {
 	}
 }
 
+const (
+	typedIdleTimeout = 30 * time.Second
+	maxWaitIdleGrace = time.Hour + typedIdleTimeout
+)
+
 // The idle timeout applies only to a single typed request while paused.
+// Intentional timed waits (up to 1h), holds, and user mouse pauses suspend
+// the 30s idle cutoff until control returns.
 func (r *directRun) meter(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -328,18 +396,30 @@ func (r *directRun) meter(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			fps := float64(r.frames.Swap(0)) / now.Sub(last).Seconds()
+			dt := now.Sub(last)
+			fps := float64(r.frames.Swap(0)) / dt.Seconds()
 			last = now
 			r.mu.Lock()
 			if r.current != r || ctx.Err() != nil {
 				r.mu.Unlock()
 				return
 			}
-			if !r.continuous && now.Sub(r.lastActivity) >= 30*time.Second {
-				r.cancel(errIdle)
-			} else {
-				r.d.setState("", func(s *ipc.Status) { s.StreamFPS = fps })
+			if !r.continuous {
+				switch {
+				case r.paused:
+					r.lastActivity = now
+					if r.waiting {
+						r.waitSince = r.waitSince.Add(dt)
+					}
+				case r.waiting && now.Sub(r.waitSince) < maxWaitIdleGrace:
+					r.lastActivity = now
+				case now.Sub(r.lastActivity) >= typedIdleTimeout:
+					r.cancel(errIdle)
+					r.mu.Unlock()
+					return
+				}
 			}
+			r.d.setState("", func(s *ipc.Status) { s.StreamFPS = fps })
 			r.mu.Unlock()
 		}
 	}
@@ -381,6 +461,7 @@ func (r *directRun) serve() error {
 			resume = "" // don't resume a partially heard request
 		}
 		r.speaking, r.ready = false, len(r.text) == 0
+		r.paused, r.waiting = false, false
 		r.screen = nil
 		if time.Since(start) > 30*time.Second {
 			attempts = 0
@@ -420,9 +501,15 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	r.screen = capture
 	r.mu.Unlock()
 
-	cfg := &r.d.cfg
-	devTools := r.d.devToolsUp(ctx)
-	r.setDevTools(devTools)
+	r.d.mu.Lock()
+	cfg := r.d.cfg
+	r.d.mu.Unlock()
+
+	var devTools bool
+	if !r.fastLoop {
+		devTools = r.d.devToolsUp(ctx)
+		r.setDevTools(devTools)
+	}
 	r.mu.Lock()
 	prompt := r.prompt
 	select {
@@ -430,15 +517,37 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	default:
 	}
 	r.mu.Unlock()
-	s, err := r.provider.Connect(ctx, stream.SessionConfig{
-		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.DesktopTools(cfg.Provider, devTools),
+	if r.fastLoop && prompt == "" {
+		var fastCatalog string
+		if r.d.hands != nil {
+			fastCatalog = r.d.hands.Catalog.FastPrompt()
+		}
+		prompt = stream.FastPrompt("", fastCatalog, cfg.DesktopContext)
+	}
+	scfg := stream.SessionConfig{
+		APIKey:            r.key,
+		Model:             r.model,
+		SystemPrompt:      prompt,
 		ResumeHandle:      *resume,
 		LiveTranscription: cfg.Provider == "openai" && r.continuous,
 		OpenAIFastMode:    cfg.Provider == "openai" && cfg.OpenAIFastMode,
 		Memory:            r.memory,
 		OnDecision:        logDecision(cfg.Provider),
 		OnHeard:           logHeard(cfg.Provider),
-	})
+	}
+	if r.fastLoop {
+		scfg.ParseCommand = agent.ParseFastCommand
+		scfg.LocalCommand = func(text string) (stream.Event, bool) {
+			var apps []agent.App
+			if r.d.hands != nil {
+				apps = r.d.hands.Apps
+			}
+			return agent.LocalFastCommand(text, apps)
+		}
+	} else {
+		scfg.Tools = stream.DesktopTools(cfg.Provider, devTools)
+	}
+	s, err := r.provider.Connect(ctx, scfg)
 	if err != nil {
 		// A rejected handle must not strand an always-live listener.
 		// A fresh session will require new input before it can act.
@@ -448,31 +557,88 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		return false, err
 	}
 	defer s.Close()
+	r.mu.Lock()
+	r.session = s
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		if r.session == s {
+			r.session = nil
+		}
+		r.mu.Unlock()
+	}()
+	// Re-apply openai_fast_mode in case config_reload arrived while Connect dialed.
+	if setter, ok := s.(fastModeSetter); ok && cfg.Provider == "openai" {
+		r.d.mu.Lock()
+		fastMode := r.d.cfg.OpenAIFastMode
+		r.d.mu.Unlock()
+		setter.SetFastMode(fastMode)
+	}
+	fastSession := isFastSession(s)
 	r.connected(true)
 	defer r.connected(false)
 	log.Printf("stream %s listening microphone=%t devtools=%t", cfg.Provider, r.continuous, devTools)
-	go r.watchDevTools(ctx, s, devTools)
+	if !r.fastLoop && !fastSession {
+		go r.watchDevTools(ctx, s, devTools)
+	}
 
 	// Only watch the pointer while a task owns the desktop. Moving the
-	// mouse during idle listening should never disconnect a warm session.
+	// mouse during idle listening must never disconnect or pause a warm session.
+	var pointerActivity chan struct{}
+	if fastSession {
+		pointerActivity = make(chan struct{}, 1)
+	}
+	drainActivity := func() {
+		if pointerActivity == nil {
+			return
+		}
+		select {
+		case <-pointerActivity:
+		default:
+		}
+	}
 	var watchMu sync.Mutex
 	var stopWatch context.CancelFunc
 	disarm := func() {
 		watchMu.Lock()
-		defer watchMu.Unlock()
-		if stopWatch != nil {
-			stopWatch()
-			stopWatch = nil
+		stop := stopWatch
+		stopWatch = nil
+		watchMu.Unlock()
+		if stop != nil {
+			stop()
 		}
+		drainActivity()
 	}
 	arm := func() {
 		watchMu.Lock()
-		defer watchMu.Unlock()
 		if stopWatch != nil || ctx.Err() != nil {
+			watchMu.Unlock()
 			return
 		}
 		watch, stop := context.WithCancel(ctx)
 		stopWatch = stop
+		watchMu.Unlock()
+		if fastSession {
+			drainActivity()
+			ch := r.d.watchPointerActivity(watch)
+			go func() {
+				for {
+					select {
+					case <-watch.Done():
+						return
+					case _, ok := <-ch:
+						if !ok {
+							return
+						}
+						select {
+						case pointerActivity <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}()
+			return
+		}
 		go r.d.watchMouse(watch, func(cause error) {
 			watchMu.Lock()
 			defer watchMu.Unlock()
@@ -499,6 +665,10 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	loop.Audio, loop.Text, loop.Updates = r.audio, r.text, r.updates
 	loop.MaxSteps = cfg.MaxSteps
 	loop.GroundClicks = cfg.Provider == "openai"
+	loop.PointerActivity = nil
+	loop.OnPause = nil
+	loop.CapturePoint = nil
+	loop.FreshFrame = nil
 	if loop.GroundClicks && r.d.hypr != nil {
 		loop.FocusedWindow = r.d.hypr.ActiveWindow
 		loop.CaptureLabel = r.captureLabel
@@ -512,7 +682,55 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			return false
 		}
 	}
-	loop.FrameInterval = time.Duration(float64(time.Second) / stream.FrameRate(cfg.Provider, cfg.StreamFPSMax))
+	if fastSession {
+		loop.PointerActivity = pointerActivity
+		loop.OnPause = func(paused bool) {
+			if ctx.Err() != nil {
+				return
+			}
+			r.mu.Lock()
+			if paused && r.ready {
+				r.mu.Unlock()
+				return
+			}
+			r.paused = paused
+			r.lastActivity = time.Now()
+			speaking, ready := r.speaking, r.ready
+			r.mu.Unlock()
+			if paused {
+				r.d.endDrive()
+				r.d.setState("paused", nil)
+				return
+			}
+			if r.d.hands != nil && r.d.hands.Pointer != nil {
+				r.d.hands.Rebaseline()
+			}
+			if !ready {
+				state := "thinking"
+				if speaking {
+					state = "listening"
+				}
+				r.d.setState(state, nil)
+			}
+		}
+		if r.d.hypr != nil || r.d.focusedMon != nil {
+			loop.CapturePoint = r.capturePoint
+			loop.FreshFrame = r.freshFrame
+		}
+		r.mu.Lock()
+		r.armTask = arm
+		taskActive := !r.ready || len(r.text) > 0 || loop.ResumeActive
+		r.mu.Unlock()
+		defer func() {
+			r.mu.Lock()
+			r.armTask = nil
+			r.mu.Unlock()
+		}()
+		if taskActive {
+			arm()
+		}
+	}
+	loop.FrameInterval = time.Duration(float64(time.Second) / directFPS(cfg))
 	loop.OnFrame = func(*screen.Shot) { r.frames.Add(1) }
 	loop.OnStream = func(e stream.Event) {
 		if ctx.Err() != nil {
@@ -530,21 +748,35 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 				// Work that goes on after a pause must stay under the
 				// user's control, so keep watching the pointer for it.
 				disarm()
+				r.mu.Lock()
+				r.paused, r.waiting = false, false
+				r.mu.Unlock()
 				r.d.settleDrive()
-				r.d.setState("idle", nil)
+				if e.Kind != stream.EventSpeechStart {
+					r.d.setState("idle", nil)
+				}
 			}
 			heard()
 			if e.Kind == stream.EventSpeechStart {
 				r.mu.Lock()
-				r.speaking, r.ready = true, false
+				r.speaking, r.ready, r.lastActivity = true, false, time.Now()
+				paused := r.paused
 				r.mu.Unlock()
-				r.d.setState("listening", nil)
+				if fastSession {
+					arm()
+				}
+				if !paused {
+					r.d.setState("listening", nil)
+				}
 			}
 		case stream.EventSpeechEnd:
 			r.mu.Lock()
 			r.lastActivity, r.speaking = time.Now(), false
+			paused := r.paused
 			r.mu.Unlock()
-			r.d.setState("thinking", nil)
+			if !paused {
+				r.d.setState("thinking", nil)
+			}
 		case stream.EventLiveUnavailable:
 			log.Printf("stream %s live transcription unavailable, waiting for final transcription: %v", cfg.Provider, e.Err)
 		case stream.EventLiveTranscript:
@@ -555,7 +787,11 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			if !r.ready || e.ID == "" && !e.Final {
 				r.ready, r.lastActivity = false, time.Now()
 			}
+			active := !r.ready
 			r.mu.Unlock()
+			if fastSession && active {
+				arm()
+			}
 			if e.Final || e.ID != captionID {
 				transcript = e.Text
 			} else {
@@ -582,9 +818,15 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		if !r.ready {
 			r.lastActivity = time.Now()
 		}
+		if e.Kind == "action" && (e.Op == "wait" || e.Op == "hold_key" || e.Op == "hold_button") {
+			r.waiting = true
+			r.waitSince = time.Now()
+		}
 		completing := e.Kind == "done" && !r.speaking
 		if completing {
 			r.ready = true
+			r.paused = false
+			r.waiting = false
 		}
 		r.mu.Unlock()
 		if completing {
@@ -597,12 +839,18 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			}
 			return
 		}
-		if cfg.StopOnMouseMove && e.Kind == "state" && e.State == "acting" {
+		if e.Kind == "state" && e.State == "acting" && (fastSession || cfg.StopOnMouseMove) {
 			arm()
 		}
 		r.d.onAgentEvent(e)
 	}
 	loop.OnTiming = func(t agent.StreamTiming) {
+		r.mu.Lock()
+		r.waiting = false
+		if !r.ready {
+			r.lastActivity = time.Now()
+		}
+		r.mu.Unlock()
 		var capture, inference time.Duration
 		if !t.FrameSent.IsZero() {
 			capture, inference = t.FrameSent.Sub(t.FrameStarted), t.Received.Sub(t.FrameSent)
@@ -629,11 +877,53 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 // Keep the regular video stream compact. Small text on HiDPI monitors
 // needs extra detail only during a local lookup and its pre-press check.
 func (r *directRun) captureLabel(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
-	current, err := r.d.hypr.FocusedMonitor()
+	current, err := r.d.focusedMonitor()
 	if err != nil || current != mon {
 		return nil, errors.New("focused output changed during lookup")
 	}
 	return screen.Snapshot(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600})
+}
+
+// capturePoint captures a fresh JPEG frame matching the stream codec and
+// dimensions for direct point checks, validating monitor focus before and after.
+func (r *directRun) capturePoint(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
+	current, err := r.d.focusedMonitor()
+	if err != nil || current != mon {
+		return nil, errors.New("focused output changed during point capture")
+	}
+	shot, err := r.d.snapshotJPEG(ctx, mon, r.d.shotOpts)
+	if err != nil {
+		return nil, err
+	}
+	after, err := r.d.focusedMonitor()
+	if err != nil || after != mon {
+		return nil, errors.New("focused output changed during point capture")
+	}
+	return shot, nil
+}
+
+// freshFrame captures a fresh JPEG snapshot of the currently focused monitor
+// (used on pause resume and monitor switch). Retries once if focus switched
+// mid-capture.
+func (r *directRun) freshFrame(ctx context.Context) (*screen.Shot, error) {
+	for range 2 {
+		mon, err := r.d.focusedMonitor()
+		if err != nil {
+			return nil, err
+		}
+		shot, err := r.d.snapshotJPEG(ctx, mon, r.d.shotOpts)
+		if err != nil {
+			return nil, err
+		}
+		after, err := r.d.focusedMonitor()
+		if err != nil {
+			return nil, err
+		}
+		if after == mon {
+			return shot, nil
+		}
+	}
+	return nil, errors.New("focused output changed during frame capture")
 }
 
 func (r *directRun) connected(on bool) {

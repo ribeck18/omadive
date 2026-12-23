@@ -58,6 +58,14 @@ type Daemon struct {
 	driving      bool          // the overlay is drawing the pointer away from its corner
 	settling     chan struct{} // closed to end a wait in settleDrive
 	mouseNote    string        // last logged mouse-watch mode (under mu)
+	cheats       string        // last Hyprland keybind cheatsheet (under mu)
+	haveCheats   bool          // whether cheats has been populated (under mu)
+
+	// Optional test hooks; nil uses production desktop/device implementations.
+	watchPointers     func(context.Context) (<-chan struct{}, int, int)
+	watchFastPointers func(context.Context) (<-chan struct{}, int, int)
+	focusedMon        func() (hypr.Monitor, error)
+	snapshotJPEGFn    func(context.Context, hypr.Monitor, screen.Options) (*screen.Shot, error)
 }
 
 // Run starts the daemon and blocks until ctx ends.
@@ -157,6 +165,7 @@ func Run(ctx context.Context) error {
 			return strings.EqualFold(strings.TrimSpace(d.cfg.WindowWorkspace), "new")
 		},
 	}
+	d.configureDesktopActions()
 	d.agent = &agent.Agent{
 		LLM: d.llm,
 		Settings: agent.Settings{
@@ -366,14 +375,33 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.mu.Lock()
 			d.cfg.PillEnabled, d.cfg.PillPosition = cfg.PillEnabled, cfg.PillPosition
 			d.cfg.Character, d.cfg.Palette = cfg.Character, cfg.Palette
+			d.cfg.PointerSpeed = cfg.PointerSpeed
+			d.cfg.FastCursor = cfg.FastCursor
 			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
+			d.cfg.OpenAIFastMode = cfg.OpenAIFastMode
 			d.cfg.WindowWorkspace = cfg.WindowWorkspace
 			d.cfg.DesktopContext = cfg.DesktopContext
+			provider := d.cfg.Provider
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
+			if d.direct != nil && provider == "openai" {
+				d.direct.setFastMode(cfg.OpenAIFastMode)
+			}
 		}
-		if b, err := d.hypr.Binds(); err == nil && d.agent != nil {
-			d.setPrompts(agent.Cheatsheet(b))
+		var cheats string
+		haveCheats := false
+		if d.hypr != nil {
+			if b, err := d.hypr.Binds(); err == nil {
+				cheats, haveCheats = agent.Cheatsheet(b), true
+			}
+		}
+		if !haveCheats {
+			d.mu.Lock()
+			cheats, haveCheats = d.cheats, d.haveCheats
+			d.mu.Unlock()
+		}
+		if haveCheats && (d.agent != nil || d.direct != nil) {
+			d.setPrompts(cheats)
 		}
 		return ipc.Reply{OK: true}
 	}
@@ -627,6 +655,36 @@ func (d *Daemon) runTask(text, source string) {
 	d.setState("idle", func(s *ipc.Status) { s.Reply = res.Say })
 }
 
+func (d *Daemon) openPointers(ctx context.Context, fast bool) (<-chan struct{}, int, int) {
+	if fast && d.watchFastPointers != nil {
+		return d.watchFastPointers(ctx)
+	}
+	if d.watchPointers != nil {
+		return d.watchPointers(ctx)
+	}
+	if fast {
+		return input.WatchPointerActivity(ctx)
+	}
+	return input.WatchPointers(ctx)
+}
+
+func (d *Daemon) focusedMonitor() (hypr.Monitor, error) {
+	if d.focusedMon != nil {
+		return d.focusedMon()
+	}
+	if d.hypr == nil {
+		return hypr.Monitor{}, errors.New("hyprland client unavailable")
+	}
+	return d.hypr.FocusedMonitor()
+}
+
+func (d *Daemon) snapshotJPEG(ctx context.Context, mon hypr.Monitor, opt screen.Options) (*screen.Shot, error) {
+	if d.snapshotJPEGFn != nil {
+		return d.snapshotJPEGFn(ctx, mon, opt)
+	}
+	return screen.SnapshotJPEG(ctx, mon, opt)
+}
+
 // watchMouse stops the task when the user takes the mouse. It reads the
 // physical mice and touchpads directly, so the compositor moving the cursor
 // by itself (Hyprland warps it on focus and workspace changes) never counts.
@@ -634,9 +692,9 @@ func (d *Daemon) runTask(text, source string) {
 // its access hasn't been applied yet), it also falls back to watching the
 // cursor position.
 func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc) {
-	moved, readable, unreadable := input.WatchPointers(ctx)
+	moved, readable, unreadable := d.openPointers(ctx, false)
 	d.noteMouseWatch(readable, unreadable)
-	if readable == 0 || unreadable > 0 {
+	if (readable == 0 || unreadable > 0) && d.hands != nil && d.hands.Pointer != nil {
 		go func() {
 			if d.direct != nil {
 				d.hands.Rebaseline()
@@ -648,6 +706,94 @@ func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc)
 	case <-ctx.Done():
 	case <-moved:
 		cancel(agent.ErrUserMoved)
+	}
+}
+
+// watchPointerActivity reports coalesced repeated physical pointer activity for
+// fast sessions until ctx ends. When some pointer device can't be read directly
+// it also runs a cursor-position fallback that ignores Omadive's own moves and
+// Hyprland auto-warps.
+func (d *Daemon) watchPointerActivity(ctx context.Context) <-chan struct{} {
+	moved, readable, unreadable := d.openPointers(ctx, true)
+	d.noteMouseWatch(readable, unreadable)
+	if readable > 0 && unreadable == 0 {
+		return moved
+	}
+	out := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case out <- struct{}{}:
+		default:
+		}
+	}
+	if moved != nil {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case _, ok := <-moved:
+					if !ok {
+						return
+					}
+					notify()
+				}
+			}
+		}()
+	}
+	if d.hands != nil && d.hands.Pointer != nil {
+		go func() {
+			d.hands.Rebaseline()
+			d.watchCursorActivity(ctx, notify)
+		}()
+	}
+	return out
+}
+
+// watchCursorActivity is the repeated-activity cursor fallback when physical
+// evdev nodes are unreadable. It ignores Omadive's own moves and compositor
+// auto-warps to the focused window or monitor center.
+func (d *Daemon) watchCursorActivity(ctx context.Context, notify func()) {
+	const (
+		coldThreshold   = 40.0
+		activeThreshold = 8.0
+		activeWindow    = 2500 * time.Millisecond
+	)
+	t := time.NewTicker(60 * time.Millisecond)
+	defer t.Stop()
+	var lastActive time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		active := !lastActive.IsZero() && time.Since(lastActive) <= activeWindow
+		threshold := coldThreshold
+		if active {
+			threshold = activeThreshold
+		}
+		if !d.hands.UserMoved(threshold) {
+			continue
+		}
+		if !active {
+			// Look again shortly: ride out a move of our own that was starting.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(80 * time.Millisecond):
+			}
+			if !d.hands.UserMoved(threshold) {
+				continue
+			}
+		}
+		if d.atWarpTarget() {
+			d.hands.Rebaseline()
+			continue
+		}
+		d.hands.Rebaseline()
+		lastActive = time.Now()
+		notify()
 	}
 }
 
@@ -870,6 +1016,88 @@ func (d *Daemon) unregisterBinds() {
 		}
 	}
 	_ = d.hypr.Eval(sb.String())
+}
+
+func stopModifier(tok string) string {
+	switch strings.ToLower(strings.TrimSpace(tok)) {
+	case "super", "super_l", "super_r", "meta", "meta_l", "meta_r", "win", "win_r", "cmd", "mod4":
+		return "SUPER"
+	case "ctrl", "ctrl_l", "ctrl_r", "control", "control_l", "control_r":
+		return "CTRL"
+	case "alt", "alt_l", "alt_r", "altgr", "option", "mod1":
+		return "ALT"
+	case "shift", "shift_l", "shift_r":
+		return "SHIFT"
+	}
+	return ""
+}
+
+func comboModifiers(combo string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, part := range strings.Split(combo, "+") {
+		if m := stopModifier(part); m != "" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// protectStopDuringHold registers temporary shadow stop binds when a timed
+// key hold holds modifiers outside BindStop (e.g. SHIFT during SUPER+CTRL+ESCAPE),
+// because Hyprland merges modifier state across all keyboards on the seat.
+func (d *Daemon) protectStopDuringHold(ctx context.Context, combo string, _ time.Duration) (func(), error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	if d == nil || d.hypr == nil {
+		return nil, nil
+	}
+	bindStop := strings.TrimSpace(d.cfg.BindStop)
+	if bindStop == "" {
+		return nil, nil
+	}
+	baseMods := map[string]bool{}
+	for _, m := range comboModifiers(bindStop) {
+		baseMods[m] = true
+	}
+	var extra []string
+	for _, m := range comboModifiers(combo) {
+		if !baseMods[m] {
+			extra = append(extra, m)
+		}
+	}
+	if len(extra) == 0 {
+		return nil, nil
+	}
+	exe := d.exe
+	if exe == "" {
+		exe = "omadive"
+	}
+	cmd := luaString("'" + exe + "' stop")
+	var shadows []string
+	var add, remove strings.Builder
+	for mask := 1; mask < (1 << len(extra)); mask++ {
+		var mods []string
+		for i, m := range extra {
+			if mask&(1<<i) != 0 {
+				mods = append(mods, m)
+			}
+		}
+		k := strings.Join(mods, " + ") + " + " + bindStop
+		shadows = append(shadows, k)
+		fmt.Fprintf(&add, "pcall(hl.unbind, %s) o.bind(%s, %s, %s) ", luaString(k), luaString(k), luaString("Omadive: stop"), cmd)
+		fmt.Fprintf(&remove, "pcall(hl.unbind, %s) ", luaString(k))
+	}
+	if err := d.hypr.Eval(add.String()); err != nil {
+		log.Printf("protect stop bind during hold (%v): %v", shadows, err)
+		return nil, nil
+	}
+	cleanupLua := remove.String()
+	return sync.OnceFunc(func() {
+		_ = d.hypr.Eval(cleanupLua)
+	}), nil
 }
 
 // steadyOverlayLua stops Hyprland from animating the companion's window. The
