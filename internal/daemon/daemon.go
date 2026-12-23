@@ -389,11 +389,10 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.cfg.OpenAIFastMode = cfg.OpenAIFastMode
 			d.cfg.WindowWorkspace = cfg.WindowWorkspace
 			d.cfg.DesktopContext = cfg.DesktopContext
-			provider := d.cfg.Provider
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
-			if d.direct != nil && provider == "openai" {
-				d.direct.setFastMode(cfg.OpenAIFastMode)
+			if d.direct != nil {
+				d.direct.syncFastMode()
 			}
 		}
 		var cheats string

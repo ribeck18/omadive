@@ -147,15 +147,30 @@ func (c *directController) setPrompt(prompt string) {
 	}
 }
 
-func (c *directController) setFastMode(on bool) {
+// syncFastMode applies the current openai_fast_mode to the live session.
+func (c *directController) syncFastMode() {
 	c.mu.Lock()
-	var s stream.Session
-	if c.current != nil {
-		s = c.current.session
+	defer c.mu.Unlock()
+	if r := c.current; r != nil {
+		c.applyFastModeLocked(r.session)
 	}
-	c.mu.Unlock()
-	if setter, ok := s.(fastModeSetter); ok {
-		setter.SetFastMode(on)
+}
+
+// applyFastModeLocked sets the paid tier on s from the latest d.cfg, which it
+// reads itself, in order c.mu then d.mu. Connect and config reload both apply
+// the tier here, so applications are serialized and the last one always sees
+// the newest setting. A value read before a concurrent reload can never be
+// applied after it. Under c.mu. SetFastMode must not block.
+func (c *directController) applyFastModeLocked(s stream.Session) {
+	setter, ok := s.(fastModeSetter)
+	if !ok {
+		return
+	}
+	c.d.mu.Lock()
+	openai, fast := c.d.cfg.Provider == "openai", c.d.cfg.OpenAIFastMode
+	c.d.mu.Unlock()
+	if openai {
+		setter.SetFastMode(fast)
 	}
 }
 
@@ -776,6 +791,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	defer s.Close()
 	r.mu.Lock()
 	r.session, r.progress = s, live
+	r.applyFastModeLocked(s) // the latest setting, not the one read before dialing
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -784,13 +800,6 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		}
 		r.mu.Unlock()
 	}()
-	// Re-apply openai_fast_mode in case config_reload arrived while Connect dialed.
-	if setter, ok := s.(fastModeSetter); ok && cfg.Provider == "openai" {
-		r.d.mu.Lock()
-		fastMode := r.d.cfg.OpenAIFastMode
-		r.d.mu.Unlock()
-		setter.SetFastMode(fastMode)
-	}
 	fastSession := isFastSession(s)
 	r.connected(true)
 	defer r.connected(false)
