@@ -302,12 +302,17 @@ Item {
   onOmadiveStateChanged: {
     var prev = _prevState
     _prevState = omadiveState
-    if (omadiveState === "idle" || omadiveState === "error") {
+    if (omadiveState === "idle" || omadiveState === "error" || omadiveState === "paused") {
       var wasDriving = drive
-      // The companion needs to be back before it shows a reply or an error.
+      // The companion needs to be back before it shows a reply or an error,
+      // and must return home promptly on physical pointer takeover.
       if (drive && omadiveState === "idle" && !replyPending) linger.restart()
       else endDrive()
-      if (omadiveState === "error") {
+      if (omadiveState === "paused") {
+        happyLook = false
+        happyTimer.stop()
+        happyDelay.stop()
+      } else if (omadiveState === "error") {
         // Wait for the cursor to be the companion again before it frowns.
         if (wasDriving) errorDelay.restart()
         else { shake(); errorLook = true; errorTimer.restart() }
