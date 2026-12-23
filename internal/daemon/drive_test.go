@@ -1,10 +1,13 @@
 package daemon
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -97,6 +100,283 @@ func TestNoFlightWithoutOverlay(t *testing.T) {
 	g := glidePointer{d: d, h: hypr.NewWithDir(t.TempDir())}
 	if wait := g.ShowPosition(500, 500); wait != 0 {
 		t.Fatal(wait)
+	}
+}
+
+func TestPointerSpeedPresets(t *testing.T) {
+	instant := flightMsFor(500, landingMs, "instant")
+	fast := flightMsFor(500, landingMs, "fast")
+	normal := flightMsFor(500, landingMs, "normal")
+	slow := flightMsFor(500, landingMs, "slow")
+	if instant != 0 || normal != flightMs(500, landingMs) || !(instant < fast && fast < normal && normal < slow) {
+		t.Fatalf("flightMsFor ordering: instant=%d fast=%d normal=%d slow=%d", instant, fast, normal, slow)
+	}
+
+	gi := glideMsFor(1000, 110, "instant")
+	gf := glideMsFor(1000, 110, "fast")
+	gn := glideMsFor(1000, 110, "normal")
+	gs := glideMsFor(1000, 110, "slow")
+	if gi != 0 || gn != 100 || !(gi < gf && gf < gn && gn < gs) {
+		t.Fatalf("glideMsFor ordering: instant=%d fast=%d normal=%d slow=%d", gi, gf, gn, gs)
+	}
+	// Honor existing cursor_glide_ms = 0 and custom values.
+	if got := glideMsFor(1000, 0, "normal"); got != 0 {
+		t.Fatalf("cursor_glide_ms=0 got %d", got)
+	}
+	if got := glideMsFor(3000, 200, "normal"); got != 200 {
+		t.Fatalf("custom cursor_glide_ms=200 got %d", got)
+	}
+}
+
+// Even with an active overlay subscriber, ShowPosition must animate the drawn
+// pointer at pointer_speed while returning 0 so checked clicks never block.
+func TestShowPositionDoesNotBlockWithOverlay(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "control.sock")
+	t.Setenv("OMADIVE_SOCKET", sock)
+	d := &Daemon{
+		cfg: config.Config{Provider: "openai", PillEnabled: true, PointerSpeed: "normal"},
+	}
+	srv, err := ipc.Listen(sock, func(ipc.Request) ipc.Reply { return ipc.Reply{OK: true} }, d.snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	d.server = srv
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cursors := make(chan ipc.Event, 8)
+	subscribed := make(chan struct{})
+	var once sync.Once
+	go func() {
+		_ = ipc.Subscribe(ctx, func(ev ipc.Event) {
+			if ev.Type == "status" {
+				once.Do(func() { close(subscribed) })
+			}
+			if ev.Type == "cursor" {
+				cursors <- ev
+			}
+		})
+	}()
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("overlay subscriber did not connect")
+	}
+
+	g := glidePointer{d: d, h: hypr.NewWithDir(t.TempDir())}
+	gotMs := map[string]int{}
+	for i, preset := range []string{"instant", "fast", "normal", "slow"} {
+		d.mu.Lock()
+		d.cfg.PointerSpeed = preset
+		d.mu.Unlock()
+		x := float64(400 * (i + 1))
+		if wait := g.ShowPosition(x, 300); wait != 0 {
+			t.Fatalf("preset %q blocked checked click for %s", preset, wait)
+		}
+		select {
+		case ev := <-cursors:
+			gotMs[preset] = ev.Ms
+		case <-time.After(2 * time.Second):
+			t.Fatalf("preset %q did not publish cursor event", preset)
+		}
+	}
+	if gotMs["instant"] != 0 || !(gotMs["instant"] < gotMs["fast"] && gotMs["fast"] < gotMs["normal"] && gotMs["normal"] < gotMs["slow"]) {
+		t.Fatalf("cursor event durations by preset: %+v", gotMs)
+	}
+}
+
+func TestInstantPointerSpeedWarpsOnceWithoutFastCursor(t *testing.T) {
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(dir, ".socket.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var commands []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 512)
+			n, _ := conn.Read(buf)
+			commands = append(commands, string(buf[:n]))
+			conn.Write([]byte("ok"))
+			conn.Close()
+		}
+	}()
+	d := &Daemon{cfg: config.Config{Provider: "openrouter", FastCursor: false, CursorGlideMs: 150, PointerSpeed: "instant"}, server: &ipc.Server{}}
+	pointer := glidePointer{d: d, h: hypr.NewWithDir(dir)}
+	if err := pointer.MoveCursor(400, 600); err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	<-done
+	if len(commands) != 1 || commands[0] != "dispatch hl.dsp.cursor.move({x=400,y=600})" {
+		t.Fatalf("unexpected compositor calls: %q", commands)
+	}
+}
+
+func TestMoveCursorContextCancelStopsBeforeDestination(t *testing.T) {
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(dir, ".socket.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	cause := errors.New("paused by user")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	var mu sync.Mutex
+	var moves []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 512)
+			n, _ := conn.Read(buf)
+			cmd := string(buf[:n])
+			if strings.Contains(cmd, "cursorpos") {
+				_, _ = conn.Write([]byte(`{"x":0,"y":0}`))
+			} else {
+				mu.Lock()
+				moves = append(moves, cmd)
+				count := len(moves)
+				mu.Unlock()
+				if count == 2 {
+					cancel(cause)
+				}
+				_, _ = conn.Write([]byte("ok"))
+			}
+			conn.Close()
+		}
+	}()
+
+	d := &Daemon{cfg: config.Config{Provider: "openai", FastCursor: false, CursorGlideMs: 300, PointerSpeed: "slow"}, server: &ipc.Server{}}
+	pointer := glidePointer{d: d, h: hypr.NewWithDir(dir)}
+
+	start := time.Now()
+	err = pointer.MoveCursorContext(ctx, 1000, 800)
+	elapsed := time.Since(start)
+	ln.Close()
+	<-done
+
+	if !errors.Is(err, cause) {
+		t.Fatalf("err = %v, want %v", err, cause)
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("MoveCursorContext did not cancel promptly: took %s", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(moves) != 2 {
+		t.Fatalf("expected cancel after 2 intermediate steps, got %d moves: %q", len(moves), moves)
+	}
+	for _, m := range moves {
+		if m == "dispatch hl.dsp.cursor.move({x=1000,y=800})" {
+			t.Fatalf("warped to final destination after cancel: %q", moves)
+		}
+	}
+}
+
+func TestMoveCursorContextAlreadyCancelledDoesNotMove(t *testing.T) {
+	for _, fast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fast=%t", fast), func(t *testing.T) {
+			dir := t.TempDir()
+			ln, err := net.Listen("unix", filepath.Join(dir, ".socket.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			var calls atomic.Int32
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					calls.Add(1)
+					_, _ = conn.Write([]byte("ok"))
+					conn.Close()
+				}
+			}()
+			cause := errors.New("already stopped")
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cancel(cause)
+			d := &Daemon{cfg: config.Config{Provider: "openai", FastCursor: fast, CursorGlideMs: 150, PointerSpeed: "normal"}, server: &ipc.Server{}}
+			pointer := glidePointer{d: d, h: hypr.NewWithDir(dir)}
+			if err := pointer.MoveCursorContext(ctx, 500, 500); !errors.Is(err, cause) {
+				t.Fatalf("err = %v, want %v", err, cause)
+			}
+			ln.Close()
+			<-done
+			if calls.Load() != 0 {
+				t.Fatalf("unexpected %d compositor calls on cancelled context", calls.Load())
+			}
+		})
+	}
+}
+
+func TestMoveCursorContextCompletesAtDestination(t *testing.T) {
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(dir, ".socket.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var mu sync.Mutex
+	var moves []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 512)
+			n, _ := conn.Read(buf)
+			cmd := string(buf[:n])
+			if strings.Contains(cmd, "cursorpos") {
+				_, _ = conn.Write([]byte(`{"x":0,"y":0}`))
+			} else {
+				mu.Lock()
+				moves = append(moves, cmd)
+				mu.Unlock()
+				_, _ = conn.Write([]byte("ok"))
+			}
+			conn.Close()
+		}
+	}()
+
+	d := &Daemon{cfg: config.Config{Provider: "openai", FastCursor: false, CursorGlideMs: 60, PointerSpeed: "fast"}, server: &ipc.Server{}}
+	pointer := glidePointer{d: d, h: hypr.NewWithDir(dir)}
+	if err := pointer.MoveCursorContext(t.Context(), 500, 300); err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(moves) < 2 {
+		t.Fatalf("expected animated steps + final landing, got %q", moves)
+	}
+	if last := moves[len(moves)-1]; last != "dispatch hl.dsp.cursor.move({x=500,y=300})" {
+		t.Fatalf("last movement = %q, want exact destination", last)
 	}
 }
 
