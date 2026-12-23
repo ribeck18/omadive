@@ -43,6 +43,12 @@ func actionArguments(a Action) string {
 			return "icon"
 		}
 		return fmt.Sprintf("point count=%d", a.Count)
+	case "scroll":
+		at := "pointer"
+		if a.X != nil && a.Y != nil {
+			at = fmt.Sprintf("%.0f,%.0f", *a.X, *a.Y)
+		}
+		return fmt.Sprintf("dx=%d dy=%d at=%s", a.DX, a.DY, at)
 	case "omarchy", "shell":
 		return fmt.Sprintf("words=%d", len(strings.Fields(a.Command)))
 	}

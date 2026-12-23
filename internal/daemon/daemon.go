@@ -55,7 +55,9 @@ type Daemon struct {
 	glide        *glidePointer
 	cursorMu     sync.Mutex
 	cursorHidden bool
-	mouseNote    string // last logged mouse-watch mode (under mu)
+	driving      bool          // the overlay is drawing the pointer away from its corner
+	settling     chan struct{} // closed to end a wait in settleDrive
+	mouseNote    string        // last logged mouse-watch mode (under mu)
 }
 
 // Run starts the daemon and blocks until ctx ends.

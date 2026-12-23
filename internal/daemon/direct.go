@@ -252,7 +252,11 @@ func (r *directRun) run(prev *directRun) {
 	if r.ctx.Err() == nil {
 		err = r.serve()
 	}
-	r.d.endDrive()
+	if err == nil && r.ctx.Err() == nil {
+		r.d.settleDrive()
+	} else {
+		r.d.endDrive()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cause := context.Cause(r.ctx); cause != nil {
@@ -323,7 +327,11 @@ func (r *directRun) serve() error {
 		}
 		start := time.Now()
 		rotated, err := r.connect(&resume)
-		r.d.endDrive()
+		if err == nil {
+			r.d.settleDrive()
+		} else {
+			r.d.endDrive()
+		}
 		if r.ctx.Err() != nil || errors.Is(err, agent.ErrVoiceStop) || errors.Is(err, agent.ErrUserMoved) || errors.Is(err, screen.ErrCaptureStopped) || err == nil {
 			return err
 		}
@@ -476,7 +484,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			if player != nil {
 				player.Interrupt()
 			}
-			r.d.endDrive()
+			r.d.settleDrive()
 			r.d.setState("idle", nil)
 			transcript = ""
 			if e.Kind == stream.EventSpeechStart {
@@ -538,7 +546,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		r.mu.Unlock()
 		if completing {
 			disarm()
-			r.d.endDrive()
+			r.d.settleDrive()
 			r.d.setState("idle", nil)
 			if !r.continuous {
 				completed.Store(true)
@@ -586,7 +594,7 @@ func (r *directRun) captureLabel(ctx context.Context, mon hypr.Monitor) (*screen
 	if err != nil || current != mon {
 		return nil, errors.New("focused output changed during lookup")
 	}
-	return screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
+	return screen.Snapshot(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600})
 }
 
 func (r *directRun) connected(on bool) {

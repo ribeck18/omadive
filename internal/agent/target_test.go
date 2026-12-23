@@ -266,12 +266,13 @@ func TestMissedLabelFallsBackToCheckedPoint(t *testing.T) {
 		name, args, answer, want string
 		checks, clicks           int
 	}{
-		{"confirmed", `{"label":"Compose","x":250,"y":500}`, `{"match":true}`, "click dispatched", 1, 1},
-		{"rejected", `{"label":"Compose","x":250,"y":500}`, `{"match":false}`, "close-up did not confirm", 1, 0},
-		{"garbled", `{"label":"Compose","x":250,"y":500}`, `nope`, "close-up did not confirm", 1, 0},
-		{"no point", `{"label":"Compose"}`, `{"match":true}`, "ERROR", 0, 0},
-		{"invalid point", `{"label":"Compose","x":1200,"y":500}`, `{"match":true}`, "ERROR", 0, 0},
-		{"outside window", `{"label":"Compose","x":900,"y":500}`, `{"match":true}`, "outside focused window", 0, 0},
+		{"confirmed", `{"label":"Delete","x":250,"y":500}`, `{"match":true}`, "click dispatched", 1, 1},
+		{"rejected", `{"label":"Delete","x":250,"y":500}`, `{"match":false}`, "close-up did not confirm", 1, 0},
+		{"garbled", `{"label":"Delete","x":250,"y":500}`, `nope`, "close-up did not confirm", 1, 0},
+		{"harmless", `{"label":"Compose","x":250,"y":500}`, `{"match":false}`, "click dispatched", 0, 1},
+		{"no point", `{"label":"Delete"}`, `{"match":true}`, "ERROR", 0, 0},
+		{"invalid point", `{"label":"Delete","x":1200,"y":500}`, `{"match":true}`, "ERROR", 0, 0},
+		{"outside window", `{"label":"Delete","x":900,"y":500}`, `{"match":true}`, "outside focused window", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newStreamRig()
@@ -289,7 +290,7 @@ func TestMissedLabelFallsBackToCheckedPoint(t *testing.T) {
 			if v.calls != tc.checks || len(r.keys.log) != tc.clicks {
 				t.Fatalf("%d checks, input %v", v.calls, r.keys.log)
 			}
-			if tc.checks > 0 && !strings.Contains(v.texts[0], "Compose") {
+			if tc.checks > 0 && !strings.Contains(v.texts[0], "Delete") {
 				t.Fatal(v.texts)
 			}
 			if tc.clicks > 0 {

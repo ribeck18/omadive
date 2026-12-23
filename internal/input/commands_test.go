@@ -107,3 +107,16 @@ func TestCancelledCommandsSkipNewPress(t *testing.T) {
 	}
 	checkWrites(t, d, nil)
 }
+
+func TestPacedScrollSpreadsNotches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := recordInput(t)
+		start := time.Now()
+		if err := d.Commands(t.Context(), true).PaceScroll(20*time.Millisecond).Scroll(0, 5); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 80*time.Millisecond {
+			t.Fatal(elapsed)
+		}
+	})
+}

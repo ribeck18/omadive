@@ -146,6 +146,11 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 	if a.Label != "" && w != nil && (!useCDP || j.request.expectedSite == "") && j.request.stillOnPreviousScreen(w) {
 		return "", fmt.Errorf("previous window still visible after navigation: %w", grounding.ErrNotFound)
 	}
+	type capture struct {
+		shot *screen.Shot
+		err  error
+	}
+	early, capturing := make(chan capture, 1), false
 	if single {
 		// Window lookup and CDP discovery may have waited on IPC. Both
 		// exact-label backends can activate the control on their first call.
@@ -167,6 +172,12 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		if w != nil && w.PID > 0 {
 			j.timing.Targeting = "atspi"
 			j.pressPossible = true
+			// Most apps expose no accessible controls. Capture meanwhile.
+			go func() {
+				s, err := r.targetFrame(ctx, shot.Monitor)
+				early <- capture{s, err}
+			}()
+			capturing = true
 			err := accessibility.ClickLabel(ctx, w.PID, a.Label)
 			switch {
 			case err == nil:
@@ -181,36 +192,62 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		}
 	}
 
-	before, err := r.targetFrame(ctx, shot.Monitor)
+	var before *screen.Shot
+	if capturing {
+		c := <-early
+		before, err = c.shot, c.err
+	} else {
+		before, err = r.targetFrame(ctx, shot.Monitor)
+	}
 	if err != nil {
 		return "", err
 	}
+	reachable := func(x, y float64) bool {
+		gx, gy := before.ToGlobalNorm(x, y)
+		return (w == nil || inWindow(w, gx, gy)) && (r.IgnoreTarget == nil || !r.IgnoreTarget(before, gx, gy))
+	}
+	// Start moving the drawn pointer to where the model saw the control, now
+	// that the frame used for the lookup has been captured.
+	drawn, _ := r.Hands.Pointer.(deferredCursor)
+	hintX, hintY := a.GuessX, a.GuessY
+	if a.Label == "" {
+		hintX, hintY = a.X, a.Y
+	}
+	if !validPoint(hintX, hintY) || !reachable(*hintX, *hintY) {
+		hintX, hintY = nil, nil
+	} else if drawn != nil {
+		drawn.Approach(before.ToGlobalNorm(*hintX, *hintY))
+	}
 	verifier, canVerify := r.Session.(stream.Previewer)
 	var x, y float64
-	var missed error            // why the label could not be located
-	needsCheck := a.Label == "" // the point came from the model, not from a lookup
+	var missed error         // why the label could not be located
+	guessed := a.Label == "" // the point came from the model, not from a lookup
 	if a.Label != "" {
 		j.timing.Targeting = "ocr"
-		x, y, err = locateControl(ctx, before, w, a.Label)
+		x, y, err = locateControl(ctx, before, w, a.Label, hintX, hintY)
 		if err != nil {
 			if ctx.Err() != nil || !canVerify || !validPoint(a.GuessX, a.GuessY) {
 				return "", err
 			}
 			// The model can see the control even when OCR can't read it.
 			j.timing.Targeting = "point-check"
-			missed, needsCheck = err, true
+			if !riskyLabel(a.Label) {
+				j.timing.Targeting = "point"
+			}
+			missed, guessed = err, true
 			x, y = *a.GuessX, *a.GuessY
 		}
 	} else {
 		j.timing.Targeting = "icon"
 		x, y = *a.X, *a.Y
 	}
-	gx, gy := before.ToGlobalNorm(x, y)
-	if w != nil && !inWindow(w, gx, gy) || r.IgnoreTarget != nil && r.IgnoreTarget(before, gx, gy) {
+	if !reachable(x, y) {
 		return "", errOutsideWindow
 	}
-	// Only points proposed by the model need a separate visual check. Text
-	// found by OCR is already located on the current high-resolution frame.
+	// Text found by OCR is already located on the current high-resolution
+	// frame. Points proposed by the model get a separate visual check, unless
+	// the label is harmless enough that speed is worth an occasional miss.
+	needsCheck := guessed && (a.Label == "" || riskyLabel(a.Label))
 	if needsCheck {
 		if !canVerify {
 			return "", errCheckFailed
@@ -246,37 +283,54 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		return "", err
 	}
 	// Hover can open a popover or change the layout. Capture the actual
-	// hover state before pressing, while the companion is still out of
+	// hover state before pressing, while the drawn pointer is still out of
 	// the way. A different label is never accepted as a hover effect.
 	checkHover := func() error {
 		after, err := r.targetFrame(ctx, shot.Monitor)
 		if err != nil {
 			return err
 		}
-		if !grounding.Unchanged(before, after, x, y) {
-			// Most controls highlight under the pointer. Wait for the hover
-			// style to settle, then confirm the same control is still there.
-			after, err = r.settledFrame(ctx, after, x, y)
-			if err != nil {
-				return err
+		if grounding.Unchanged(before, after, x, y) {
+			return nil
+		}
+		// Most controls highlight under the pointer. The same text in the
+		// same spot is enough, even partway through a hover transition.
+		sameText := func(s *screen.Shot) bool {
+			if guessed {
+				return false
 			}
-			confirmed := false
-			if !needsCheck {
-				nx, ny, err := locateControl(ctx, after, w, a.Label)
-				confirmed = err == nil && sameSpot(after, x, y, nx, ny)
-			}
-			if !confirmed {
-				if !canVerify {
-					return errTargetChanged
-				}
-				if err := verifyControl(ctx, verifier, after, x, y, a); err != nil {
-					return fmt.Errorf("%w: %w", errTargetChanged, err)
-				}
-			}
-			still, err := r.targetFrame(ctx, shot.Monitor)
-			if err != nil || !grounding.Unchanged(after, still, x, y) {
+			nx, ny, err := locateControl(ctx, s, w, a.Label, &x, &y)
+			return err == nil && sameSpot(s, x, y, nx, ny)
+		}
+		if sameText(after) {
+			return nil
+		}
+		if after, err = r.settledFrame(ctx, after, x, y); err != nil {
+			return err
+		}
+		if !sameText(after) {
+			if !canVerify {
 				return errTargetChanged
 			}
+			if err := verifyControl(ctx, verifier, after, x, y, a); err != nil {
+				return fmt.Errorf("%w: %w", errTargetChanged, err)
+			}
+		}
+		still, err := r.targetFrame(ctx, shot.Monitor)
+		if err != nil || !grounding.Unchanged(after, still, x, y) {
+			return errTargetChanged
+		}
+		return nil
+	}
+	beforePress := func() error {
+		if !guessed || needsCheck {
+			if err := checkHover(); err != nil {
+				return err
+			}
+		}
+		if drawn != nil {
+			// Press when the drawn pointer arrives, not while it is in flight.
+			sleepCtx(ctx, drawn.ShowPosition(before.ToGlobalNorm(x, y)))
 		}
 		if err := current(); err != nil {
 			return err
@@ -285,7 +339,7 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		return nil
 	}
 	a.X, a.Y, a.Normalized = &x, &y, true
-	if _, err := r.Hands.exec(ctx, a, before, checkHover); err != nil {
+	if _, err := r.Hands.exec(ctx, a, before, beforePress); err != nil {
 		return "", err
 	}
 	j.action = a
@@ -317,13 +371,27 @@ func inWindow(w *hypr.Window, x, y float64) bool {
 	return x >= float64(w.At[0]) && x < float64(w.At[0]+w.Size[0]) && y >= float64(w.At[1]) && y < float64(w.At[1]+w.Size[1])
 }
 
-func locateControl(ctx context.Context, s *screen.Shot, w *hypr.Window, label string) (float64, float64, error) {
+// locateControl looks around the expected point first. That is much faster
+// than reading the whole window and settles which of several equal labels was
+// meant.
+func locateControl(ctx context.Context, s *screen.Shot, w *hypr.Window, label string, nearX, nearY *float64) (float64, float64, error) {
+	area := windowArea(s, w)
+	if nearX != nil && nearY != nil {
+		x, y, err := grounding.LocateNear(ctx, s, label, area, *nearX, *nearY)
+		if err == nil || errors.Is(err, grounding.ErrAmbiguous) || ctx.Err() != nil {
+			return x, y, err
+		}
+	}
+	return grounding.LocateIn(ctx, s, label, area)
+}
+
+func windowArea(s *screen.Shot, w *hypr.Window) image.Rectangle {
 	if w == nil {
-		return grounding.Locate(ctx, s, label)
+		return image.Rect(0, 0, s.Width, s.Height)
 	}
 	x0, y0 := s.FromGlobal(float64(w.At[0]), float64(w.At[1]))
 	x1, y1 := s.FromGlobal(float64(w.At[0]+w.Size[0]), float64(w.At[1]+w.Size[1]))
-	return grounding.LocateIn(ctx, s, label, image.Rect(int(math.Floor(x0)), int(math.Floor(y0)), int(math.Ceil(x1)), int(math.Ceil(y1))))
+	return image.Rect(int(math.Floor(x0)), int(math.Floor(y0)), int(math.Ceil(x1)), int(math.Ceil(y1)))
 }
 
 func (r *streamRun) targetFrame(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
@@ -355,7 +423,13 @@ var verifyTool = stream.ToolDecl{
 // Put four high-contrast crosshair ticks around the candidate, leaving
 // its center untouched. Clip at screen edges without moving the center.
 func controlCrop(shot *screen.Shot, x, y float64) ([]byte, error) {
-	src, err := jpeg.Decode(bytes.NewReader(shot.JPEG))
+	var src image.Image
+	var err error
+	if shot.Pixels != nil {
+		src = shot.Pixels
+	} else {
+		src, err = jpeg.Decode(bytes.NewReader(shot.JPEG))
+	}
 	if err != nil || src.Bounds().Dx() != shot.Width || src.Bounds().Dy() != shot.Height {
 		return nil, errTargetChanged
 	}

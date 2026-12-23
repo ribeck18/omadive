@@ -227,6 +227,13 @@ func (d *Device) Commands(ctx context.Context, fast bool) Commands {
 	return c
 }
 
+// PaceScroll spreads wheel notches out, so an app scrolls smoothly instead of
+// receiving them all in the same instant.
+func (c Commands) PaceScroll(interval time.Duration) Commands {
+	c.scrollInterval = interval
+	return c
+}
+
 func (c Commands) pause(d time.Duration) error {
 	if err := context.Cause(c.ctx); err != nil || d == 0 {
 		return err

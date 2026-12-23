@@ -111,7 +111,7 @@ stop_on_mouse_move = false
 
 - `openai_fast_mode = false` uses your project's existing service tier. Set it to `true` and restart to request [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) for desktop decisions, including visual checks and planning. [Terra Fast token rates](https://developers.openai.com/api/docs/models/gpt-6.1-terra) are twice Standard. Additional decisions, including discarded predictions, can also incur charges.
 - `stream_fps_max` limits changed frames. `stream_fps_idle = 0` suppresses repeat frames. Set it to `0.5` for a heartbeat every two seconds.
-- `fast_cursor` moves the real pointer immediately while the companion animates separately.
+- `fast_cursor` moves the real pointer in one step while the companion glides to it. With OpenAI, clicks wait for the companion to arrive.
 - `voice_reply` applies only to Gemini. The OpenAI path has no voice playback. [Gemini Live uses an audio response modality](https://discuss.ai.google.dev/t/title-gemini-3-8-live-gemini-4-live-docs-say-output-text-and-audio-but-the-live-api-rejects-text-is-a-text-only-response-possible/212432) and Omadive displays text while discarding returned audio. Audio generation may still incur charges.
 - `max_steps = 0` leaves requests unlimited. Set a positive value to limit long-running tasks.
 - `stop_on_mouse_move = true` lets you interrupt a task with physical mouse or touchpad input. The emergency shortcut works independently.

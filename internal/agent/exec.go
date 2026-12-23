@@ -208,6 +208,10 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 			}
 		}
 		if a.Normalized {
+			if c, ok := keys.(input.Commands); ok {
+				notches := max(1, a.DX, -a.DX, a.DY, -a.DY)
+				keys = c.PaceScroll(min(20*time.Millisecond, 400*time.Millisecond/time.Duration(notches)))
+			}
 			return "ok", keys.Scroll(a.DX, a.DY)
 		}
 		n := a.Amount
@@ -377,7 +381,11 @@ func (h *Hands) moveTo(ctx context.Context, a Action, shot *screen.Shot) error {
 // away from the label during the last on-screen check after a real warp.
 type deferredCursor interface {
 	MoveUnpublished(x, y float64) error
-	ShowPosition(x, y float64)
+	// Approach starts drawing the pointer toward a likely target and stops
+	// just short of it, leaving the control visible to a capture.
+	Approach(x, y float64)
+	// ShowPosition finishes the drawn move and returns how long it takes.
+	ShowPosition(x, y float64) time.Duration
 }
 
 var errCursorMiss = errors.New("cursor did not reach the requested target")
@@ -391,8 +399,7 @@ func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, a
 	}
 	gx, gy := a.global(shot, *a.X, *a.Y)
 	move := h.Pointer.MoveCursor
-	quiet, ok := h.Pointer.(deferredCursor)
-	if ok && afterHover != nil {
+	if quiet, ok := h.Pointer.(deferredCursor); ok && afterHover != nil {
 		move = quiet.MoveUnpublished
 	}
 	if err := h.trackCursor(gx, gy, move); err != nil {
@@ -413,9 +420,6 @@ func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, a
 		if err != nil || !(math.Abs(x-gx) <= 1 && math.Abs(y-gy) <= 1) {
 			return errCursorMiss
 		}
-	}
-	if ok && afterHover != nil {
-		quiet.ShowPosition(gx, gy)
 	}
 	// A user can take the pointer back while a move is in flight.
 	return context.Cause(ctx)

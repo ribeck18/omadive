@@ -259,3 +259,30 @@ func synthetic(t *testing.T, args []string) *screen.Shot {
 	}
 	return &screen.Shot{JPEG: jpg, Width: cfg.Width, Height: cfg.Height}
 }
+
+func TestLocateNearIgnoresTextCutByItsEdge(t *testing.T) {
+	whole := image.Rect(0, 0, 2000, 1000)
+	area := image.Rect(500, 300, 1200, 600)
+	cut, clear := image.Rect(1150, 400, 1195, 415), image.Rect(700, 400, 760, 415)
+	if got := inside([]image.Rectangle{cut, clear}, whole, area); len(got) != 1 || got[0] != clear {
+		t.Fatal(got)
+	}
+	// The same position is fine when the window itself ends there.
+	if got := inside([]image.Rectangle{cut}, area, area); len(got) != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestUnchangedRawPixels(t *testing.T) {
+	shot := func(shade byte) *screen.Shot {
+		img := image.NewRGBA(image.Rect(0, 0, 640, 360))
+		for i := range img.Pix {
+			img.Pix[i] = 255
+		}
+		img.SetRGBA(320, 180, color.RGBA{shade, shade, shade, 255})
+		return &screen.Shot{Pixels: img, Width: 640, Height: 360, Monitor: hypr.Monitor{Width: 1280, Height: 720, Scale: 2}}
+	}
+	if !Unchanged(shot(255), shot(255), 500, 500) || Unchanged(shot(255), shot(0), 500, 500) {
+		t.Fatal("raw pixels compared incorrectly")
+	}
+}

@@ -42,7 +42,8 @@ type Timing struct {
 // Shot is a captured, downscaled screenshot.
 type Shot struct {
 	JPEG          []byte
-	Width, Height int // image pixels sent to the model
+	Pixels        *image.RGBA // raw pixels in place of JPEG, only set by Snapshot. Read-only.
+	Width, Height int         // image pixels sent to the model
 	Monitor       hypr.Monitor
 	Hash          uint64    // perceptual dHash for change detection
 	Thumb         []byte    // ThumbW x ThumbH grayscale, for fine change detection (see Changed)

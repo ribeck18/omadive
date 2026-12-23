@@ -665,6 +665,10 @@ func (r *streamRun) perform(j *streamJob) {
 			t.Err = errSpeechChanged
 		}
 	}
+	if t.Err == nil && a.Op == "scroll" && r.GroundClicks {
+		a = r.aimScroll(a, j.shot)
+		j.action = a
+	}
 	if j.complete {
 		say := a.Text
 		if t.Err != nil {
@@ -709,6 +713,8 @@ func (r *streamRun) perform(j *streamJob) {
 			j.result, t.Err = j.request.execBrowser(j.ctx, r.Hands, a)
 		case a.Op == "click" && (r.GroundClicks || a.Label != "" || a.Icon != ""):
 			j.result, t.Err = r.groundedClick(j)
+		case a.Op == "scroll" && r.GroundClicks:
+			j.result, t.Err = r.checkedScroll(j, a)
 		default:
 			j.result, t.Err = r.Hands.Exec(j.ctx, a, j.shot)
 		}

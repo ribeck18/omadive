@@ -394,7 +394,9 @@ keyboard). Key combos go through uinput, so they trigger the user's own
 Hyprland binds.
 
 With `fast_cursor = true`, direct control uses one Hyprland warp. The
-companion animates independently from a queued cursor event. A single
+companion animates from queued cursor events. A named click starts its flight
+while the label is looked up, holds it just short of the target until the
+hover check is done, and presses when it lands. A single
 click sends separate press and release reports without a deliberate hold.
 Multi-clicks retain a short gap for debouncing. Cancellation releases held
 buttons and modifiers. A marker under the runtime directory lets the daemon

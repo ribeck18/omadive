@@ -36,6 +36,26 @@ func Locate(ctx context.Context, shot *screen.Shot, label string) (nx, ny float6
 // LocateIn limits recognition to a region in image pixels. Coordinates
 // returned to the caller remain normalized across the entire monitor.
 func LocateIn(ctx context.Context, shot *screen.Shot, label string, area image.Rectangle) (nx, ny float64, err error) {
+	return locate(ctx, shot, label, area, area)
+}
+
+// A label found this close to the expected point is the intended one, even if
+// the same text appears elsewhere. The region is small enough to read quickly.
+const nearX, nearY = 360, 130
+
+// LocateNear searches only around an expected point. A miss says nothing
+// about the rest of the region, so the caller should then try LocateIn.
+func LocateNear(ctx context.Context, shot *screen.Shot, label string, area image.Rectangle, nx, ny float64) (float64, float64, error) {
+	if shot == nil {
+		return 0, 0, ErrNotFound
+	}
+	x, y := int(nx*float64(shot.Width)/1000), int(ny*float64(shot.Height)/1000)
+	return locate(ctx, shot, label, area, image.Rect(x-nearX, y-nearY, x+nearX, y+nearY).Intersect(area))
+}
+
+// locate searches area. Text cut off where area ends inside whole is ignored,
+// so "Send later" can't be mistaken for "Send" at the edge.
+func locate(ctx context.Context, shot *screen.Shot, label string, whole, area image.Rectangle) (nx, ny float64, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
@@ -47,14 +67,14 @@ func LocateIn(ctx context.Context, shot *screen.Shot, label string, area image.R
 	if gray == nil {
 		return 0, 0, ErrNotFound
 	}
-	area = area.Intersect(gray.Bounds())
+	area, whole = area.Intersect(gray.Bounds()), whole.Intersect(gray.Bounds())
 	if area.Empty() {
 		return 0, 0, ErrNotFound
 	}
 	gray = &image.Gray{
 		Pix: gray.Pix[gray.PixOffset(area.Min.X, area.Min.Y):], Stride: gray.Stride, Rect: area.Sub(area.Min),
 	}
-	boxes := candidates(gray, utf8.RuneCountInString(label))
+	boxes := inside(candidates(gray, utf8.RuneCountInString(label)), whole.Sub(area.Min), area.Sub(area.Min))
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
@@ -77,7 +97,38 @@ func LocateIn(ctx context.Context, shot *screen.Shot, label string, area image.R
 	return float64(rect.Min.X+rect.Max.X) * 500 / float64(shot.Width), float64(rect.Min.Y+rect.Max.Y) * 500 / float64(shot.Height), nil
 }
 
+// inside drops boxes near an edge of area that isn't also an edge of whole.
+func inside(boxes []image.Rectangle, whole, area image.Rectangle) []image.Rectangle {
+	const margin = 24 // wider than the gap between two words of a label
+	keep := area
+	if area.Min.X > whole.Min.X {
+		keep.Min.X += margin
+	}
+	if area.Min.Y > whole.Min.Y {
+		keep.Min.Y += 2
+	}
+	if area.Max.X < whole.Max.X {
+		keep.Max.X -= margin
+	}
+	if area.Max.Y < whole.Max.Y {
+		keep.Max.Y -= 2
+	}
+	out := boxes[:0]
+	for _, b := range boxes {
+		if b.Inset(1).In(keep) { // candidates are padded by one pixel
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 func decode(shot *screen.Shot) image.Image {
+	if p := shot.Pixels; p != nil {
+		if p.Rect != image.Rect(0, 0, shot.Width, shot.Height) {
+			return nil
+		}
+		return p
+	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(shot.JPEG))
 	if err != nil || cfg.Width != shot.Width || cfg.Height != shot.Height || int64(cfg.Width)*int64(cfg.Height) > 34_000_000 {
 		return nil
@@ -93,6 +144,16 @@ func luminance(shot *screen.Shot) *image.Gray {
 	switch img := decode(shot).(type) {
 	case *image.Gray:
 		return img
+	case *image.RGBA:
+		gray := image.NewGray(img.Rect)
+		for y := range img.Rect.Dy() {
+			src, dst := img.Pix[y*img.Stride:], gray.Pix[y*gray.Stride:(y+1)*gray.Stride]
+			for x := range dst {
+				p := src[x*4 : x*4+3 : x*4+3]
+				dst[x] = byte((299*uint32(p[0]) + 587*uint32(p[1]) + 114*uint32(p[2])) / 1000)
+			}
+		}
+		return gray
 	case *image.YCbCr:
 		return &image.Gray{Pix: img.Y, Stride: img.YStride, Rect: img.Rect}
 	}
@@ -116,7 +177,7 @@ func Unchanged(before, after *screen.Shot, nx, ny float64) bool {
 	if a == nil {
 		return false
 	}
-	if bytes.Equal(before.JPEG, after.JPEG) {
+	if len(before.JPEG) > 0 && bytes.Equal(before.JPEG, after.JPEG) {
 		return true
 	}
 	b := decode(after)
