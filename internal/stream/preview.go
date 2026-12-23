@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 )
 
 // Previewer asks a single question without adding the input or answer to
@@ -26,27 +27,67 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 	if len(req.JPEG) > 160<<10 || len(req.Text) > 4096 {
 		return nil, errors.New("preview exceeds input limit")
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
-	body := s.client.request(req.Instructions, "low", []ToolDecl{req.Tool})
+	client := s.requestClient()
+	body := client.request(req.Instructions, "low", []ToolDecl{req.Tool})
 	body.Input = []any{userMessage(req.Text, imageURL(req.JPEG))}
 	body.ToolChoice = "required"
-	out, err := s.client.do(ctx, body)
+	start := time.Now()
+	out, err := client.do(pctx, body)
+	elapsed := time.Since(start)
+	// A completed HTTP response can win the race with transport shutdown.
+	// A cancelled verification must never confirm a queued click.
+	if err == nil {
+		if cerr := pctx.Err(); cerr != nil {
+			err = cerr
+		} else if serr := s.ctx.Err(); serr != nil {
+			err = serr
+		} else if len(out.calls) != 1 || out.calls[0].Name != req.Tool.Name {
+			err = errors.New("unexpected preview response")
+		}
+	}
+	s.reportPreviewDecision(pctx, elapsed, out, err)
 	if err != nil {
 		return nil, err
 	}
-	// A completed HTTP response can win the race with transport shutdown.
-	// A cancelled verification must never confirm a queued click.
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(out.calls) != 1 || out.calls[0].Name != req.Tool.Name {
-		return nil, errors.New("unexpected preview response")
-	}
 	return out.calls[0].Args, nil
+}
+
+// reportPreviewDecision records safe billable telemetry for close-up checks
+// only in fast-loop mode, leaving legacy session OnDecision counts untouched.
+func (s *openAISession) reportPreviewDecision(ctx context.Context, elapsed time.Duration, out responseOutput, err error) {
+	if !s.FastLoop() || s.onDecision == nil {
+		return
+	}
+	m := out.timing
+	m.Transport = "preview"
+	m.Planning = "none"
+	m.Elapsed = elapsed
+	m.Words = ""
+	if m.Effort == "" || m.Effort == "unspecified" {
+		m.Effort = "low"
+	}
+	if m.ServiceTier == "" {
+		m.ServiceTier = "unspecified"
+	}
+	for _, call := range out.calls {
+		m.Calls = append(m.Calls, call.Name)
+	}
+	switch {
+	case ctx.Err() != nil || s.ctx.Err() != nil:
+		m.Outcome, m.Reason = "cancelled", "session ended"
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+			m.Reason = redactKey(cause, s.client.key).Error()
+		} else if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+			m.Reason = redactKey(cause, s.client.key).Error()
+		}
+	case err != nil:
+		m.Outcome, m.Reason = "failed", redactKey(err, s.client.key).Error()
+	default:
+		m.Outcome = "completed"
+	}
+	s.onDecision(m)
 }

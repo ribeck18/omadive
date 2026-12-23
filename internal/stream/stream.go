@@ -21,6 +21,8 @@ type SessionConfig struct {
 	LiveTranscription bool    // deliver provisional speech while audio is still arriving
 	OpenAIFastMode    bool    // opt in to higher-priced Responses processing
 	Memory            *Memory // earlier requests, shared by successive OpenAI sessions
+	ParseCommand      func(string) (Event, error)
+	LocalCommand      func(string) (Event, bool)
 
 	// Diagnostics. Both may run on any goroutine and with session locks
 	// held, so they must return promptly and never call the session.
@@ -57,6 +59,7 @@ const (
 type Event struct {
 	Kind         EventKind
 	Obsolete     <-chan struct{} // closed when a newer request supersedes queued events
+	Invalidated  <-chan struct{} // closed when a decision's basis was invalidated
 	ID, Name     string          // tool call ID and function name, or speech item ID
 	Live         uint64          // live response revision, zero for ordinary responses
 	LiveText     string          // wording used by an automatic steering continuation
