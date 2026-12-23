@@ -64,6 +64,12 @@ func failureReason(err error) string {
 		return "missing-tab"
 	case errors.Is(err, errCursorMiss):
 		return "cursor-miss"
+	case errors.Is(err, errCheckRejected):
+		return "close-up-rejected"
+	case errors.Is(err, errCheckFailed):
+		return "close-up-unavailable"
+	case errors.Is(err, errOutsideWindow):
+		return "outside-window"
 	case errors.Is(err, errTargetChanged), errors.Is(err, cdp.ErrLabelChanged):
 		return "target-changed"
 	case errors.Is(err, grounding.ErrNotFound), errors.Is(err, cdp.ErrLabelNotFound), errors.Is(err, accessibility.ErrNotFound):

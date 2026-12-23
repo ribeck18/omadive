@@ -79,7 +79,7 @@ func TestOpenAIDesktopClickSchema(t *testing.T) {
 		if p == "openai" {
 			icon := set["click_icon"].Parameters["properties"].(map[string]any)
 			if !icons || icon["x"] == nil || icon["y"] == nil || icon["target"] == nil ||
-				props["x"] != nil || props["y"] != nil || props["label"] == nil || !slices.Equal(set["click"].Parameters["required"].([]string), []string{"label"}) {
+				props["x"] == nil || props["y"] == nil || props["label"] == nil || !slices.Equal(set["click"].Parameters["required"].([]string), []string{"label", "x", "y"}) {
 				t.Fatal(props)
 			}
 		} else if icons || props["label"] != nil || props["x"] == nil {

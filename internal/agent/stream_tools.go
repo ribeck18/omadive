@@ -49,7 +49,11 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 			if !validTarget(a.Label) || p.Target != nil {
 				return Action{}, fmt.Errorf("click needs one exact visible label")
 			}
-			// Never reuse model coordinates for a named target.
+			// Keep model coordinates apart from a located target. They are
+			// a fallback that needs a close-up check before any press.
+			if validPoint(p.X, p.Y) {
+				a.GuessX, a.GuessY = p.X, p.Y
+			}
 		} else {
 			if !validPoint(p.X, p.Y) || p.Label != nil {
 				return Action{}, fmt.Errorf("%s needs x,y in 0..1000", name)

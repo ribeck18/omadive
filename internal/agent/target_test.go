@@ -171,12 +171,15 @@ func (p *missPointer) CursorPos() (float64, float64, error) {
 }
 
 func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
-	for _, mode := range []string{"verified", "rejected", "moved", "warped-wrong", "wrong-window", "overlay", "lost-focus", "tab-switch"} {
+	for _, mode := range []string{"verified", "rejected", "moved", "warped-wrong", "wrong-window", "overlay", "lost-focus", "tab-switch", "hover-style", "never-settles"} {
 		t.Run(mode, func(t *testing.T) {
 			r := newStreamRig()
-			v := iconCheckRig{r, `{"match":true}`}
+			v := &sequenceCheckRig{iconCheckRig: iconCheckRig{r, `{"match":true}`}}
 			if mode == "rejected" {
 				v.answer = `{"match":false}`
+			}
+			if mode == "moved" {
+				v.then = `{"match":false}` // something else is under the pointer now
 			}
 			if mode == "warped-wrong" {
 				r.s.Hands.Pointer = &missPointer{}
@@ -200,7 +203,7 @@ func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
 			n := 0
 			r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
 				n++
-				if mode == "moved" && n > 1 {
+				if (mode == "moved" || mode == "hover-style") && n > 1 || mode == "never-settles" && n%2 == 0 {
 					return after, nil
 				}
 				return before, nil
@@ -226,7 +229,7 @@ func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
 			r.run(t, true)
 			r.events <- call("i", "click_icon", `{"target":"pencil","x":500,"y":500}`)
 			result := streamRead(t, r.writes)
-			if mode == "verified" {
+			if mode == "verified" || mode == "hover-style" {
 				if !strings.Contains(result, "click dispatched") || len(r.keys.log) != 1 {
 					t.Fatal(result, r.keys.log)
 				}
@@ -236,6 +239,72 @@ func TestIconRequiresCurrentVerifiedTargetAndActualCursor(t *testing.T) {
 				t.Fatal(result, r.keys.log)
 			}
 		})
+	}
+}
+
+// sequenceCheckRig can answer later close-ups differently from the first.
+type sequenceCheckRig struct {
+	iconCheckRig
+	then  string
+	calls int
+	texts []string
+}
+
+func (s *sequenceCheckRig) Preview(_ context.Context, req stream.PreviewRequest) (json.RawMessage, error) {
+	s.calls++
+	s.texts = append(s.texts, req.Text)
+	if s.calls > 1 && s.then != "" {
+		return json.RawMessage(s.then), nil
+	}
+	return json.RawMessage(s.answer), nil
+}
+
+// A blank frame has no text for OCR to find, so each click depends on the
+// model's own point. Only a confirmed point may be pressed.
+func TestMissedLabelFallsBackToCheckedPoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, answer, want string
+		checks, clicks           int
+	}{
+		{"confirmed", `{"label":"Compose","x":250,"y":500}`, `{"match":true}`, "click dispatched", 1, 1},
+		{"rejected", `{"label":"Compose","x":250,"y":500}`, `{"match":false}`, "close-up did not confirm", 1, 0},
+		{"garbled", `{"label":"Compose","x":250,"y":500}`, `nope`, "close-up did not confirm", 1, 0},
+		{"no point", `{"label":"Compose"}`, `{"match":true}`, "ERROR", 0, 0},
+		{"invalid point", `{"label":"Compose","x":1200,"y":500}`, `{"match":true}`, "ERROR", 0, 0},
+		{"outside window", `{"label":"Compose","x":900,"y":500}`, `{"match":true}`, "outside focused window", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newStreamRig()
+			v := &sequenceCheckRig{iconCheckRig: verifiedIconRig(t, r)}
+			v.answer = tc.answer
+			r.s.Session, r.s.GroundClicks = v, true
+			r.s.FocusedWindow = func() (*hypr.Window, error) {
+				return &hypr.Window{Address: "a", Class: "terminal", At: [2]int{-2560, 100}, Size: [2]int{1280, 1440}}, nil
+			}
+			r.run(t, true)
+			r.events <- call("c", "click", tc.args)
+			if got := streamRead(t, r.writes); !strings.Contains(got, tc.want) {
+				t.Fatal(got)
+			}
+			if v.calls != tc.checks || len(r.keys.log) != tc.clicks {
+				t.Fatalf("%d checks, input %v", v.calls, r.keys.log)
+			}
+			if tc.checks > 0 && !strings.Contains(v.texts[0], "Compose") {
+				t.Fatal(v.texts)
+			}
+			if tc.clicks > 0 {
+				if x, y, _ := r.ptr.CursorPos(); x != -2560+640 || y != 100+720 {
+					t.Fatalf("pressed at %v,%v", x, y)
+				}
+			}
+		})
+	}
+}
+
+func TestSameSpotToleratesOnlyHoverDecoration(t *testing.T) {
+	s := &screen.Shot{Width: 2560, Height: 1440}
+	if !sameSpot(s, 500, 500, 500, 500+1000*2.0/1440) || sameSpot(s, 500, 500, 500, 500+1000*12.0/1440) || sameSpot(s, 500, 500, 510, 500) {
+		t.Fatal("wrong hover tolerance")
 	}
 }
 

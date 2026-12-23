@@ -83,9 +83,12 @@ type Action struct {
 
 	// Only direct provider tools use the normalized coordinate space.
 	// Classic actions keep their original image-pixel and wheel semantics.
-	Normalized     bool   `json:"-"`
-	Label          string `json:"-"` // exact control name, resolved on the live desktop
-	Icon           string `json:"-"` // visual description for a separate close-up check
+	Normalized bool   `json:"-"`
+	Label      string `json:"-"` // exact control name, resolved on the live desktop
+	Icon       string `json:"-"` // visual description for a separate close-up check
+	// The model's own estimate of a named control's center, 0..1000. Only
+	// used when the label can't be located, and only after a close-up check.
+	GuessX, GuessY *float64 `json:"-"`
 	focusedOnly    bool
 	browserWindow  *hypr.Window // previously confirmed browser for this request
 	privateBrowser bool         // explicitly requested through Omarchy's --private flag

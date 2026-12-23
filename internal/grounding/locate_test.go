@@ -22,6 +22,8 @@ func TestMatch(t *testing.T) {
 	word := func(row int, conf, text string) string {
 		return fmt.Sprintf("5\t1\t1\t1\t1\t1\t12\t%d\t40\t20\t%s\t%s\n", row*slot+10, conf, text)
 	}
+	// An icon misread as one tall character that spans both slots.
+	tall := fmt.Sprintf("5\t1\t1\t1\t1\t1\t12\t%d\t9\t55\t40\t[\n", slot-20)
 	text := word(0, "91", "New") + word(0, "94", "message") + word(1, "90", "Send") + word(1, "95", "later")
 	boxes := []image.Rectangle{image.Rect(39, 16, 59, 32), image.Rect(7, 44, 23, 57)}
 	for _, c := range []struct {
@@ -33,6 +35,8 @@ func TestMatch(t *testing.T) {
 		{"Send", text, ErrNotFound},
 		{"Compose", word(0, "12", "Compose"), ErrNotFound},
 		{"Compose", word(0, "NaN", "Compose"), ErrNotFound},
+		{"Compose", word(0, "41", "Compose"), nil},
+		{"Compose", word(0, "95", "Compose") + tall, ErrNotFound},
 		{"Compose", word(0, "95", "Composer"), ErrNotFound},
 		{"Send", strings.Replace(word(0, "99", "Send"), "\t40\t", "\t16\t", 1), ErrNotFound},
 		{"Compose", word(0, "99", "Compose") + word(1, "91", "COMPOSE"), ErrAmbiguous},
@@ -48,6 +52,24 @@ func TestMatch(t *testing.T) {
 		if !errors.Is(err, c.err) || err == nil && got != boxes[0] {
 			t.Errorf("%q: %v %v, want %v", c.label, got, err, c.err)
 		}
+	}
+}
+
+func TestTallShapeOnlyAffectsItsOwnSlots(t *testing.T) {
+	line := func(y, h int, text string) string {
+		return fmt.Sprintf("5\t1\t1\t1\t1\t1\t12\t%d\t40\t%d\t95\t%s\n", y, h, text)
+	}
+	rows := make([]row, 4)
+	data := line(10, 20, "Issues") + line(2*slot-10, 55, "[") + line(3*slot+10, 20, "Code")
+	if err := parseWords([]byte(data), rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].cut || !rows[1].cut || !rows[2].cut || rows[3].cut {
+		t.Fatalf("%+v", rows)
+	}
+	box := image.Rect(0, 0, 20, 16)
+	if _, err := match(rows, []image.Rectangle{box, box, box, box}, "issues"); err != nil {
+		t.Fatal(err)
 	}
 }
 

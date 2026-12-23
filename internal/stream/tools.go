@@ -68,14 +68,12 @@ func DesktopTools(provider string) []ToolDecl {
 			if provider != "openai" {
 				continue
 			}
-			t.Description = "Click a control by its exact visible text or accessible name. For unlabeled controls use click_icon."
-			t.Parameters["required"] = []string{"label"}
+			t.Description = "Click a control by its exact visible text or accessible name. Also supply its center in 0..1000, used after a close-up check if the label cannot be located. For unlabeled controls use click_icon."
+			t.Parameters["required"] = []string{"label", "x", "y"}
 			iconFields := map[string]any{"target": map[string]string{"type": "string"}}
 			for k, v := range fields {
 				iconFields[k] = v
 			}
-			delete(fields, "x")
-			delete(fields, "y")
 			fields["label"] = map[string]string{"type": "string"}
 			tools = append(tools, ToolDecl{
 				Name:        "click_icon",

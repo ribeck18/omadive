@@ -13,9 +13,14 @@ import (
 	"time"
 )
 
+// An exact match of the whole label is already strong evidence, so accept
+// words Tesseract is unsure about. Below this it is mostly reading noise.
+const minConfidence = 30
+
 type row struct {
 	text        string
-	weak        bool
+	weak        bool // a word was read with too little confidence to trust
+	cut         bool // a misread shape overlaps this slot, so its text may be incomplete
 	left, right int
 }
 
@@ -64,7 +69,9 @@ func readBatch(ctx context.Context, pgm []byte, rows []row) error {
 }
 
 // Tesseract TSV level 5 contains individual words. The y interval of each
-// word must fit entirely within one atlas slot.
+// word must fit entirely within one atlas slot. Icons and borders are often
+// misread as one tall character across several slots. Distrust only the slots
+// it touches rather than discarding every label on the screen.
 func parseWords(tsv []byte, rows []row) error {
 	for line := range strings.Lines(string(tsv)) {
 		fields := strings.SplitN(strings.TrimSpace(line), "\t", 12)
@@ -80,8 +87,14 @@ func parseWords(tsv []byte, rows []row) error {
 		h, eh := strconv.Atoi(fields[9])
 		conf, ec := strconv.ParseFloat(fields[10], 64)
 		if ex != nil || ey != nil || ew != nil || eh != nil || ec != nil || x < 0 || w <= 0 ||
-			y < 0 || h <= 0 || y >= len(rows)*slot || h > slot || y/slot != (y+h-1)/slot {
+			y < 0 || h <= 0 || y >= len(rows)*slot {
 			return ErrNotFound
+		}
+		if first, last := y/slot, (y+h-1)/slot; first != last {
+			for i := first; i <= min(last, len(rows)-1); i++ {
+				rows[i].cut = true
+			}
+			continue
 		}
 		r := &rows[y/slot]
 		if r.text == "" {
@@ -89,7 +102,7 @@ func parseWords(tsv []byte, rows []row) error {
 		}
 		r.left, r.right = min(r.left, x), max(r.right, x+w)
 		r.text += " " + fields[11]
-		r.weak = r.weak || !(conf >= 60 && conf <= 100)
+		r.weak = r.weak || !(conf >= minConfidence && conf <= 100)
 	}
 	return nil
 }
@@ -106,7 +119,7 @@ func match(rows []row, boxes []image.Rectangle, label string) (image.Rectangle, 
 			found = i
 		}
 	}
-	if found == -1 || rows[found].weak {
+	if found == -1 || rows[found].weak || rows[found].cut {
 		return image.Rectangle{}, ErrNotFound
 	}
 	// If OCR omitted part of a line, even an exact match is unsafe.
