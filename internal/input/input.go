@@ -86,9 +86,10 @@ type uinputSetup struct {
 
 // Device is the virtual keyboard/mouse.
 type Device struct {
-	mu     sync.Mutex
-	f      *os.File
-	closed bool
+	mu      sync.Mutex
+	f       *os.File
+	closed  bool
+	writeFn func(typ, code uint16, val int32) error // optional test hook
 }
 
 func ioctl(fd uintptr, req uintptr, arg uintptr) error {
@@ -186,6 +187,12 @@ func (d *Device) Close() error {
 }
 
 func (d *Device) write(typ, code uint16, val int32) error {
+	if d.writeFn != nil {
+		return d.writeFn(typ, code, val)
+	}
+	if d.f == nil {
+		return errors.New("input: device not open")
+	}
 	ev := inputEvent{Type: typ, Code: code, Value: val}
 	b := (*[unsafe.Sizeof(ev)]byte)(unsafe.Pointer(&ev))[:]
 	n, err := d.f.Write(b)
