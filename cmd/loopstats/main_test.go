@@ -162,6 +162,35 @@ func TestMissingUsageDistinctFromMeasuredZero(t *testing.T) {
 	}
 }
 
+func TestUsageOutsideDecisionsOnlyCountsTokens(t *testing.T) {
+	s, err := summarize(strings.NewReader(strings.Join([]string{
+		`stream openai decision revision=0 outcome=prefill reason="" transport=websocket elapsed=9s first=0s tier=default effort=none planning=none in=3000 out=0 cached=0 cache_write=3000 total=3000 calls="" words=""`,
+		`stream openai decision revision=0 outcome=completed reason="" transport=websocket elapsed=600ms first=500ms tier=default effort=none planning=none in=3100 out=10 cached=3000 total=3110 calls="click" words="go"`,
+		`stream openai decision revision=0 outcome=cancelled reason="another look won" transport=websocket elapsed=300ms first=0s tier= effort=none planning=none calls="" words="go"`,
+		`stream openai decision revision=0 outcome=drained reason="" transport=websocket elapsed=8s first=0s tier=default effort=none planning=none in=3200 out=20 cached=3000 total=3220 calls="" words=""`,
+	}, "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := s.writeReport(&out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"matched=4 (decisions=2 tools=0)",
+		"Decisions: total=2",
+		"outcomes: completed=1 canceled=1 failed=0\n",
+		"drained=1 prefill=1",
+		"elapsed (all):       n=2  p50=300.0ms  p95=600.0ms",
+		"in:          n=3 (missing=1)  sum=9300",
+		"out:         n=3 (missing=1)  sum=30",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, out.String())
+		}
+	}
+}
+
 func TestIgnoreSpoofedFieldsAndNeverLeakSecrets(t *testing.T) {
 	secrets := []string{
 		"sk-proj-WORDSSECRET123",

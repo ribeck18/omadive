@@ -72,6 +72,11 @@ type decisionStats struct {
 	failed    int
 	otherOut  int
 
+	// Usage reported apart from any decision: cancelled looks that the
+	// provider finished anyway, and warmed prefixes. Only their tokens count.
+	drained int
+	prefill int
+
 	yieldedLooks int
 	finalDone    int
 
@@ -407,7 +412,6 @@ func readQuoted(s string, start int) (val string, next int, ok bool) {
 
 func (s *summary) consumeDecision(fields string) {
 	d := &s.decisions
-	d.total++
 
 	var (
 		hasRevision bool
@@ -522,8 +526,14 @@ func (s *summary) consumeDecision(fields string) {
 		}
 	})
 
-	isCompleted := false
+	isCompleted, usageOnly := false, false
 	switch outcome {
+	case "drained":
+		d.drained++
+		usageOnly = true
+	case "prefill":
+		d.prefill++
+		usageOnly = true
 	case "completed":
 		d.completed++
 		isCompleted = true
@@ -534,6 +544,34 @@ func (s *summary) consumeDecision(fields string) {
 	default:
 		d.otherOut++
 	}
+
+	if hasIn {
+		d.inTokens.add(inVal)
+	}
+	if hasOut {
+		d.outTokens.add(outVal)
+	}
+	if hasCached {
+		d.cachedTokens.add(cachedVal)
+	}
+	if hasCacheWrite {
+		d.cacheWriteTokens.add(cacheWriteVal)
+	}
+	if hasReasoning {
+		d.reasoningTokens.add(reasoningVal)
+	}
+	if hasTotal {
+		d.totalTokens.add(totalVal)
+	}
+	if hasIn && hasCached {
+		d.pairedCacheCount++
+		d.pairedCacheIn += inVal
+		d.pairedCacheHit += cachedVal
+	}
+	if usageOnly {
+		return
+	}
+	d.total++
 
 	if hasTier {
 		d.tiers[sanitizeTier(tier)]++
@@ -576,30 +614,6 @@ func (s *summary) consumeDecision(fields string) {
 		d.yieldedLooks++
 	} else if isCompleted && !hasDesktopAction {
 		d.finalDone++
-	}
-
-	if hasIn {
-		d.inTokens.add(inVal)
-	}
-	if hasOut {
-		d.outTokens.add(outVal)
-	}
-	if hasCached {
-		d.cachedTokens.add(cachedVal)
-	}
-	if hasCacheWrite {
-		d.cacheWriteTokens.add(cacheWriteVal)
-	}
-	if hasReasoning {
-		d.reasoningTokens.add(reasoningVal)
-	}
-	if hasTotal {
-		d.totalTokens.add(totalVal)
-	}
-	if hasIn && hasCached {
-		d.pairedCacheCount++
-		d.pairedCacheIn += inVal
-		d.pairedCacheHit += cachedVal
 	}
 }
 
@@ -951,9 +965,10 @@ func (s *summary) writeReport(w io.Writer) error {
 	t := &s.tools
 	var b strings.Builder
 
+	usage := d.drained + d.prefill
 	fmt.Fprintln(&b, "Omadive OpenAI Loop Summary")
 	fmt.Fprintf(&b, "Lines: total=%d matched=%d (decisions=%d tools=%d)\n\n",
-		s.totalLines, d.total+t.total, d.total, t.total)
+		s.totalLines, d.total+usage+t.total, d.total, t.total)
 
 	fmt.Fprintf(&b, "Decisions: total=%d\n", d.total)
 	if d.otherOut > 0 {
@@ -971,17 +986,20 @@ func (s *summary) writeReport(w io.Writer) error {
 	fmt.Fprintln(&b, formatDurationLine("elapsed (completed)", d.elapsedCompleted))
 	fmt.Fprintln(&b, formatDurationLine("first (>0ms)", d.firstPositive))
 	fmt.Fprintln(&b, "  usage (tokens; missing distinct from 0):")
-	fmt.Fprintln(&b, formatTokenLine("in", d.inTokens, d.total, ""))
-	fmt.Fprintln(&b, formatTokenLine("out", d.outTokens, d.total, ""))
+	if usage > 0 {
+		fmt.Fprintf(&b, "    includes, apart from the decisions above: drained=%d prefill=%d\n", d.drained, d.prefill)
+	}
+	fmt.Fprintln(&b, formatTokenLine("in", d.inTokens, d.total+usage, ""))
+	fmt.Fprintln(&b, formatTokenLine("out", d.outTokens, d.total+usage, ""))
 	cacheExtra := ""
 	if d.pairedCacheCount > 0 && d.pairedCacheIn > 0 {
 		pct := 100 * float64(d.pairedCacheHit) / float64(d.pairedCacheIn)
 		cacheExtra = fmt.Sprintf("(%.1f%% of paired in, n=%d)", pct, d.pairedCacheCount)
 	}
-	fmt.Fprintln(&b, formatTokenLine("cached", d.cachedTokens, d.total, cacheExtra))
-	fmt.Fprintln(&b, formatTokenLine("cache_write", d.cacheWriteTokens, d.total, ""))
-	fmt.Fprintln(&b, formatTokenLine("reasoning", d.reasoningTokens, d.total, ""))
-	fmt.Fprintln(&b, formatTokenLine("total", d.totalTokens, d.total, ""))
+	fmt.Fprintln(&b, formatTokenLine("cached", d.cachedTokens, d.total+usage, cacheExtra))
+	fmt.Fprintln(&b, formatTokenLine("cache_write", d.cacheWriteTokens, d.total+usage, ""))
+	fmt.Fprintln(&b, formatTokenLine("reasoning", d.reasoningTokens, d.total+usage, ""))
+	fmt.Fprintln(&b, formatTokenLine("total", d.totalTokens, d.total+usage, ""))
 	fmt.Fprintf(&b, "  calls: %s\n\n", formatCounts(d.calls, 0))
 
 	totalWaits := t.standaloneWaits + t.clickWithWait + t.otherWithWait
