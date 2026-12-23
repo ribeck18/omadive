@@ -62,6 +62,19 @@ type Pill struct {
 	Position  string `json:"position"`  // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
 }
 
+// Annotation is a temporary click-through drawing shown on one monitor.
+// Coordinates are global logical (Hyprland layout) coordinates.
+type Annotation struct {
+	ID      string  `json:"id,omitempty"`
+	Monitor string  `json:"monitor,omitempty"`
+	Shape   string  `json:"shape"` // line | arrow | box | circle | clear | expire
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	EndX    float64 `json:"end_x"`
+	EndY    float64 `json:"end_y"`
+	Ms      int     `json:"ms,omitempty"`
+}
+
 // Event is pushed to subscribers.
 type Event struct {
 	Type    string  `json:"type"`
@@ -73,9 +86,10 @@ type Event struct {
 	Summary string  `json:"summary,omitempty"`
 	Message string  `json:"message,omitempty"`
 	// cursor and action events: global logical (Hyprland layout) coordinates
-	X  *float64 `json:"x,omitempty"`
-	Y  *float64 `json:"y,omitempty"`
-	Ms int      `json:"ms,omitempty"` // cursor: glide duration
+	X          *float64    `json:"x,omitempty"`
+	Y          *float64    `json:"y,omitempty"`
+	Ms         int         `json:"ms,omitempty"` // cursor: glide duration
+	Annotation *Annotation `json:"annotation,omitempty"`
 }
 
 // SocketPath returns the control socket location.
@@ -99,8 +113,9 @@ type Server struct {
 	snapshot func() Status
 	ln       net.Listener
 
-	mu   sync.Mutex
-	subs map[chan []byte]struct{}
+	mu           sync.Mutex
+	subs         map[chan []byte]net.Conn
+	onDisconnect []func(remaining int)
 }
 
 // Subscribers is the number of connected event subscribers (bar plugin, omadive watch).
@@ -108,6 +123,17 @@ func (s *Server) Subscribers() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.subs)
+}
+
+// OnDisconnect registers a callback invoked whenever an event subscriber
+// disconnects, receiving the number of subscribers still connected.
+func (s *Server) OnDisconnect(fn func(remaining int)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onDisconnect = append(s.onDisconnect, fn)
+	s.mu.Unlock()
 }
 
 // Listen creates the socket (removing a stale one) and starts serving.
@@ -125,12 +151,28 @@ func Listen(path string, h Handler, snapshot func() Status) (*Server, error) {
 		return nil, err
 	}
 	_ = os.Chmod(path, 0o600)
-	s := &Server{handler: h, snapshot: snapshot, ln: ln, subs: map[chan []byte]struct{}{}}
+	s := &Server{handler: h, snapshot: snapshot, ln: ln, subs: map[chan []byte]net.Conn{}}
 	go s.accept()
 	return s, nil
 }
 
-func (s *Server) Close() error { return s.ln.Close() }
+func (s *Server) Close() error {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.subs))
+	for _, c := range s.subs {
+		if c != nil {
+			conns = append(conns, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	if s.ln == nil {
+		return nil
+	}
+	return s.ln.Close()
+}
 
 // Publish sends an event to every subscriber without blocking; slow
 // subscribers drop events (status is resent on every change anyway).
@@ -184,12 +226,20 @@ func (s *Server) serve(c net.Conn) {
 func (s *Server) subscribe(c net.Conn, r *bufio.Reader) {
 	ch := make(chan []byte, 256)
 	s.mu.Lock()
-	s.subs[ch] = struct{}{}
+	if s.subs == nil {
+		s.subs = map[chan []byte]net.Conn{}
+	}
+	s.subs[ch] = c
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		delete(s.subs, ch)
+		remaining := len(s.subs)
+		hooks := append(([]func(int))(nil), s.onDisconnect...)
 		s.mu.Unlock()
+		for _, fn := range hooks {
+			fn(remaining)
+		}
 	}()
 	writeJSON(c, Reply{OK: true})
 	st := s.snapshot()

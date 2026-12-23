@@ -26,4 +26,6 @@ Item {
   ReplyCard { id: card }
 
   Pill { client: omadive }
+
+  Annotations { client: omadive }
 }

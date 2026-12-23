@@ -60,6 +60,8 @@ Item {
   signal cursorReceived(real x, real y, int ms)
   // An action the agent took; hasPoint says whether x, y are meaningful.
   signal actionReceived(string op, string summary, bool hasPoint, real x, real y)
+  // Temporary click-through screen annotation (line/arrow/box/circle/clear/expire).
+  signal annotationReceived(var annotation)
 
   // Off while another client (the plugin's service) owns the connection.
   property bool autoConnect: true
@@ -158,6 +160,10 @@ Item {
     case "cursor":
       if (typeof msg.x === "number" && typeof msg.y === "number")
         cursorReceived(msg.x, msg.y, typeof msg.ms === "number" ? Math.max(0, Math.round(msg.ms)) : 0)
+      break
+    case "annotation":
+      if (msg.annotation && typeof msg.annotation === "object")
+        annotationReceived(msg.annotation)
       break
     case "reply":
       if (typeof msg.text === "string") {
