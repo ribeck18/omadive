@@ -5,14 +5,14 @@
 <h1 align="center">Omadive</h1>
 
 <p align="center">
-  Voice and keyboard control for <a href="https://omarchy.org">Omarchy Linux</a> (Hyprland).<br />
+  Voice control for <a href="https://omarchy.org">Omarchy Linux</a> (Hyprland).<br />
   Say what you want and watch it happen, while you are still talking.<br />
   <em>2027 is the year of the Linux desktop.</em>
 </p>
 
 ---
 
-Omadive is a desktop agent you talk to. It listens between tasks, looks at your screen, and uses your keyboard, mouse and Omarchy shortcuts to do what you ask. A small companion sits in the corner of your screen. When Omadive needs the mouse, the companion turns into a pointer, glides to the target, clicks, and goes home again.
+Omadive is the ultimate desktop agent. Like Skydive, it lives on screen and acts when you speak at break neck speeds. Omadive aims to be the best computer use agent for Omarchy Linux.
 
 - **Acts while you talk.** It can open the app you named before you finish the sentence.
 - **Knows your desktop.** It reads your current Hyprland keybindings and the `omarchy commands` catalog.
@@ -25,6 +25,9 @@ Omadive is a desktop agent you talk to. It listens between tasks, looks at your 
 ## Install
 
 You need Omarchy with Hyprland 0.57+ on x86_64 or aarch64, and an API key from OpenAI or OpenRouter. There is no prebuilt package yet, so you build it from this repository.
+
+>[!Note]
+> To get the full use out of Omadive, use OpenAI over Openrouter. Full Openrouter functionality is still on the way.
 
 ```sh
 git clone https://github.com/ribeck18/omadive.git
@@ -61,8 +64,6 @@ omadive provider openai
 omadive setup
 omadive start
 ```
-
-A settings file from an older version that names no provider stays on OpenRouter. One that names Gemini has to choose again, because Gemini isn't supported yet.
 
 Omadive looks for a key in the environment, then your keyring, then `~/.config/omadive/config.toml`. Setup saves to the keyring when `secret-tool` is available, and otherwise to the settings file with owner-only permissions. For OpenAI, setup sends a short synthetic request to check the key, which can incur a small charge.
 
