@@ -806,6 +806,9 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 		t.localAttempted = make(map[string]bool)
 	}
 	t.localAttempted[key] = true
+	// A local action has no model response ID. Replay its command and result
+	// together in the next request, even if the warm prefix arrived first.
+	t.clearLink()
 
 	ev.Kind = EventToolCall
 	if ev.ID == "" {
@@ -2077,14 +2080,14 @@ func (s *openAISession) prefillFast(t *desktopTurn) {
 	if s.live == nil || s.ctx.Err() != nil {
 		return
 	}
-	prompt, promptVer := s.prompt, s.promptVer
-	req := s.requestClient().request("", fastEffortNone, nil)
-	if prompt != "" {
-		req.Input = append(req.Input, fastDeveloperMessage(prompt))
+	id, invalidated, promptVer := t.id, t.invalidated, s.promptVer
+	// Check under s.mu at both ends of the network operation. A resumed
+	// segment can have the same turn, revision and idle state as the first.
+	pending := func() bool {
+		return s.turn == t && t.id == id && t.invalidated == invalidated &&
+			!s.paused && !t.committed && !t.finished && t.round == nil &&
+			t.revision == 0 && len(t.localAttempted) == 0 && s.promptVer == promptVer
 	}
-	past, memory := s.memory.items()
-	req.Input = append(req.Input, past...)
-	req.Input = append(req.Input, userMessage("A spoken request is starting.", ""))
 	s.workers.Go(func() {
 		ctx, cancel := context.WithTimeout(t.ctx, 2*time.Second)
 		defer cancel()
@@ -2094,20 +2097,30 @@ func (s *openAISession) prefillFast(t *desktopTurn) {
 				return
 			case <-ready:
 			}
-			s.mu.Lock()
-			pending := s.turn == t && t.round == nil && t.revision == 0 && !t.committed && s.promptVer == promptVer
-			s.mu.Unlock()
-			if !pending {
-				return
-			}
 		}
+		s.mu.Lock()
+		if !pending() || ctx.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		prompt := s.prompt
+		req := s.requestClient().request("", fastEffortNone, nil)
+		s.mu.Unlock()
+
+		// Memory may have been corrected or expired during the handshake.
+		if prompt != "" {
+			req.Input = append(req.Input, fastDeveloperMessage(prompt))
+		}
+		past, memory := s.memory.items()
+		req.Input = append(req.Input, past...)
+		req.Input = append(req.Input, userMessage("A spoken request is starting.", ""))
 		out, err := s.live.respond(ctx, decision{request: req, prefill: true, memory: memory})
 		if err != nil || len(out.items) != 0 {
 			return
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.turn == t && t.round == nil && t.revision == 0 && !t.committed && s.promptVer == promptVer {
+		if pending() {
 			t.link = out.link
 			t.linkEffort = fastEffortNone
 			t.linkPromptVer = promptVer

@@ -56,13 +56,23 @@ func (t *desktopTurn) wentOn(asked string) bool {
 func (s *openAISession) CloseRequest(ctx context.Context, id, name, result string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	closed := true
-	if t := s.turn; t != nil && t.pending[id] && t.fastBatch != nil && !isExecutorStopError(result) {
-		if closed = !t.wentOn(t.fastBatch.asked); !closed {
-			t.fastBatch.sentStale = true
-		}
+	t := s.turn
+	if t == nil || !t.pending[id] || t.fastBatch == nil {
+		return true, s.acknowledgeFast(ctx, id, name, result)
 	}
-	return closed, s.acknowledgeFast(ctx, id, name, result)
+	b := t.fastBatch
+	closed := isExecutorStopError(result) || !t.wentOn(b.asked)
+	if !closed {
+		b.sentStale = true
+	}
+	err := s.acknowledgeFast(ctx, id, name, result)
+	// A terminal line can be executed before response.completed. Once the
+	// executor closes the request, neither a pause nor a new utterance
+	// should revive it during the remaining transport drain.
+	if closed && err == nil && t.fastBatch == b && len(t.pending) == 0 && (b.stopped || b.endedRequest()) {
+		t.finished = true
+	}
+	return closed, err
 }
 
 // requestText returns the request as it goes before the actions taken so far,
