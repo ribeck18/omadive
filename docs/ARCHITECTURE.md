@@ -23,7 +23,7 @@ Wayland ── latest scaled frame ── JPEG ────┘          ▲     
                                                       │                │
                                               tool results       provider events
                                                       │                │
-Hyprland / uinput / wtype / CDP ◄── Hands.Exec ◄── agent.StreamSession ┘
+Hyprland / uinput / text / CDP  ◄── Hands.Exec ◄── agent.StreamSession ┘
                                           │
                               action and cursor events
                                           ▼
@@ -55,6 +55,19 @@ whether work is in progress. `stream_fps` can fall to zero when the screen
 is still. Continuous sessions retry lost connections.
 A fresh connection requires new user input before acting. An interrupted
 utterance may need to be repeated.
+
+### Memory of earlier requests
+
+The daemon keeps recent requests in [memory](../internal/stream/memory.go)
+and passes the same record to each new OpenAI session. It survives a spoken
+stop, a pause, a typed request and a reconnect, and ends with the daemon. It
+is never written to disk, unlike the [diagnostic log](../README.md#what-is-kept-on-your-computer).
+Each entry has the user's words, the start time,
+whether the request finished, and its calls and results. Images are left out.
+An interrupted request is kept even if nothing had been done. Its unanswered
+calls are recorded as having an unknown outcome. Entries expire
+after 30 minutes, 24 requests or 256 KB. The prompt tells the model to use
+them to resolve references, never to resume them unasked.
 
 ### Capture and dispatch
 
@@ -136,14 +149,32 @@ new words arrive or the screen changes. Up to two
 screen-only rechecks after new words or a visual action cover delayed rendering. Identical
 JPEG heartbeats do not trigger decisions.
 
-On speech commit, the driver lets a pending decision continue. It holds
-any resulting action until the final transcript confirms the instruction.
-If the words changed, it drops the proposal and cancels any outstanding
-request. A matching action keeps the original revision and screen.
+A pause doesn't end or cancel a request. The transcriber reports a new speech
+item after about 300 ms of silence. While the request is unfinished, the
+[turn](../internal/stream/openai_turn.go) adds that item to it. The decision
+in flight, queued actions and the running action all continue. A decision
+made before the newest words is marked stale, so it can act but can't end the
+request. The next decision sees its results and all the words. Speech starts
+a new request only once the last one has finished, or after five seconds
+without a decision or action.
+
+Added words never cancel anything. A decision acts as soon as it is ready,
+without waiting for the final transcript. If the final words contradict the
+ones it was made for, it is cancelled as long as it hasn't acted. Capitals,
+punctuation and small differences such as `dog` and `dogs` don't count,
+because the two transcribers work independently. Numbers and short words
+must match. These things still cancel work: a spoken stop, taking over the
+mouse if enabled, a typed request, words that take something back such as
+"scratch that", and changed words such as F1 becoming F12.
 The driver waits for the final transcript and all dispatched tool results
-before asking Terra to finish the task. The executor checks
+before asking Terra to finish the task. Terra can mark an action as the `last`
+one. If it succeeds, the request ends without another decision. During speech
+this only applies if the final words match the ones the action was chosen for.
+A click at an unchecked estimate or a scroll that moved nothing always goes
+back to Terra. The executor checks
 for repeated actions at this transition. A new request cancels the previous
-inference and invalidates its queued events. An ordered typed-request
+inference and invalidates its queued events. Only a typed request or speech
+after a finished one counts as new. An ordered typed-request
 boundary keeps old calls from borrowing the new request's authorization.
 Corrections cancel pending input and lookups while preserving the original
 tool IDs for reporting. They cannot undo previously dispatched desktop input.
@@ -223,14 +254,27 @@ lets the next request send just the tool results, new words and changed
 images as input. The driver rebuilds after six linked responses, including
 warmup and automatic continuations. It rebuilds on retracted wording to
 avoid inheriting a queued update. A matching final transcript confirms
-the existing request once. The [HTTP client](../internal/stream/responses.go)
+the existing request once. The API has no way to cancel a response on a
+socket, so an abandoned decision closes its connection. A spare connection is
+kept open to take over without a new handshake. The [HTTP client](../internal/stream/responses.go)
 handles typed input, independent work and transport fallback. Standalone
 requests include the current instruction, latest image and bounded history
-of complete tool exchanges with their encrypted reasoning items. Only a
-completed and validated response can dispatch a batch. For short initial navigation
-requests during speech, Terra uses reasoning effort `none` with the same
-tools and desktop context. Routine decisions use low reasoning effort.
-After a failed tool or three rounds of desktop actions, Terra uses medium effort.
+of complete tool exchanges with their encrypted reasoning items. Every
+decision uses low reasoning effort, including after failures.
+
+Both transports hand over calls while the response is still being written. A
+complete call goes to the desktop once another one follows it. A `type` call
+opens a [text stream](../internal/stream/textstream.go) at its first
+characters, and the [executor](../internal/agent/type_stream.go) types them as
+they arrive, also while the user is talking. It stops if another window takes
+the focus, and holds text back while it could be a repeat of an earlier one.
+There is no limit on the length of a response. It fails after 20 seconds
+without any data. Nothing is retried once a call has been handed over. The
+next decision continues from what was done. After steering, calls wait up to
+750 ms, because the update may still replace the response.
+
+The browser actions that need DevTools are only [offered](../internal/daemon/devtools.go)
+while Chromium's debug port is open.
 The optional `openai_fast_mode` setting requests the higher-priced
 `fast` service tier. By default the client omits `service_tier`.
 A click preview receives just its own crop, instructions and verification
@@ -388,8 +432,10 @@ func Distance(a, b uint64) int                          // hamming distance betw
 
 The daemon creates a uinput device for keyboard keys, mouse buttons and
 wheel events once at startup. It positions the pointer through Hyprland
-with `hypr.MoveCursor`. Unicode text goes through `wtype` (Wayland virtual
-keyboard). Key combos go through uinput, so they trigger the user's own
+with `hypr.MoveCursor`. Text goes through a
+[Wayland virtual keyboard](../internal/input/virtual_keyboard_linux.go) that
+stays connected, at about 0.25 ms per character. `wtype` takes over if the
+compositor refuses it. Key combos go through uinput, so they trigger the user's own
 Hyprland binds.
 
 With `fast_cursor = true`, direct control uses one Hyprland warp. The
@@ -413,7 +459,7 @@ func (d *Device) Scroll(dx, dy int) error                // wheel notches; dy>0 
 func (d *Device) Combo(combo string) error               // "super+space", "ctrl+shift+t", "Return", "alt+F4"
 func (d *Device) KeyDown(name string) error
 func (d *Device) KeyUp(name string) error
-func TypeText(ctx context.Context, text string) error    // wtype -- text
+func TypeText(ctx context.Context, text string) error    // virtual keyboard, else wtype
 func ParseCombo(s string) ([]uint16, error)              // evdev codes; modifiers first
 type Button int // Left, Right, Middle
 ```

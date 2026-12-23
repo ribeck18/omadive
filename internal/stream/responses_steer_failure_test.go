@@ -65,7 +65,7 @@ func TestQueuedSteerAtSpeechHandoff(t *testing.T) {
 			p.event(EventSpeechEnd)
 			p.final("speech", tc.final)
 			p.must(s.SendToolResult(p.ctx, "select", "key", "selected", true))
-			p.must(s.FinalizeSpeech(p.ctx, "speech", ""))
+			p.must(s.FinalizeSpeech(p.ctx, "speech", "", ""))
 			b := ws.readResponse("response.create")
 			if strings.Count(b, "function_call_output") != 1 || !strings.Contains(b, "selected") || strings.Contains(b, "press Return") {
 				t.Fatal("expected the real tool result without repeating queued input", b)

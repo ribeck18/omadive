@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Typing test</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  #area, #rich { box-sizing: border-box; width: 100vw; height: 100vh; overflow: auto; white-space: pre-wrap; }
+</style>
+<textarea id="area" autofocus spellcheck="false"></textarea>
+<div id="rich" contenteditable="plaintext-only" spellcheck="false" hidden></div>
+<script>
+  // A Tab press normally leaves the field.
+  let current = area
+  addEventListener('keydown', e => {
+    if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '\t') }
+  })
+  function show(id) {
+    area.hidden = id !== 'area'
+    rich.hidden = id !== 'rich'
+    current = document.getElementById(id)
+    if (id === 'area') area.value = ''; else rich.textContent = ''
+    current.focus()
+    return true
+  }
+  function read() { return current === area ? area.value : rich.textContent }
+</script>

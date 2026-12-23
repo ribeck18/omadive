@@ -3,7 +3,6 @@ package input
 import (
 	"context"
 	"os"
-	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -178,9 +177,10 @@ func TestLiveDevice(t *testing.T) {
 }
 
 func TestTypeTextNoWtype(t *testing.T) {
-	if _, err := exec.LookPath("wtype"); err != nil {
-		if err := TypeText(context.Background(), "x"); err == nil {
-			t.Error("expected error without wtype")
-		}
+	// Neither a compositor nor wtype, whatever this machine has.
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("PATH", t.TempDir())
+	if err := TypeText(context.Background(), "x"); err == nil {
+		t.Error("expected error without a virtual keyboard and wtype")
 	}
 }

@@ -54,6 +54,7 @@ type openAIPeer struct {
 	setup    openAIRequest
 	live     <-chan *openAIPeer
 	requests <-chan postedRequest
+	spares   <-chan *websocket.Conn // later connections to the same endpoint
 }
 
 func (p *openAIPeer) next() postedRequest {

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/stream"
@@ -27,15 +25,20 @@ type desktopRequest struct {
 	progress           []Action
 	lastInstruction    string
 	lastRevision       uint64
+	doneWith           string // wording a live action completed, executor only
 	failures           int
-	speechStarted      time.Time // set once, before scheduling the first live revision
+	speechStarted      atomic.Int64 // Unix nanoseconds, zero for typed requests
 	handoffPending     atomic.Bool
 	moreSpeech         atomic.Bool   // extra words arrived since the active decision
 	invalidLive        atomic.Uint64 // superseded through this revision
+	speechEnded        atomic.Int64  // Unix nanoseconds, zero while speaking
 	changedSinceSpeech bool
-	completed          bool
-	recoveryPending    bool   // give a missed target one recheck before accepting completion
-	destination        Action // last successful launch until a window or tab change
+	part               atomic.Uint64 // speech items so far, counting on after a pause
+	completed          atomic.Uint64 // part+1 once the request is finished
+	progressPart       uint64        // executor only
+	speechID           atomic.Value  // latest speech item
+	recoveryPending    bool          // give a missed target one recheck before accepting completion
+	destination        Action        // last successful launch until a window or tab change
 	expectedSite       string
 	navigation         Action
 	origin             *hypr.Window
@@ -51,7 +54,8 @@ func newDesktopRequest(parent context.Context) *desktopRequest {
 // Only dispatch mutates a speechTurn. There is one authorized revision
 // at a time. Later words and pictures can inform work ahead of it.
 type speechTurn struct {
-	id, text, sent, committed  string
+	id, text, sent, committed  string // text and sent cover the whole request
+	before                     string // its words from before the last pause
 	revision                   uint64
 	dirty, follow, unavailable bool
 	ready                      <-chan time.Time // only back off if the provider explicitly reports busy
@@ -60,6 +64,8 @@ type speechTurn struct {
 	updates                    chan stream.LiveRequest
 	looks                      int // bounded screen-only retries after new words or a visual action
 	stopActions                []context.CancelFunc
+	called                     bool // the current revision has produced an action
+	typing                     bool // and is writing text
 }
 
 // Interrupt preflight and any cancellable input already in progress. The
@@ -72,32 +78,82 @@ func (r *streamRun) invalidateSpeech() {
 	r.speech.stopActions = nil
 }
 
-var correction = regexp.MustCompile(`(?i)\b(?:actually|scratch that|i meant|no instead|cancel that|never mind)\b`)
+func literalAction(a Action) bool {
+	switch a.Op {
+	case "type", "shell", "omarchy", "browser_type", "browser_eval":
+		return true
+	}
+	return false
+}
 
+// corrected reports whether the newer words take back or change the ones
+// being worked on. Words added after them never do.
 func (t *speechTurn) corrected(text string) bool {
-	text = strings.TrimSpace(text)
 	if t.sent == "" {
 		return false
 	}
-	if !strings.HasPrefix(text, t.sent) {
-		return true
+	if t.typing {
+		// Text already being written can be edited afterwards. Only stop it
+		// if the user takes the request back.
+		return stream.Retracts(t.sent, text)
 	}
-	tail := text[len(t.sent):]
+	if t.called {
+		return !stream.StillAsks(t.sent, text)
+	}
 	// A partial token can still change its meaning, e.g. F1 → F12 or
 	// 15 → 150. Don't let a proposal for the shorter token through.
-	if tail != "" {
-		first, n := utf8.DecodeRuneInString(tail)
-		if !unicode.IsSpace(first) && !strings.ContainsRune(",.!?—", first) {
-			return true
+	_, same := stream.WordsAfter(t.sent, text)
+	return !same || stream.Retracts(t.sent, text)
+}
+
+// resumeSpeech continues an unfinished request after a pause. The decision
+// in flight and every queued or running action stay valid.
+func (r *streamRun) resumeSpeech(e stream.Event) {
+	d := r.request
+	d.part.Add(1)
+	d.handoffPending.Store(false)
+	d.speechEnded.Store(0)
+	r.steps = 0
+	old := r.speech
+	r.beginSpeech(e.ID)
+	t := r.speech
+	if t == nil {
+		return
+	}
+	t.before, t.text = e.Words, e.Words
+	if old == nil {
+		return
+	}
+	t.revision, t.sent, t.frame, t.updated, t.updates = old.revision, old.sent, old.frame, old.updated, old.updates
+	t.follow, t.looks, t.stopActions, t.called, t.typing = old.follow, old.looks, old.stopActions, old.called, old.typing
+	t.dirty = t.text != "" && !stream.SameWords(t.sent, t.text)
+}
+
+func (d *desktopRequest) finished() bool { return d.completed.Load() == d.part.Load()+1 }
+
+// typedBefore lists the texts a streamed type call must not repeat. It
+// follows the same rules as repeatedLive and alreadyPerformed, which need
+// the complete text.
+func (d *desktopRequest) typedBefore(j *streamJob) []string {
+	var out []string
+	if j.early {
+		if n := len(d.progress); n > 0 && d.lastRevision != j.revision && d.progress[n-1].Op == "type" && !asksToRepeat(d.lastInstruction, j.instruction) {
+			out = append(out, d.progress[n-1].Text)
 		}
-		if first == '.' || first == ',' {
-			next, _ := utf8.DecodeRuneInString(tail[n:])
-			if unicode.IsDigit(next) || unicode.IsLetter(next) {
-				return true
-			}
+		return out
+	}
+	if d.changedSinceSpeech {
+		return nil
+	}
+	for _, a := range slices.Backward(d.progress) {
+		if a.Op == "type" {
+			out = append(out, a.Text)
+		}
+		if navigationAction(a) || switchesWindow(a) || switchesTab(a) {
+			break
 		}
 	}
-	return correction.MatchString(tail)
+	return out
 }
 
 func (r *streamRun) beginSpeech(id string) {
@@ -109,23 +165,29 @@ func (r *streamRun) beginSpeech(id string) {
 	}
 	_, live := r.Session.(stream.LiveResponder)
 	r.speech = &speechTurn{id: id, unavailable: !live}
+	r.request.speechID.Store(id)
 }
 
 func (t *speechTurn) partial(text string) {
 	text = strings.TrimSpace(text)
-	if text == "" || text == t.text || t.committed != "" {
+	if text == "" || t.committed != "" {
 		return
 	}
 	// "Stop" can be the first word of "stop the music". Leave it to
 	// the final transcript to distinguish an isolated cancellation.
 	if IsStop(text) {
-		t.text, t.dirty = "", false
+		t.text, t.dirty = t.before, false
+		return
+	}
+	if text = joinWords(t.before, text); text == t.text {
 		return
 	}
 	// Dispatch the first words immediately. While a response is in flight,
 	// overwrite the pending caption so the next turn gets all new words.
 	t.text, t.dirty = text, true
 }
+
+func joinWords(before, text string) string { return strings.TrimSpace(before + " " + text) }
 
 type planRequest struct {
 	ctx     context.Context
@@ -199,7 +261,7 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		t.looks--
 	}
 	r.revision++
-	t.stopActions = nil
+	t.stopActions, t.called, t.typing = nil, false, false
 	t.revision, t.frame, t.sent, t.updated = r.revision, frame, t.text, nil
 	t.dirty, t.follow = false, false
 	r.request.moreSpeech.Store(false)
@@ -275,12 +337,15 @@ func (r *streamRun) planFailed(p planFailure) error {
 
 func (r *streamRun) handoff(ctx context.Context, j *streamJob) error {
 	d := j.request
+	if id, _ := d.speechID.Load().(string); id != j.finalize {
+		return nil // the user went on speaking
+	}
 	var progress string
 	if len(d.progress) > 0 || d.failures > 0 {
 		progress = fmt.Sprintf("%d live actions succeeded, %d failed. See preceding calls and results.", len(d.progress), d.failures)
 	}
 	d.handoffPending.Store(false)
-	return r.Session.(stream.SpeechFinalizer).FinalizeSpeech(ctx, j.finalize, progress)
+	return r.Session.(stream.SpeechFinalizer).FinalizeSpeech(ctx, j.finalize, progress, d.doneWith)
 }
 
 func actionIdentity(a Action) string {

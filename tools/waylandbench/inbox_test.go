@@ -42,7 +42,7 @@ type inboxSession struct {
 }
 
 func (s *inboxSession) Events() <-chan stream.Event { return s.events }
-func (s *inboxSession) FinalizeSpeech(_ context.Context, id, _ string) error {
+func (s *inboxSession) FinalizeSpeech(_ context.Context, id, _, _ string) error {
 	s.finalized <- id
 	return nil
 }

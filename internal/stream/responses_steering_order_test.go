@@ -57,49 +57,32 @@ func TestClientToolCompletesBeforeSteerAcknowledgement(t *testing.T) {
 }
 
 func TestFinalTranscriptRetractsAutomaticContinuation(t *testing.T) {
-	for _, order := range []string{"transcript first", "proposal first"} {
-		t.Run(order, func(t *testing.T) {
-			p, ws, s := startSteeredSelection(t)
-			ws.send(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"r1"}}`)
-			ws.send(`{"type":"response.incomplete","response":{"id":"r1","incomplete_details":{"reason":"steered"}}}`)
-			ws.send(`{"type":"response.created","response":{"id":"r2"}}`)
-			p.send(`{"type":"input_audio_buffer.committed","item_id":"speech"}`)
-			p.event(EventSpeechEnd)
-			// The final transcript matches the original request, but drops
-			// the instruction that motivated the automatic continuation.
-			if order == "transcript first" {
-				p.final("speech", "Select all")
-			}
-			call := completedCall("enter", "key", `{"combo":"Return"}`)
-			ws.send(fmt.Sprintf(`{"type":"response.completed","response":{"id":"r2",%s}`, call[1:]))
-			if order == "proposal first" {
-				for {
-					s.mu.Lock()
-					held := s.turn.held != nil
-					s.mu.Unlock()
-					if held {
-						break
-					}
-					select {
-					case e := <-p.Events():
-						t.Fatalf("premature event %+v", e)
-					case <-p.ctx.Done():
-						t.Fatal("continuation was lost")
-					case <-time.After(time.Millisecond):
-					}
-				}
-				p.final("speech", "Select all")
-			}
-			if e := p.event(EventTurnEnd); e.Live != 1 {
-				t.Fatal(e)
-			}
-			p.must(s.FinalizeSpeech(p.ctx, "speech", ""))
-			b := ws.readResponse("response.create")
-			if !strings.Contains(b, "Select all") || strings.Contains(b, "press Return") || strings.Contains(b, `"previous_response_id":"r2"`) {
-				t.Fatal("discarded instruction leaked into final decision", b)
-			}
-			ws.send(`{"type":"response.completed","response":{"id":"r3","status":"completed","output":[]}}`)
-			p.event(EventTurnEnd)
-		})
+	p, ws, s := startSteeredSelection(t)
+	ws.send(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"r1"}}`)
+	ws.send(`{"type":"response.incomplete","response":{"id":"r1","incomplete_details":{"reason":"steered"}}}`)
+	ws.send(`{"type":"response.created","response":{"id":"r2"}}`)
+	p.send(`{"type":"input_audio_buffer.committed","item_id":"speech"}`)
+	p.event(EventSpeechEnd)
+	// The final transcript matches the original request, but drops
+	// the instruction that motivated the automatic continuation.
+	for asked := "Select all"; asked == "Select all"; time.Sleep(time.Millisecond) {
+		p.must(p.ctx.Err())
+		s.mu.Lock()
+		asked = s.turn.asked
+		s.mu.Unlock()
 	}
+	p.final("speech", "Select all")
+	if e := p.event(EventTurnEnd); e.Live != 1 || e.Decision.Dropped != "wording" {
+		t.Fatal(e)
+	}
+	s.live.mu.Lock() // the abandoned decision has let go of the socket
+	s.live.mu.Unlock()
+	p.must(s.FinalizeSpeech(p.ctx, "speech", "", ""))
+	ws.conn = <-ws.spares // the abandoned decision gave up its connection
+	b := ws.readResponse("response.create")
+	if !strings.Contains(b, "Select all") || strings.Contains(b, "press Return") || strings.Contains(b, `"previous_response_id":"r2"`) {
+		t.Fatal("discarded instruction leaked into final decision", b)
+	}
+	ws.send(`{"type":"response.completed","response":{"id":"r3","status":"completed","output":[]}}`)
+	p.event(EventTurnEnd)
 }

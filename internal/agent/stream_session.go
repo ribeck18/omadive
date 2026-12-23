@@ -43,6 +43,7 @@ type StreamTiming struct {
 	Early                         bool // dispatched from live speech
 	DuringSpeech                  bool // action began before the speech-end event
 	SpeechToAction                time.Duration
+	AfterSpeech                   time.Duration // from the speech-end event, zero during speech
 	FrameStarted, FrameSent       time.Time
 	Received, Executed            time.Time
 	Err                           error
@@ -106,6 +107,9 @@ type streamJob struct {
 	visualAt                   time.Time
 	more                       bool
 	visual, terminal, complete bool
+	ended                      bool // the action completed the words so far
+	stale                      bool // decided before the newest words
+	part                       uint64
 }
 
 type streamRun struct {
@@ -319,12 +323,16 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				if j.step > 0 && errors.Is(j.timing.Err, errSpeechChanged) && !j.pressPossible {
 					r.steps-- // superseded before dispatch, no input consumed
 				}
-				if j.early && r.speech != nil {
-					r.speech.follow = !j.terminal
-					if j.visual {
+				if r.speech != nil {
+					// The task goes on between words, whichever decision
+					// the finished action came from.
+					r.speech.follow = !j.terminal && !j.ended
+					if j.ended {
+						r.speech.looks = 0 // only new words can add work
+					} else if j.visual {
 						r.speech.looks = 2
 					}
-				} else if !j.early && j.complete {
+				} else if j.complete && j.closing() {
 					active = false
 				}
 			}
@@ -378,17 +386,23 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			// the cursor via compositor IPC can itself take some time.
 			switch e.Kind {
 			case stream.EventSpeechStart:
-				reset(false)
 				speechID, inSpeech, r.seenVAD = e.ID, true, true
-				r.beginSpeech(speechID)
+				if e.Continues {
+					finishing = false
+					r.resumeSpeech(e)
+				} else {
+					reset(false)
+					r.beginSpeech(speechID)
+				}
 				if r.speech != nil {
-					r.request.speechStarted = received
+					r.request.speechStarted.Store(received.UnixNano())
 				}
 			case stream.EventLiveTranscript:
 				if r.speech == nil || e.ID != r.speech.id {
 					continue
 				}
-				if r.speech.corrected(e.Text) {
+				words := joinWords(r.speech.before, e.Text)
+				if r.speech.corrected(words) {
 					r.invalidateSpeech()
 				}
 				r.speech.partial(e.Text)
@@ -410,10 +424,19 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				}
 				if r.speech != nil && e.ID != "" {
 					r.speech.committed = e.ID
+					r.request.speechEnded.Store(received.UnixNano())
 					r.request.handoffPending.Store(true)
 				}
 			case stream.EventTranscript:
 				if e.ID != "" && e.ID != speechID {
+					// The user went on before this arrived.
+					if e.Final && IsStop(e.Text) {
+						return ErrVoiceStop
+					}
+					if t := r.speech; e.Final && t != nil && t.committed == "" && e.Words != "" {
+						said := strings.TrimSpace(strings.TrimPrefix(t.text, t.before))
+						t.before, t.text = e.Words, joinWords(e.Words, said)
+					}
 					continue
 				}
 				if e.Final || transcriptID != e.ID {
@@ -422,7 +445,14 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					transcript += e.Text
 				}
 				transcriptID = e.ID
-				if e.Final && r.speech != nil && !stream.SameSpeech(r.speech.sent, e.Text) && r.speech.corrected(e.Text) {
+				// The provider holds back a decision that is still pending and
+				// checks it against the final words. Check delivered actions here.
+				// Added words never stop them.
+				words := e.Words
+				if words == "" {
+					words = e.Text
+				}
+				if t := r.speech; e.Final && t != nil && (t.revision == 0 || t.called) && t.corrected(words) {
 					r.invalidateSpeech()
 				}
 				// OpenAI deltas such as "stop" may grow into "stop the music".
@@ -503,14 +533,20 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				r.recent[r.next] = e.ID
 				r.next = (r.next + 1) % len(r.recent)
 				hadTool = true
-				authorized := e.Live != 0 || (active && r.speech == nil && !r.request.handoffPending.Load())
+				if e.Live != 0 {
+					r.speech.called = true
+					r.speech.typing = r.speech.typing || e.Typing != nil
+				}
+				// Calls decided before a pause still belong to this request.
+				resumed := r.request.part.Load() > 0
+				authorized := e.Live != 0 || (active && (resumed || r.speech == nil && !r.request.handoffPending.Load()))
 				j := r.prepare(e, frame, received, authorized)
 				// Gemini can issue a terminal call during ongoing audio without
 				// tagging it as a live revision. Treat it as a yield, too.
 				if j.complete && inSpeech && j.timing.Err == nil {
 					j.early, j.timing.Early = true, true
 				}
-				j.batch, j.more = group, e.MoreInBatch
+				j.batch, j.more = group, e.MoreInBatch && e.Typing == nil
 				j.ctx, pending[e.ID] = context.WithCancel(r.request.ctx)
 				j.execution = j.ctx
 				if e.Live != 0 && !j.complete {
@@ -529,7 +565,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 }
 
 func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time, active bool) *streamJob {
-	j := &streamJob{request: r.request, early: e.Live != 0,
+	j := &streamJob{request: r.request, early: e.Live != 0, stale: e.Stale, instruction: e.Asked, part: r.request.part.Load(),
 		timing: StreamTiming{ID: e.ID, Name: e.Name, Received: received, Early: e.Live != 0}}
 	if frame != nil {
 		j.shot = frame.shot
@@ -543,7 +579,11 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 	if j.early {
 		j.instruction, j.revision = r.speech.sent, e.Live
 	}
-	j.action, j.timing.Err = ParseStreamTool(e.Name, e.Args)
+	if e.Typing != nil {
+		j.action = Action{Op: "type", typing: e.Typing}
+	} else {
+		j.action, j.timing.Err = ParseStreamTool(e.Name, e.Args)
+	}
 	if j.timing.Err != nil {
 		r.steps++
 		j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
@@ -571,6 +611,41 @@ func (j *streamJob) superseded() bool {
 	return j.early && j.revision != 0 && j.revision <= j.request.invalidLive.Load()
 }
 
+// closing reports whether this job may end the request. The user can have
+// said more since, before or after it was decided.
+func (j *streamJob) closing() bool {
+	return !j.early && !j.stale && j.part == j.request.part.Load()
+}
+
+// ends reports whether the model's last action can stand as the end of the
+// request. Anything unconfirmed goes back to the model for another look.
+func (j *streamJob) ends() bool {
+	if !j.action.last || j.more || j.complete || j.timing.Err != nil || j.ctx.Err() != nil || j.request.recoveryPending {
+		return false
+	}
+	switch j.timing.Targeting {
+	case "point", "unmoved":
+		return false // an unchecked estimate, or a scroll that did nothing
+	}
+	return !j.early || !literalAction(j.action)
+}
+
+// Executor only, after the action has run.
+func (j *streamJob) finish() {
+	ends := j.ends()
+	switch {
+	case j.closing():
+		if ends {
+			j.complete, j.terminal = true, true
+			j.request.completed.Store(j.part + 1)
+		}
+	case ends && !j.stale:
+		j.ended, j.request.doneWith = true, j.instruction
+	case !j.complete:
+		j.request.doneWith = "" // a later step left something open
+	}
+}
+
 func (r *streamRun) execute(ctx context.Context) error {
 	for {
 		select {
@@ -590,7 +665,7 @@ func (r *streamRun) execute(ctx context.Context) error {
 					j.timing.Err = errSpeechChanged
 					j.terminal = true
 				}
-				if j.request.completed {
+				if j.request.finished() {
 					j.timing.Err = errors.New("wait for a user request")
 					j.terminal, j.complete = true, false
 				} else if j.batch.failed && j.timing.Err == nil {
@@ -598,19 +673,20 @@ func (r *streamRun) execute(ctx context.Context) error {
 					// model knew the result. Return the error and let it recover.
 					j.timing.Err = errBatchFailed
 					j.complete, j.terminal = false, false
-				} else if j.request.recoveryPending && j.complete && !j.early && j.timing.Err == nil {
+				} else if j.request.recoveryPending && j.complete && j.closing() && j.timing.Err == nil {
 					// Give the model one opportunity to correct a premature
 					// finish. Never retry the underlying action automatically.
 					j.request.recoveryPending = false
 					j.timing.Err = errRecheck
 					j.complete, j.terminal = false, false
 				}
-				if j.complete && !j.early {
-					j.request.completed = true
+				if j.complete && j.closing() {
+					j.request.completed.Store(j.part + 1)
 				}
 				delivery := j.ctx
 				j.ctx = j.execution
 				r.perform(j)
+				j.finish()
 				j.ctx = delivery
 			}
 			if j.timing.Err != nil || j.ctx.Err() != nil {
@@ -645,6 +721,10 @@ func (d *desktopRequest) afterAction(ctx context.Context, h *Hands, a Action, or
 func (r *streamRun) perform(j *streamJob) {
 	a := j.action
 	t := &j.timing
+	if d := j.request; d.progressPart != j.part {
+		// Repeating something after a pause is a new wish, not a replay.
+		d.progressPart, d.progress, d.changedSinceSpeech = j.part, nil, false
+	}
 	if t.Err == nil && a.X != nil && a.Icon == "" {
 		// A queued call must never jump to a different output after focus moves.
 		if latest := r.Screen.Latest(); j.shot == nil || latest == nil || latest.Monitor != j.shot.Monitor {
@@ -691,11 +771,15 @@ func (r *streamRun) perform(j *streamJob) {
 			r.emit(ev)
 		}
 		started := time.Now()
-		if !j.request.speechStarted.IsZero() {
-			t.SpeechToAction = started.Sub(j.request.speechStarted)
+		if at := j.request.speechStarted.Load(); at != 0 {
+			t.SpeechToAction = started.Sub(time.Unix(0, at))
 			// Handoff waits for every live job, including any decision
 			// confirmed by the final transcript after speech ended.
-			t.DuringSpeech = j.early && !j.request.handoffPending.Load()
+			end := j.request.speechEnded.Load()
+			t.DuringSpeech = !j.request.handoffPending.Load() && (j.early || end == 0)
+			if end != 0 {
+				t.AfterSpeech = started.Sub(time.Unix(0, end))
+			}
 		}
 		var origin *hypr.Window
 		if navigationAction(a) {
@@ -709,6 +793,15 @@ func (r *streamRun) perform(j *streamJob) {
 		switch {
 		case j.superseded():
 			t.Err = errSpeechChanged
+		case a.typing != nil:
+			var end stream.TextEnd
+			a.Text, end, t.Err = r.typeStream(j.ctx, a.typing, j.request.typedBefore(j))
+			j.more, a.last, a.typing = end.More, end.Last, nil
+			j.action, j.result = a, "ok"
+			if errors.Is(t.Err, errAlreadyTyped) {
+				t.Err, j.replayed = nil, true
+				j.result = "Already performed during this utterance. Continue from the current screen. Do not repeat."
+			}
 		case a.Op == "browser_new_window":
 			j.result, t.Err = j.request.execBrowser(j.ctx, r.Hands, a)
 		case a.Op == "click" && (r.GroundClicks || a.Label != "" || a.Icon != ""):
@@ -726,7 +819,7 @@ func (r *streamRun) perform(j *streamJob) {
 			}
 			r.emit(ev)
 		}
-		j.visual = t.Err == nil && a.Op != "browser_elements" && a.Op != "browser_eval"
+		j.visual = t.Err == nil && !j.replayed && a.Op != "browser_elements" && a.Op != "browser_eval"
 		if j.visual {
 			if !j.early {
 				j.request.changedSinceSpeech = true
@@ -830,8 +923,8 @@ func (r *streamRun) respond(ctx context.Context) error {
 				r.finished <- wait
 				wait, fallback, cancelled = nil, nil, nil
 			}
-			if !j.early && (!explicit || j.terminal) || j.more {
-				if !j.early && j.complete && j.ctx.Err() == nil {
+			if !j.early && (!explicit || j.terminal && !(j.complete && !j.closing())) || j.more {
+				if j.complete && j.closing() && j.ctx.Err() == nil {
 					r.emit(Event{Kind: "done"})
 				}
 				r.finished <- j

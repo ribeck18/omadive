@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Documents</title>
+<style>
+  body { margin: 0; background: white; font: 18px sans-serif }
+  #home { margin: 150px }
+  button { font: inherit; background: #c2e7ff; border: 0; border-radius: 18px; width: 200px; height: 56px }
+  textarea { box-sizing: border-box; width: 100vw; height: 100vh; padding: 40px 15vw; border: 0; font: 18px serif }
+  [hidden] { display: none }
+</style>
+<div id="home">
+  <h1>Documents</h1>
+  <button id="new">New document</button>
+</div>
+<textarea id="editor" placeholder="Untitled document" spellcheck="false" hidden></textarea>
+<script>
+  const home = document.querySelector('#home'), editor = document.querySelector('#editor')
+  window.documents = 0
+  document.querySelector('#new').addEventListener('click', event => {
+    if (!event.isTrusted) return
+    documents++
+    home.hidden = true
+    editor.hidden = false
+    editor.focus()
+    document.title = 'Untitled document'
+  })
+</script>
+</html>

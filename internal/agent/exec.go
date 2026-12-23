@@ -16,6 +16,7 @@ import (
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/stream"
 )
 
 // Pointer positions the cursor (Hyprland).
@@ -90,11 +91,13 @@ type Action struct {
 	// used when the label can't be located, and only after a close-up check.
 	GuessX, GuessY *float64 `json:"-"`
 	focusedOnly    bool
-	browserWindow  *hypr.Window // previously confirmed browser for this request
-	privateBrowser bool         // explicitly requested through Omarchy's --private flag
-	Button         input.Button `json:"-"`
-	Count          int          `json:"-"`
-	DX, DY         int          `json:"-"`
+	browserWindow  *hypr.Window       // previously confirmed browser for this request
+	typing         *stream.TextStream // text of a type call the model is still writing
+	last           bool               // the model expects this to finish the request
+	privateBrowser bool               // explicitly requested through Omarchy's --private flag
+	Button         input.Button       `json:"-"`
+	Count          int                `json:"-"`
+	DX, DY         int                `json:"-"`
 }
 
 // Summary is a short human description for the UI.
@@ -609,7 +612,7 @@ func (h *Hands) openURL(ctx context.Context, raw string, sameTab bool) (string, 
 
 func (h *Hands) activeTab(ctx context.Context, focusedOnly bool) (string, error) {
 	if h.Browser == nil || !h.Browser.Available(ctx) {
-		return "", fmt.Errorf("browser control unavailable (start Chromium with --remote-debugging-port)")
+		return "", fmt.Errorf("browser DevTools unavailable, use click, key or type")
 	}
 	if focusedOnly {
 		t, err := h.Browser.FocusedTab(ctx)

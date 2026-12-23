@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,19 +20,24 @@ import (
 func newResponseWire(t *testing.T) (*liveResponses, *openAIPeer) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	accepted := make(chan *websocket.Conn, 1)
+	// The client only opens its spare after the first handshake finishes.
+	accepted, spares := make(chan *websocket.Conn, 1), make(chan *websocket.Conn, 8)
+	var dials atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-key" {
 			t.Error("missing authentication")
 		}
+		ready := accepted
+		if dials.Add(1) > 1 {
+			ready = spares
+		}
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
-			t.Error(err)
-			return
+			return // the client went away during the handshake
 		}
 		defer c.CloseNow()
 		select {
-		case accepted <- c:
+		case ready <- c:
 		case <-ctx.Done():
 		}
 		<-ctx.Done()
@@ -42,7 +48,7 @@ func newResponseWire(t *testing.T) (*liveResponses, *openAIPeer) {
 	wire.warm()
 	select {
 	case c := <-accepted:
-		return wire, &openAIPeer{ctx: ctx, t: t, conn: c}
+		return wire, &openAIPeer{ctx: ctx, t: t, conn: c, spares: spares}
 	case <-ctx.Done():
 		t.Fatal("no Responses connection")
 		return nil, nil
@@ -193,9 +199,9 @@ func TestResponsesCacheBoundAndIncompleteCall(t *testing.T) {
 
 func TestLivePrefixAndChangedInputsOnly(t *testing.T) {
 	w, p := newResponseWire(t)
-	s := &openAISession{live: w, client: newResponsesClient("", SessionConfig{}), ctx: w.ctx, prompt: "rules", tools: DesktopTools("openai")}
+	s := &openAISession{live: w, client: newResponsesClient("", SessionConfig{}), ctx: w.ctx, prompt: "rules", tools: DesktopTools("openai", true), memory: NewMemory()}
 	turn := s.newTurn("spoken")
-	defer turn.cancel()
+	defer turn.cancel(nil)
 	s.prefill(turn)
 	b := p.readResponse("response.create")
 	if !strings.Contains(b, `"generate":false`) || strings.Contains(b, "input_image") || !strings.Contains(b, "rules") {
@@ -351,7 +357,7 @@ func TestPreparedStepRequiresSuccessAndCurrentInstruction(t *testing.T) {
 			}
 			p.must(s.SendToolResult(p.ctx, "select", "key", result, true))
 			if mode == "commit" {
-				p.must(s.FinalizeSpeech(p.ctx, "speech", ""))
+				p.must(s.FinalizeSpeech(p.ctx, "speech", "", ""))
 			} else {
 				req.Revision++
 				p.must(s.RespondLive(p.ctx, req))

@@ -262,3 +262,28 @@ func TestDirectStatus(t *testing.T) {
 		t.Fatal("JSON status lost stream health data")
 	}
 }
+
+func TestLogIsPrivateEvenIfItAlreadyExists(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "omadive")
+	path := filepath.Join(dir, "omadive.log")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openLog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(f, "after")
+	f.Close()
+	for p, want := range map[string]os.FileMode{dir: 0o700, path: 0o600} {
+		if st, err := os.Stat(p); err != nil || st.Mode().Perm() != want {
+			t.Fatalf("%s is %v, want %v", p, st.Mode().Perm(), want)
+		}
+	}
+	if b, _ := os.ReadFile(path); string(b) != "before\nafter\n" {
+		t.Fatalf("log was replaced: %q", b)
+	}
+}

@@ -90,7 +90,11 @@ func (r *streamRun) groundedClick(j *streamJob) (string, error) {
 	if j.ctx.Err() != nil {
 		return out, err
 	}
-	return "", fmt.Errorf("%w. Check the active tab or window and switch if needed. Try a keyboard shortcut, Tab between fields, browser elements or the exact control label", err)
+	try := "a keyboard shortcut, Tab between fields"
+	if b := r.Hands.Browser; b != nil && b.Available(j.ctx) {
+		try += ", browser elements"
+	}
+	return "", fmt.Errorf("%w. Check the active tab or window and switch if needed. Try %s or the exact control label", err, try)
 }
 
 func browserWindow(w *hypr.Window) bool {

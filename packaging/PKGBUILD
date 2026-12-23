@@ -1,6 +1,6 @@
 # Maintainer: Riley Beck
 pkgname=omadive
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Continuous voice control for the Omarchy desktop (Hyprland)'
 arch=(x86_64 aarch64)

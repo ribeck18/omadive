@@ -53,7 +53,7 @@ Usage:
 `
 
 func main() {
-	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	args := os.Args[1:]
 	if len(args) == 0 {
 		fmt.Print(usage)
@@ -292,9 +292,7 @@ func start() error {
 			return fmt.Errorf("systemctl: %s", strings.TrimSpace(string(out)))
 		}
 	} else {
-		logPath := filepath.Join(stateDir(), "omadive.log")
-		_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		f, err := openLog(stateDir())
 		if err != nil {
 			return err
 		}
@@ -305,7 +303,7 @@ func start() error {
 		if err := cmd.Start(); err != nil {
 			return err
 		}
-		fmt.Println("logging to", logPath)
+		fmt.Println("logging to", f.Name())
 	}
 	ensurePlugin()
 	refreshShellPlugin()
@@ -344,6 +342,26 @@ func quit() error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return nil
+}
+
+// openLog appends to the daemon log. It holds what the user says, so keep an
+// existing file or folder private too.
+func openLog(dir string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "omadive.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func stateDir() string {

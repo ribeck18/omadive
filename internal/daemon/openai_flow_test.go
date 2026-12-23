@@ -75,6 +75,8 @@ type flowRequest struct {
 		}
 	}
 	respond chan string
+	events  chan string // streams the response instead, closed at its end
+	gone    <-chan struct{}
 }
 
 // Drive the real daemon, audio pumps, two OpenAI sockets and desktop executor.
@@ -213,6 +215,127 @@ func TestDirectOpenAIInFlightAtSpeechEnd(t *testing.T) {
 	}
 }
 
+// Open a document, pause, describe a story, and keep talking while it is
+// being written. Nothing may be cancelled and the text must appear while the
+// model is still generating it.
+func TestDirectOpenAIWritesWhileTheUserKeepsTalking(t *testing.T) {
+	f := setupDirect(t)
+	keys := &flowKeys{actions: make(chan string, 32)}
+	f.d.hands.Keys = keys
+	f.d.hands.TypeText = func(_ context.Context, s string) error {
+		keys.actions <- "type " + s
+		return nil
+	}
+	prompt := stream.SystemPrompt("", "")
+	f.d.direct.update(prompt)
+	p := startOpenAIFlow(t, f, prompt)
+	did := func(want string) {
+		t.Helper()
+		select {
+		case got := <-keys.actions:
+			if got != want {
+				t.Fatalf("desktop action %q, want %q", got, want)
+			}
+		case <-p.ctx.Done():
+			t.Fatalf("%q never happened", want)
+		}
+	}
+	request := func(parts ...string) flowRequest {
+		t.Helper()
+		select {
+		case r := <-p.requests:
+			var all string
+			for _, item := range r.Input {
+				all += item.Output + " "
+				for _, c := range item.Content {
+					all += c.Text + " "
+				}
+			}
+			for _, want := range parts {
+				if !strings.Contains(all, want) {
+					t.Fatalf("missing %q in %s", want, all)
+				}
+			}
+			return r
+		case <-p.ctx.Done():
+			t.Fatalf("no decision, status %+v", f.d.snapshot())
+			return flowRequest{}
+		}
+	}
+	end := func(id, text string) {
+		p.send(p.primary, fmt.Sprintf(`{"type":"input_audio_buffer.committed","item_id":%q}`, id))
+		p.send(p.primary, fmt.Sprintf(`{"type":"conversation.item.input_audio_transcription.completed","item_id":%q,"transcript":%q}`, id, text))
+	}
+	begin := func(id string) {
+		p.send(p.primary, fmt.Sprintf(`{"type":"input_audio_buffer.speech_started","item_id":%q}`, id))
+	}
+	emit := func(r flowRequest, e string) {
+		t.Helper()
+		select {
+		case r.events <- e:
+		case <-r.gone:
+			t.Fatal("the response was cancelled while writing")
+		case <-p.ctx.Done():
+			t.Fatal("stalled")
+		}
+	}
+
+	p.speak("Press control N for a new doc")
+	first := request("Press control N for a new doc")
+	// A pause in the middle of the decision, then the user goes on.
+	end("full", "Press Control N for a new doc.")
+	begin("two")
+	first.call("new", "key", `{"combo":"ctrl+n"}`)
+	did("key ctrl+n")
+	// It keeps working with what it knows, without waiting for more words.
+	idle := request("Press Control N for a new doc", "ok")
+	end("two", "Write a story about a fox")
+	idle.respond <- `{"status":"completed","output":[{"type":"function_call","call_id":"wait","name":"done","arguments":"{}"}]}`
+
+	story := request("Press Control N for a new doc. Write a story about a fox")
+	emit(story, `{"type":"response.created","response":{"id":"r"}}`)
+	emit(story, `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"story","name":"type","arguments":""}}`)
+	delta := func(text string) {
+		b, _ := json.Marshal(text)
+		emit(story, fmt.Sprintf(`{"type":"response.function_call_arguments.delta","item_id":"fc","output_index":0,"delta":%s}`, b))
+	}
+	delta(`{"text":"Once upon a time`)
+	did("type Once upon a time")
+	// Talking over it neither stops the text nor the request behind it.
+	begin("three")
+	for f.d.snapshot().State != "listening" {
+		time.Sleep(time.Millisecond)
+	}
+	delta(`, a fox`)
+	did("type , a fox")
+	end("three", "and make him brave")
+	delta(` lived.`)
+	did("type  lived.")
+	delta(`"}`)
+	const args = `"{\"text\":\"Once upon a time, a fox lived.\"}"`
+	const item = `{"type":"function_call","id":"fc","status":"completed","call_id":"story","name":"type","arguments":` + args + `}`
+	emit(story, `{"type":"response.function_call_arguments.done","item_id":"fc","output_index":0,"arguments":`+args+`}`)
+	emit(story, `{"type":"response.output_item.done","output_index":0,"item":`+item+`}`)
+	emit(story, `{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+item+`]}}`)
+	close(story.events)
+
+	last := request("Write a story about a fox and make him brave", "ok")
+	last.call("end", "done", `{}`)
+	for f.d.snapshot().State != "idle" {
+		select {
+		case <-p.ctx.Done():
+			t.Fatalf("session did not finish: %+v", f.d.snapshot())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if len(keys.actions) != 0 || len(p.requests) != 0 {
+		t.Fatal("did something twice")
+	}
+	if reply := f.d.handle(ipc.Request{Cmd: "stop"}); !reply.OK {
+		t.Fatal(reply.Error)
+	}
+}
+
 func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -245,7 +368,7 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 				t.Error(err)
 				return
 			}
-			r.respond = make(chan string, 1)
+			r.respond, r.events, r.gone = make(chan string, 1), make(chan string), req.Context().Done()
 			select {
 			case p.requests <- r:
 			case <-ctx.Done():
@@ -254,6 +377,17 @@ func startOpenAIFlow(t *testing.T, f *directFixture, prompt string) *flowServer 
 			select {
 			case data := <-r.respond:
 				fmt.Fprint(w, data)
+			case e, ok := <-r.events:
+				w.Header().Set("Content-Type", "text/event-stream")
+				for ok {
+					fmt.Fprintf(w, "data: %s\n\n", e)
+					w.(http.Flusher).Flush()
+					select {
+					case e, ok = <-r.events:
+					case <-req.Context().Done():
+						return
+					}
+				}
 			case <-ctx.Done():
 			case <-req.Context().Done():
 			}
@@ -358,7 +492,7 @@ func (p *flowServer) next(speech string, wantFrame int) flowRequest {
 	case <-p.ctx.Done():
 		p.t.Fatal("missing Terra decision")
 	}
-	if r.Model != "gpt-6.1-terra" || r.Instructions != p.prompt || len(r.Tools) != len(stream.DesktopTools("openai")) {
+	if r.Model != "gpt-6.1-terra" || r.Instructions != p.prompt || len(r.Tools) != len(stream.DesktopTools("openai", true)) {
 		p.t.Fatal("missing model, instructions or tools")
 	}
 	var text string

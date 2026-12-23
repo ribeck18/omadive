@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 const emptyResponse = `{"status":"completed","output":[]}`
@@ -17,14 +16,14 @@ func completedCall(id, name, args string) string {
 }
 
 func TestOpenAIResponsesTypedAndRecovery(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{SystemPrompt: "shortcuts", Tools: DesktopTools("openai"), VoiceReply: true})
+	p := newOpenAIPeer(t, SessionConfig{SystemPrompt: "shortcuts", Tools: DesktopTools("openai", true), VoiceReply: true})
 	p.must(p.SendFrame(p.ctx, []byte("old image")))
 	p.must(p.SendFrame(p.ctx, []byte("image")))
 	p.must(p.SendText(p.ctx, "open my inbox"))
 	r := p.next()
 	var body responseRequest
 	p.must(json.Unmarshal([]byte(r.body), &body))
-	if body.Model != "gpt-6.1-terra" || body.Instructions != "shortcuts" || body.Reasoning["effort"] != "low" || len(body.Tools) != len(DesktopTools("openai")) || body.Tools[0].Type != "function" || body.Tools[0].Strict || !strings.Contains(r.body, `"store":false`) || strings.Contains(r.body, "audio") || !strings.Contains(r.body, "reasoning.encrypted_content") || !strings.Contains(r.body, "open my inbox") || !strings.Contains(r.body, imageURL([]byte("image"))) || strings.Contains(r.body, imageURL([]byte("old image"))) {
+	if body.Model != "gpt-6.1-terra" || body.Instructions != "shortcuts" || body.Reasoning["effort"] != "low" || len(body.Tools) != len(DesktopTools("openai", true)) || body.Tools[0].Type != "function" || body.Tools[0].Strict || !strings.Contains(r.body, `"store":false`) || strings.Contains(r.body, "audio") || !strings.Contains(r.body, "reasoning.encrypted_content") || !strings.Contains(r.body, "open my inbox") || !strings.Contains(r.body, imageURL([]byte("image"))) || strings.Contains(r.body, imageURL([]byte("old image"))) {
 		t.Fatalf("bad request: %s", r.body)
 	}
 	r.respond <- `{"status":"completed","output":[{"type":"reasoning","id":"rs_test","encrypted_content":"cipher","summary":[]},{"type":"function_call","call_id":"nav","name":"open_url","arguments":"{\"url\":\"https://example.org\"}"},{"type":"function_call","call_id":"focus","name":"key","arguments":"{\"combo\":\"Tab\"}"}]}`
@@ -44,7 +43,7 @@ func TestOpenAIResponsesTypedAndRecovery(t *testing.T) {
 	p.must(p.Session.(Continuer).Continue(p.ctx))
 	p.must(p.Session.(Continuer).Continue(p.ctx))
 	next := p.next()
-	for _, want := range []string{"fresh bindings", "cipher", "open my inbox", `"call_id":"nav","output":"ok"`, "ERROR: wrong tab", imageURL([]byte("current")), `"effort":"medium"`} {
+	for _, want := range []string{"fresh bindings", "cipher", "open my inbox", `"call_id":"nav","output":"ok"`, "ERROR: wrong tab", imageURL([]byte("current")), `"effort":"low"`} {
 		if !strings.Contains(next.body, want) {
 			t.Fatalf("missing %q: %s", want, next.body)
 		}
@@ -88,7 +87,7 @@ func TestOpenAIFirstDestinationDoesNotQueueBehindPreamble(t *testing.T) {
 	}
 	p.must(live.RespondLive(p.ctx, LiveRequest{ID: "a", Revision: 3, Text: "Open my calendar"}))
 	r := p.next()
-	if !strings.Contains(r.body, "Open my calendar") || !strings.Contains(r.body, `"effort":"none"`) {
+	if !strings.Contains(r.body, "Open my calendar") || !strings.Contains(r.body, `"effort":"low"`) {
 		t.Fatal(r.body)
 	}
 	r.respond <- completedCall("cal", "open_url", `{"url":"https://calendar.example.org"}`)
@@ -132,7 +131,7 @@ func TestOpenAICommitCancelsStaleProposal(t *testing.T) {
 	case <-p.ctx.Done():
 		t.Fatal("late proposal still running")
 	}
-	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", "", ""))
 	r := p.next()
 	if strings.Contains(r.body, "Chrome") || !strings.Contains(r.body, "Firefox") {
 		t.Fatal(r.body)
@@ -152,7 +151,9 @@ func TestOpenAIProposalAcrossSpeechEnd(t *testing.T) {
 		{"transcript first", "Open Chrome", false, true},
 		{"proposal first", "Open Chrome", true, true},
 		{"ASR punctuation", "open Chrome.", true, true},
-		{"correction", "Open Firefox instead", true, false},
+		{"added words", "Open Chrome and then my calendar", false, true},
+		{"added words later", "Open Chrome and then my calendar", true, true},
+		{"correction", "Open Firefox instead", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
@@ -165,38 +166,30 @@ func TestOpenAIProposalAcrossSpeechEnd(t *testing.T) {
 			proposal := completedCall("chrome", "launch", `{"app":"Chrome"}`)
 			if tc.held {
 				r.respond <- proposal
-				// Ensure the HTTP worker finished before sending the transcript.
-				s := p.Session.(*openAISession)
-				for {
-					s.mu.Lock()
-					held := s.turn.held != nil
-					s.mu.Unlock()
-					if held {
-						break
-					}
-					select {
-					case e := <-p.Events():
-						t.Fatalf("premature event %+v", e)
-					case <-p.ctx.Done():
-						t.Fatal("response was lost")
-					case <-time.After(time.Millisecond):
-					}
+				// No need to wait for the final wording to start.
+				if e := p.event(EventToolCall); e.Live != 1 || e.ID != "chrome" {
+					t.Fatal(e)
 				}
+				p.event(EventTurnEnd)
 			}
 			p.final("a", tc.final)
 			if !tc.held {
 				r.respond <- proposal
 			}
-			if tc.reuse {
-				if e := p.event(EventToolCall); e.Live != 1 || e.ID != "chrome" {
+			if !tc.held {
+				if tc.reuse {
+					if e := p.event(EventToolCall); e.Live != 1 || e.ID != "chrome" {
+						t.Fatal(e)
+					}
+				}
+				if e := p.event(EventTurnEnd); e.Live != 1 {
 					t.Fatal(e)
 				}
+			}
+			if tc.reuse {
 				p.must(p.SendToolResult(p.ctx, "chrome", "launch", "ok", true))
 			}
-			if e := p.event(EventTurnEnd); e.Live != 1 {
-				t.Fatal(e)
-			}
-			p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
+			p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", "", ""))
 			next := p.next()
 			if !strings.Contains(next.body, tc.final) || strings.Contains(next.body, "function_call_output") != tc.reuse {
 				t.Fatal(next.body)
@@ -219,7 +212,7 @@ func TestOpenAILateYieldDoesNotFinishRequest(t *testing.T) {
 	if e := p.event(EventTurnEnd); e.Live != 1 {
 		t.Fatal(e)
 	}
-	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", "", ""))
 	p.final("a", "My calendar")
 	next := p.next()
 	if !strings.Contains(next.body, "Final spoken request") || strings.Contains(next.body, "yield") {
@@ -229,31 +222,42 @@ func TestOpenAILateYieldDoesNotFinishRequest(t *testing.T) {
 	p.event(EventTurnEnd)
 }
 
-func TestOpenAINewInputInterruptsResponses(t *testing.T) {
+func TestSpeechContinuesWorkAndTypingReplacesIt(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{LiveTranscription: true})
 	p.must(p.SendText(p.ctx, "first"))
 	old := p.next()
-	p.speechStart("new")
-	select {
-	case <-old.cancelled:
-	case <-p.ctx.Done():
-		t.Fatal("speech did not cancel previous request")
+	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"more"}`)
+	if e := p.event(EventSpeechStart); !e.Continues || e.Words != "first" {
+		t.Fatal(e)
 	}
 	p.transcription(liveAck)
-	p.must(p.Session.(LiveResponder).RespondLive(p.ctx, LiveRequest{ID: "new", Revision: 1, Text: "new speech"}))
-	req := p.next()
-	req.respond <- completedCall("old", "key", `{"combo":"Tab"}`)
+	respond := p.Session.(LiveResponder).RespondLive
+	if err := respond(p.ctx, LiveRequest{ID: "more", Revision: 1, Text: "first and more"}); err != ErrLiveBusy {
+		t.Fatal("new words displaced work in progress", err)
+	}
+	old.respond <- completedCall("old", "key", `{"combo":"Tab"}`)
 	call := p.event(EventToolCall)
 	p.event(EventTurnEnd)
-	p.must(p.SendText(p.ctx, "replacement task"))
 	select {
 	case <-call.Obsolete:
+		t.Fatal("speech made an earlier action obsolete")
 	default:
-		t.Fatal("queued proposal survived interruption")
 	}
-	p.must(p.SendToolResult(p.ctx, "old", "key", "late", false))
+	p.must(p.SendToolResult(p.ctx, "old", "key", "tabbed", true))
+	p.must(respond(p.ctx, LiveRequest{ID: "more", Revision: 2, Text: "first and more"}))
+	req := p.next()
+	if !strings.Contains(req.body, "tabbed") || !strings.Contains(req.body, "first and more") {
+		t.Fatal(req.body)
+	}
+	p.must(p.SendText(p.ctx, "replacement task"))
+	select {
+	case <-req.cancelled:
+	case <-p.ctx.Done():
+		t.Fatal("typed request did not replace the old one")
+	}
+	<-call.Obsolete
 	next := p.next()
-	if strings.Contains(next.body, "late") || strings.Contains(next.body, "new speech") || !strings.Contains(next.body, "replacement task") {
+	if !strings.Contains(next.body, `interrupted before it finished] \"first and more\"`) || !strings.Contains(next.body, "replacement task") {
 		t.Fatal(next.body)
 	}
 	next.respond <- emptyResponse
@@ -285,7 +289,7 @@ func TestOpenAIResponsesRejectsRedirect(t *testing.T) {
 	}))
 	defer server.Close()
 	c := newResponsesClient(server.URL, SessionConfig{APIKey: "not-real"})
-	if err := c.validate(t.Context(), DesktopTools("openai")); err == nil || !strings.Contains(err.Error(), "307") {
+	if err := c.validate(t.Context(), DesktopTools("openai", true)); err == nil || !strings.Contains(err.Error(), "307") {
 		t.Fatal(err)
 	}
 }
@@ -300,29 +304,25 @@ func TestOpenAIHistoryBounded(t *testing.T) {
 	}
 }
 
-func TestOpenAIReasoningFollowsActionRounds(t *testing.T) {
+func TestOpenAIThinkingNeverIncreases(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{})
 	p.must(p.SendText(p.ctx, "several steps"))
-	for i, effort := range []string{"low", "low", "low", "medium"} {
+	for i := range 8 {
 		r := p.next()
-		if !strings.Contains(r.body, `"effort":"`+effort+`"`) {
-			t.Fatalf("round %d should use %s", i, effort)
+		if !strings.Contains(r.body, `"effort":"low"`) {
+			t.Fatalf("round %d changed the thinking level", i)
 		}
-		id := fmt.Sprint(i)
+		id, result := fmt.Sprint(i), "ok"
+		if i%2 == 1 {
+			result = "ERROR: failed"
+		}
 		r.respond <- completedCall(id, "key", `{"combo":"Tab"}`)
 		p.event(EventToolCall)
 		p.event(EventTurnEnd)
-		p.must(p.SendToolResult(p.ctx, id, "key", "ok", true))
-		if i != 3 {
-			p.must(p.Session.(Continuer).Continue(p.ctx))
-		}
+		p.must(p.SendToolResult(p.ctx, id, "key", result, true))
+		p.must(p.Session.(Continuer).Continue(p.ctx))
 	}
-	p.must(p.SendText(p.ctx, "another task"))
-	r := p.next()
-	if !strings.Contains(r.body, `"effort":"low"`) {
-		t.Fatal("new task inherited old effort")
-	}
-	r.respond <- emptyResponse
+	p.next().respond <- emptyResponse
 	p.event(EventTurnEnd)
 }
 
@@ -333,7 +333,7 @@ func TestOpenAIEmptyFinalSpeechRequiresNoAction(t *testing.T) {
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"noise"}`)
 	p.event(EventSpeechEnd)
 	p.final("noise", "")
-	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "noise", ""))
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "noise", "", ""))
 	p.event(EventTurnEnd)
 	select {
 	case <-p.requests:
@@ -346,7 +346,7 @@ func TestOpenAIValidationSendsOnlySyntheticText(t *testing.T) {
 	p := newOpenAIPeer(t, SessionConfig{SystemPrompt: "private preferences"})
 	p.must(p.SendFrame(p.ctx, []byte("private desktop")))
 	done := make(chan error, 1)
-	go func() { done <- p.Session.(*openAISession).client.validate(p.ctx, DesktopTools("openai")) }()
+	go func() { done <- p.Session.(*openAISession).client.validate(p.ctx, DesktopTools("openai", true)) }()
 	r := p.next()
 	if strings.Contains(r.body, "private") || strings.Contains(r.body, "input_image") ||
 		!strings.Contains(r.body, `"tool_choice":"none"`) || !strings.Contains(r.body, `"name":"click_icon"`) {

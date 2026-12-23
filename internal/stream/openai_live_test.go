@@ -79,8 +79,8 @@ func TestOpenAILiveCumulativeTranscription(t *testing.T) {
 		t.Fatalf("unexpected speech boundary %+v", e)
 	}
 	final := p.Session.(SpeechFinalizer)
-	p.must(final.FinalizeSpeech(ctx, "stale", "wrong record"))
-	p.must(final.FinalizeSpeech(ctx, "first", "Opened Gmail; started draft"))
+	p.must(final.FinalizeSpeech(ctx, "stale", "wrong record", ""))
+	p.must(final.FinalizeSpeech(ctx, "first", "Opened Gmail; started draft", ""))
 	p.final("first", "Open Gmail")
 	r := p.next()
 	if !strings.Contains(r.body, "started draft") {
@@ -88,7 +88,7 @@ func TestOpenAILiveCumulativeTranscription(t *testing.T) {
 	}
 	r.respond <- emptyResponse
 	p.event(EventTurnEnd)
-	p.must(final.FinalizeSpeech(ctx, "first", "replay"))
+	p.must(final.FinalizeSpeech(ctx, "first", "replay", ""))
 	select {
 	case <-p.requests:
 		t.Fatal("repeated finalization")
@@ -132,7 +132,7 @@ func TestOpenAILiveVADPreRollAndExplicitHandoff(t *testing.T) {
 	p.event(EventSpeechEnd)
 	p.must(p.UpdateContext(p.ctx, "handoff"))
 	p.final("a", "Open Gmail")
-	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", ""))
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "a", "", ""))
 	r := p.next()
 	if !strings.Contains(r.body, "handoff") {
 		t.Fatal("missing updated instructions")
@@ -256,7 +256,7 @@ func TestOpenAILateVADDoesNotInterpretTruncatedAudio(t *testing.T) {
 	}
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"late"}`)
 	p.event(EventSpeechEnd)
-	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "late", ""))
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "late", "", ""))
 	p.final("late", "Full instruction")
 	p.next().respond <- emptyResponse
 	p.event(EventTurnEnd)
@@ -274,7 +274,7 @@ func TestOpenAILiveFailureStillUsesFullAudio(t *testing.T) {
 	p.read("input_audio_buffer.append")
 	p.send(`{"type":"input_audio_buffer.committed","item_id":"full"}`)
 	p.event(EventSpeechEnd)
-	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "full", ""))
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "full", "", ""))
 	select {
 	case <-p.requests:
 		t.Fatal("acted before final transcript")
@@ -307,7 +307,7 @@ func TestOpenAILiveSupersededSpeech(t *testing.T) {
 	p.send(`{"type":"input_audio_buffer.speech_started","item_id":"interruption"}`)
 	p.event(EventSpeechStart)
 	p.transcription("")
-	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "new", "stale record"))
+	p.must(p.Session.(SpeechFinalizer).FinalizeSpeech(p.ctx, "new", "stale record", ""))
 	p.must(p.UpdateContext(p.ctx, "interrupt"))
 	select {
 	case <-p.requests:

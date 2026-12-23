@@ -99,13 +99,14 @@ Scrolling aims at the middle of the active window unless the model picks another
 
 With OpenRouter, the model clicks positions it reads from the screenshot, without these checks.
 
-For the most precise browser control, run Chromium with a dedicated profile and `--remote-debugging-port=9222`. Omadive works without it.
+For the most precise browser control, run Chromium with a dedicated profile and `--remote-debugging-port=9222`. Omadive works without it. With OpenAI or Gemini, the model is only offered the tools for reading and controlling a page through DevTools while that port is open. OpenAI sessions notice within a few seconds when it opens or closes, Gemini sessions when they connect.
 
 ## What leaves your computer
 
 **With OpenAI**
 
 - Microphone audio, continuously while listening is on, for speech detection and transcription.
+- With each request: up to 24 earlier requests from the last 30 minutes, including anything overheard, with their actions and results. These are kept in memory only and cleared when the daemon stops.
 - During a request: the transcript, screenshots of the focused monitor, the focused window title, recent actions and their results.
 - A 384 × 224 close-up of a control when Omadive needs to check a click. This happens for unlabeled icons, for risky labels it can't read, and when a control looks different once the pointer is over it.
 
@@ -121,6 +122,15 @@ For the most precise browser control, run Chromium with a dedicated profile and 
 The full-resolution images used for text recognition are processed on your computer. Continuous listening and repeated decisions add to your API bill.
 
 Pausing stops sharing, but the daemon keeps its local microphone stream open. Use `omadive quit` to release it. To start paused every time, set `always_live = false` for OpenAI or `always_on = false` for OpenRouter.
+
+## What is kept on your computer
+
+What you say is written to a local log, word for word, so a slow or missed request can be traced. While listening is on, that includes anything overheard. Typed requests are logged too, along with the decisions made for them. Screenshots, audio and API keys are not.
+
+- A checkout logs to `~/.local/state/omadive/omadive.log`, readable only by you. Delete the file while Omadive is stopped to clear it. It is never trimmed automatically.
+- The packaged service logs to the systemd journal, which administrators can also read. The journal follows your system's retention settings. `sudo journalctl --rotate --vacuum-time=1s` clears it, for every program on the computer.
+
+The memory of earlier requests described above is separate. It is never written to disk.
 
 ## Settings
 
@@ -147,17 +157,34 @@ pill_position = "bottom-center"
 
 ## Diagnosing a task
 
-Run `omadive watch` for local status, transcripts, actions and replies. This stream may contain private text. Check `journalctl --user -u omadive` for the packaged service or `~/.local/state/omadive/omadive.log` for a checkout started outside systemd. The timing log for direct sessions includes these fields.
+Run `omadive watch` for local status, transcripts, actions and replies. This stream may contain private text. Check `journalctl --user -u omadive` for the packaged service or `~/.local/state/omadive/omadive.log` for a checkout started outside systemd. The log also holds everything Omadive heard you say, see [what is kept on your computer](#what-is-kept-on-your-computer).
+
+Direct sessions write one line per event:
+
+| Line | What it records |
+|---|---|
+| `listening` | A session is connected. `microphone=false` is a typed request while paused. `devtools` says whether Chromium's debug port was open. |
+| `heard` | The final transcript in `text`. `continues=true` means it added to a request that was still unfinished. |
+| `decision` | One model decision, including those that were cancelled. |
+| `tool` | One action. |
+| `stopped` | Why a session ended: `finished`, `user` (stop key, pause or a typed stop), `spoken-stop`, `mouse`, `typed` (a new typed request), `restarted`, `idle`, `shutdown`, `capture`, `audio-stalled` or `connection`. |
+
+These are the fields worth knowing.
 
 | Field | How to read it |
 |---|---|
 | `tool` and `op` | The original tool and the action Omadive selected. An Omarchy browser launch can become `open_url`. |
 | `args` | A summary such as `tab-switch`, a text length, or a fingerprint for a destination or label. Fingerprints change on daemon restart. |
 | `early=true` | The model requested this action from a partial transcript. It can finish executing after speech ends. |
-| `revision`, `transport`, `decision` | Live revision (zero for typed or final work), WebSocket, HTTP, fallback or prepared proposal, and decision duration. A prepared proposal can overlap execution. |
+| `outcome` and `reason` | Whether a decision `completed`, was `cancelled` or `failed`, and why. |
+| `words` and `calls` | The end of what you had said when the decision was made, and the tools it called. |
+| `elapsed` and `first` | How long the decision took, and how long until its first call or typed text. |
+| `revision` and `transport` | Live revision (zero for typed or final work), and WebSocket, HTTP, fallback or prepared proposal. A prepared proposal can overlap execution. |
 | `depth`, `steered`, `tier` | Responses chain depth, whether OpenAI accepted an update during inference, and the actual service tier when reported. Acceptance can queue an update until the tool returns. |
+| `transport=skipped` | An action during speech completed the request, so no final decision was needed. |
 | `planning` | Whether a concurrent proposal was used, canceled, or missed the next decision. |
 | `speech-to-action` and `during-speech` | Time from speech detection to starting an action and whether execution began before the speech-end event. |
+| `after-speech` | Time from the speech-end event to starting an action. |
 | `method` | For clicks: DevTools (`cdp`), accessibility (`atspi`), text recognition (`ocr`), the model's estimate for an unreadable label (`point`, or `point-check` with a close-up) or an unlabeled control (`icon`). For scrolling: whether the screen `moved` or stayed `unmoved`. |
 | `failure` | A failure category such as `target-not-found`, `browser-focus` or `dependency-failed`. |
 | `duplicate=true` | Omadive recognized an earlier action and skipped repeating it. |

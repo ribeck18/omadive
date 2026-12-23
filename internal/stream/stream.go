@@ -15,11 +15,17 @@ type SessionConfig struct {
 	Model             string
 	SystemPrompt      string
 	Tools             []ToolDecl
-	VoiceReply        bool   // Gemini playback only
-	Thinking          string // Gemini only: "minimal" (default) or "low"
-	ResumeHandle      string // most recent resumable handle, if supported
-	LiveTranscription bool   // deliver provisional speech while audio is still arriving
-	OpenAIFastMode    bool   // opt in to higher-priced Responses processing
+	VoiceReply        bool    // Gemini playback only
+	Thinking          string  // Gemini only: "minimal" (default) or "low"
+	ResumeHandle      string  // most recent resumable handle, if supported
+	LiveTranscription bool    // deliver provisional speech while audio is still arriving
+	OpenAIFastMode    bool    // opt in to higher-priced Responses processing
+	Memory            *Memory // earlier requests, shared by successive OpenAI sessions
+
+	// Diagnostics. Both may run on any goroutine and with session locks
+	// held, so they must return promptly and never call the session.
+	OnDecision func(DecisionTiming) // every decision that ended, including cancelled ones
+	OnHeard    func(Heard)          // every final transcript, even of an interrupted request
 }
 
 // ToolDecl describes a function whose arguments follow a JSON object schema.
@@ -56,6 +62,11 @@ type Event struct {
 	LiveText     string          // wording used by an automatic steering continuation
 	Args         json.RawMessage // complete arguments for one call
 	MoreInBatch  bool            // more tool calls follow in the same provider response
+	Typing       *TextStream     // type call whose text is still being written. Args are empty
+	Continues    bool            // EventSpeechStart: the user resumed an unfinished request
+	Words        string          // speech events: the whole request so far, across pauses
+	Asked        string          // wording this call answers, for decisions outside live speech
+	Stale        bool            // newer words arrived, so this call cannot end the request
 	IDs          []string        // cancelled calls, empty cancels all pending calls
 	Text         string          // transcript or reply text delta
 	Final        bool            // Text contains the complete transcript
@@ -72,6 +83,22 @@ type DecisionTiming struct {
 	Elapsed     time.Duration
 	Depth       int
 	Steered     bool
+	Dropped     string // why a decision made during speech was not used
+
+	// Set for OnDecision only.
+	Revision uint64        // zero for final or typed work
+	Words    string        // what the user had said when it was made
+	Outcome  string        // "completed", "cancelled" or "failed"
+	Reason   string        // why it was cancelled or failed
+	Calls    []string      // names of the tools it called
+	First    time.Duration // until the first call or typed text, zero if none
+}
+
+// Heard is one final transcript.
+type Heard struct {
+	ID, Text  string
+	Continues bool // it extended a request that was still unfinished
+	Typed     bool // entered in the command bar
 }
 
 type Provider interface {
@@ -90,6 +117,11 @@ type Session interface {
 	UpdateContext(ctx context.Context, systemPrompt string) error
 	Events() <-chan Event
 	Close() error
+}
+
+// ToolUpdater can change the offered tools without reconnecting.
+type ToolUpdater interface {
+	UpdateTools(ctx context.Context, tools []ToolDecl) error
 }
 
 // Continuer is implemented by providers that need an explicit response
@@ -133,9 +165,11 @@ type LiveResponder interface {
 }
 
 // SpeechFinalizer continues the same task with the final instruction
-// once all preceding tool outputs have been delivered.
+// once all preceding tool outputs have been delivered. A nonempty done is the
+// wording for which a live action already completed the whole request. If the
+// final words match, no further decision is needed.
 type SpeechFinalizer interface {
-	FinalizeSpeech(ctx context.Context, id, progress string) error
+	FinalizeSpeech(ctx context.Context, id, progress, done string) error
 }
 
 func NewProvider(name string) (Provider, error) {

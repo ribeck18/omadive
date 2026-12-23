@@ -63,3 +63,13 @@ OMADIVE_OPENAI_INBOX=typed go test -count=1 -v -run '^TestOpenAIInbox$' ./tools/
 The original recording asks for Gmail, a new email to John Doe, the subject “Hello World”, a Python script and finally a send. The `browser` recording starts with “Open a new browser and go to my email” and continues with a draft request. The model receives a synthetic webmail preference and competing browser and email app shortcuts. Browser mode must open a new window and navigate in it. The harness simulates browser launches and address-bar navigation to `mail.google.com`. A fallback through `xdg-open` after opening the new window fails the test. Only a single left click on Compose can reach the page. The test ends as soon as it sees the trusted click and visible draft. It limits actions and live responses and has a 15-second timeout. The typed trial starts with the inbox visible and requests just the Compose click. No real microphone, personal shortcuts, physical input devices, mail accounts or desktop frames enter the experiment.
 
 The voice clock starts at the first of 150 ms of leading silence. Both voice modes start with the final transcription socket connected and use server speech detection. Both must produce live transcript updates, a trusted Compose click and a visible draft **before playback ends**. This measures speech and click timing including network delays. Gmail's actual page load time and physical Hyprland input remain outside this test.
+
+## Optional live OpenAI story trial
+
+`TestOpenAIStory` is also **billable** and opt-in. The [recording](testdata/story.opus), AI-generated with OpenAI's Marin voice, asks for a new document, pauses, describes a 500-word story, pauses again and adds to it while the story is being written.
+
+```sh
+OMADIVE_OPENAI_STORY=1 go test -count=1 -v -run '^TestOpenAIStory$' ./tools/waylandbench
+```
+
+The document must open before the story has been described. The story must have at least 350 words and must keep growing while the voice is talking. No decision may be cancelled once it has acted. The test allows a few editing keys, no commands, at most 12 actions per request, and stops after 25 decisions or 60 seconds.

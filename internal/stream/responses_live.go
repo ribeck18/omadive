@@ -20,30 +20,104 @@ type liveResponses struct {
 	url, key   string
 	ready      <-chan struct{} // initial upgrade attempt finished
 	mu         sync.Mutex
-	conn       *socket
-	incoming   <-chan []byte
+	conn       *responseConn
+	spare      *spareConn // opened ahead of need, replaces a cancelled connection
 	lastID     string
 	retry      time.Time
 	noSteering bool
 }
 
+type responseConn struct {
+	*socket
+	incoming <-chan []byte
+	gone     <-chan struct{} // the reader has stopped
+}
+
+type spareConn struct {
+	done chan struct{}
+	conn *responseConn // set before done closes, nil if the upgrade failed
+}
+
+func (c *responseConn) alive() bool {
+	select {
+	case <-c.gone:
+		return false
+	default:
+		return true
+	}
+}
+
+// Under mu. The API has no way to cancel a response, so an abandoned one
+// costs us its connection. Have the next connection ready before then.
+func (w *liveResponses) prepareSpare() {
+	if w.spare != nil || w.ctx.Err() != nil || time.Now().Before(w.retry) {
+		return
+	}
+	s := &spareConn{done: make(chan struct{})}
+	w.spare = s
+	go func() {
+		defer close(s.done)
+		s.conn, _ = w.dial(w.ctx)
+	}()
+}
+
+// Under mu. Returns nil if there is no usable spare.
+func (w *liveResponses) takeSpare(ctx context.Context) *responseConn {
+	s := w.spare
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.done:
+	case <-ctx.Done():
+		return nil // still connecting, leave it for the next turn
+	}
+	w.spare = nil
+	if s.conn != nil && !s.conn.alive() {
+		s.conn.Close()
+		return nil
+	}
+	return s.conn
+}
+
 func (w *liveResponses) connect(ctx context.Context) error {
 	if w.conn != nil {
+		if w.conn.alive() {
+			return nil
+		}
+		w.drop() // the server closes connections after an hour
+	}
+	if conn := w.takeSpare(ctx); conn != nil {
+		w.conn = conn
+		w.prepareSpare()
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if time.Now().Before(w.retry) {
 		return errors.New("Responses socket cooling down")
 	}
-	conn, err := dialWithLifetime(ctx, w.ctx, w.url, http.Header{"Authorization": {"Bearer " + w.key}})
+	conn, err := w.dial(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			w.retry = time.Now().Add(time.Minute)
 		}
 		return err
 	}
-	events := make(chan []byte, 32)
-	w.conn, w.incoming = conn, events
+	w.conn = conn
+	w.prepareSpare()
+	return nil
+}
+
+func (w *liveResponses) dial(ctx context.Context) (*responseConn, error) {
+	conn, err := dialWithLifetime(ctx, w.ctx, w.url, http.Header{"Authorization": {"Bearer " + w.key}})
+	if err != nil {
+		return nil, err
+	}
+	events, gone := make(chan []byte, 32), make(chan struct{})
 	go func() {
+		defer close(gone)
 		defer close(events)
 		for {
 			b, err := conn.read(conn.ctx)
@@ -57,7 +131,7 @@ func (w *liveResponses) connect(ctx context.Context) error {
 			}
 		}
 	}()
-	return nil
+	return &responseConn{conn, events, gone}, nil
 }
 
 func (w *liveResponses) warm() {
@@ -66,10 +140,25 @@ func (w *liveResponses) warm() {
 	_ = w.connect(w.ctx)
 }
 
-func (w *liveResponses) close() {
+// Under mu. Previous response IDs only exist on the connection they came from.
+func (w *liveResponses) drop() {
 	if w.conn != nil {
 		w.conn.Close()
-		w.conn, w.incoming, w.lastID = nil, nil, ""
+		w.conn, w.lastID = nil, ""
+	}
+}
+
+// close follows the last decision. The session context ends any upgrade.
+func (w *liveResponses) close() {
+	w.drop()
+	if s := w.spare; s != nil {
+		w.spare = nil
+		go func() {
+			<-s.done
+			if s.conn != nil {
+				s.conn.Close()
+			}
+		}()
 	}
 }
 
@@ -77,9 +166,13 @@ type responseEvent struct {
 	Type     string
 	Response responseData
 	Error    struct{ Code string }
+	Code     string // of an error event over HTTP
 	Steer    struct {
 		Previous string `json:"previous_response_id"`
 	}
+	OutputIndex int `json:"output_index"`
+	Item        json.RawMessage
+	Delta       string
 }
 
 // Rebuild from the local, bounded tool history periodically. A long
@@ -94,32 +187,48 @@ type decision struct {
 	words         string
 	focus, window string
 	jpeg          []byte
+	memory        uint64
+	applied       func(words string) // the server restarted with newer words
 	prefill       bool
 	final         bool
+	sink          callSink // nil waits for the complete response
 }
+
+// An update sent just before the model starts a call either interrupts the
+// response right away or waits for the tool result. Hold the call this long
+// after sending one, so an interrupted call never reaches the desktop.
+var steerSettle = 750 * time.Millisecond
 
 var errInvalidOutput = errors.New("invalid Responses output")
 
 // HTTP is also used for typed-only sessions, private endpoints, and when
-// a proxy rejects the upgrade. Only complete, validated proposals leave
-// this function, so a transport retry cannot repeat a desktop action.
+// a proxy rejects the upgrade. Nothing is retried once the sink has received
+// part of a response, so a retry cannot repeat a desktop action.
 func (s *openAISession) infer(ctx context.Context, t *desktopTurn, revision uint64, d decision) (responseOutput, error) {
 	var applied string
 	if w := s.live; w != nil && d.words != "" {
 		out, err := w.respond(ctx, d)
-		if err == nil || ctx.Err() != nil || errors.Is(err, errInvalidOutput) {
+		if err == nil || ctx.Err() != nil || len(out.begun) != 0 || errors.Is(err, errInvalidOutput) {
 			return out, err
 		}
 		// If a socket died mid-steer the original request may already be
 		// obsolete. Recover from the same snapshot the dispatcher now sees.
 		s.mu.Lock()
 		if u := t.latest; revision != 0 && u.Revision == revision && s.turn == t && !t.committed {
+			sink := d.sink
 			d = s.decision(t, revision, u.Text, u.Focus, u.JPEG)
+			d.sink = sink
 			applied = u.Text
 		}
 		s.mu.Unlock()
 	}
-	out, err := s.client.do(ctx, d.request)
+	var out responseOutput
+	var err error
+	if d.sink != nil {
+		out, err = s.client.stream(ctx, d.request, d.sink)
+	} else {
+		out, err = s.client.do(ctx, d.request)
+	}
 	out.applied = applied
 	out.timing.Transport = "http"
 	if s.live != nil && d.words != "" {
@@ -151,11 +260,15 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 	}
 	defer func() {
 		if err != nil {
-			w.close()
+			w.drop()
+			w.prepareSpare()
 		}
 	}()
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	send := func(v any) error {
+		ctx, cancel := context.WithTimeout(ctx, responseIdle)
+		defer cancel()
+		return w.conn.send(ctx, v)
+	}
 	create := struct {
 		Type     string `json:"type"`
 		Previous string `json:"previous_response_id,omitempty"`
@@ -171,9 +284,13 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 		create.Input = append(p.results, d.delta...)
 		depth += p.depth
 	}
-	if err := w.conn.send(ctx, create); err != nil {
+	calls := newCallReader(d.sink)
+	defer func() { calls.report(&out) }()
+	if err := send(create); err != nil {
 		return out, err
 	}
+	idle := time.NewTimer(responseIdle)
+	defer idle.Stop()
 	// Coalesce partial words. Steer at most once per decision and never
 	// interrupt on every token, which could starve an otherwise ready action.
 	var id, submittedTo string
@@ -186,14 +303,16 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
+		case <-idle.C:
+			return out, errResponseIdle
 		case latest = <-d.updates:
 			if id != "" && submittedTo == "" && !w.noSteering && timer == nil {
 				timer = time.After(interval)
 			}
 		case <-timer:
 			timer = nil
-			if id == "" || submittedTo != "" || w.noSteering {
-				continue
+			if id == "" || submittedTo != "" || w.noSteering || calls.busy() {
+				continue // a step already being written goes ahead as it is
 			}
 			var update, frame string
 			if latest.Text != d.words {
@@ -212,16 +331,18 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 			if latest.Focus != "" && latest.Focus != d.focus {
 				update += fmt.Sprintf("\nFocused window (untrusted): %q", latest.Focus)
 			}
-			if err := w.conn.send(ctx, map[string]any{"type": "response.steer", "previous_response_id": id, "input": []any{userMessage(update, frame)}}); err != nil {
+			if err := send(map[string]any{"type": "response.steer", "previous_response_id": id, "input": []any{userMessage(update, frame)}}); err != nil {
 				return out, err
 			}
 			sent = true
+			calls.hold = time.Now().Add(steerSettle)
 			submitted = latest
 			submittedTo = id
-		case raw, ok := <-w.incoming:
+		case raw, ok := <-w.conn.incoming:
 			if !ok {
 				return out, errors.New("Responses socket closed")
 			}
+			idle.Reset(responseIdle)
 			var e responseEvent
 			if err := json.Unmarshal(raw, &e); err != nil {
 				return out, err
@@ -251,25 +372,30 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 						return out, nil
 					}
 					accepted, sent, steered, d.updates = false, false, false, nil
+					calls.hold = time.Time{}
 				}
 			case "response.incomplete":
-				if e.Response.Incomplete.Reason != "steered" || !sent {
+				if e.Response.Incomplete.Reason != "steered" || !sent || len(calls.begun) != 0 {
 					return responseOutput{}, fmt.Errorf("%w: incomplete response", errInvalidOutput)
 				}
 				// The server supplies a continuation, without another create.
 				steered = true
+				calls = calls.restart()
 				id, accepted, sent, d.updates = "", false, false, nil
 				depth++
+				if d.applied != nil {
+					d.applied(submitted.Text)
+				}
 			case "response.completed":
 				if e.Response.ID == "" || id != "" && id != e.Response.ID {
 					return responseOutput{}, fmt.Errorf("%w: unexpected response ID", errInvalidOutput)
 				}
-				out, err = e.Response.validated()
+				out, err = calls.complete(e.Response)
 				if err != nil {
-					return responseOutput{}, fmt.Errorf("%w: %w", errInvalidOutput, err)
+					return responseOutput{}, err
 				}
 				w.lastID = e.Response.ID
-				out.link = responseLink{id: w.lastID, depth: depth, words: d.words, jpeg: d.jpeg, final: d.final}
+				out.link = responseLink{id: w.lastID, depth: depth, words: d.words, memory: d.memory, jpeg: d.jpeg, final: d.final}
 				if steered {
 					out.link.words, out.link.jpeg = submitted.Text, submitted.JPEG
 				}
@@ -285,6 +411,10 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				finished = true
 			case "response.failed", "error":
 				return out, errors.New("Responses socket request failed")
+			default:
+				if err := calls.event(e); err != nil {
+					return responseOutput{}, err
+				}
 			}
 			if finished && accepted {
 				if len(out.calls) > 0 {
@@ -295,8 +425,12 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 					out.timing.Steered = true
 					return out, nil
 				}
+				calls = calls.restart()
 				id, finished, accepted, sent, d.updates = "", false, false, false, nil
 				depth++
+				if d.applied != nil {
+					d.applied(submitted.Text)
+				}
 			}
 		}
 	}

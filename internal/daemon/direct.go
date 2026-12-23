@@ -24,6 +24,7 @@ type directController struct {
 	ctx        context.Context
 	key, model string
 	provider   stream.Provider
+	memory     *stream.Memory // survives stops, pauses and reconnects
 	newScreen  func(context.CancelCauseFunc) screen.Stream
 
 	mu      sync.Mutex
@@ -31,6 +32,9 @@ type directController struct {
 	prompt  string
 	always  bool
 	current *directRun
+
+	devTools bool                       // Chromium has its debug port open
+	render   func(devTools bool) string // the prompt from its latest inputs, nil until known
 }
 
 type microphone interface {
@@ -42,6 +46,7 @@ func newDirectController(ctx context.Context, d *Daemon) *directController {
 	p, _ := stream.NewProvider(cfg.Provider) // validated by config.Load
 	return &directController{
 		ctx: ctx, d: d, key: cfg.ResolveProviderKey(), model: cfg.ProviderModel(), provider: p, always: cfg.AlwaysLive,
+		memory: stream.NewMemory(),
 		newScreen: func(cancel context.CancelCauseFunc) screen.Stream {
 			return screen.NewStream(screen.StreamOptions{
 				Options: d.shotOpts, FocusedMonitor: d.hypr.FocusedMonitor,
@@ -64,13 +69,30 @@ func (d *Daemon) setPrompts(cheats string) {
 		d.mu.Lock()
 		preferences := d.cfg.DesktopContext
 		d.mu.Unlock()
-		c.update(stream.DesktopPrompt(cheats, catalog, preferences))
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.render = func(devTools bool) string {
+			return stream.DesktopPrompt(cheats, catalog, preferences, devTools)
+		}
+		c.rebuildPrompt()
+	}
+}
+
+// Under mu.
+func (c *directController) rebuildPrompt() {
+	if c.render != nil {
+		c.setPrompt(c.render(c.devTools))
 	}
 }
 
 func (c *directController) update(prompt string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.setPrompt(prompt)
+}
+
+// Under mu.
+func (c *directController) setPrompt(prompt string) {
 	c.prompt = prompt
 	if r := c.current; r != nil {
 		select {
@@ -109,7 +131,7 @@ func (c *directController) live(enabled *bool) ipc.Reply {
 	}
 	if !on {
 		c.always = false
-		c.stop()
+		c.stop(errStopped)
 		c.idle()
 	} else if !c.always || c.current == nil {
 		c.always = true
@@ -131,9 +153,9 @@ func (c *directController) idle() {
 	})
 }
 
-func (c *directController) stop() {
+func (c *directController) stop(cause error) {
 	if r := c.current; r != nil {
-		r.cancel(nil)
+		r.cancel(cause)
 		if c.mic != nil {
 			c.mic.AudioTap(nil)
 		}
@@ -143,7 +165,7 @@ func (c *directController) stop() {
 func (c *directController) shutdown() {
 	c.mu.Lock()
 	c.always = false
-	c.stop()
+	c.stop(errShutdown)
 	r := c.current
 	c.mu.Unlock()
 	if r != nil {
@@ -166,7 +188,7 @@ func (c *directController) begin(text string) ipc.Reply {
 	}
 	if agent.IsStop(text) {
 		c.always = false
-		c.stop()
+		c.stop(errStopped)
 		c.idle()
 		return ipc.Reply{OK: true}
 	}
@@ -180,7 +202,12 @@ func (c *directController) begin(text string) ipc.Reply {
 	}
 
 	prev := c.current
+	why := errListen
 	if text != "" {
+		why = errTyped
+		if d.cfg.Provider != "openai" {
+			log.Print(heardLine(d.cfg.Provider, stream.Heard{Text: text, Typed: true}))
+		}
 		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
 		if prev != nil && prev.continuous && prev.ready && len(prev.text) == 0 && prev.ctx.Err() == nil && d.snapshot().StreamConnected {
 			prev.ready = false
@@ -189,7 +216,7 @@ func (c *directController) begin(text string) ipc.Reply {
 			return ipc.Reply{OK: true}
 		}
 	}
-	c.stop()
+	c.stop(why)
 	ctx, cancel := context.WithCancelCause(c.ctx)
 	r := &directRun{
 		directController: c, ctx: ctx, cancel: cancel, finished: make(chan struct{}),
@@ -261,6 +288,10 @@ func (r *directRun) run(prev *directRun) {
 	if cause := context.Cause(r.ctx); cause != nil {
 		err = cause
 	}
+	if errors.Is(err, context.Canceled) && r.directController.ctx.Err() != nil {
+		err = errShutdown // the daemon's context can end before shutdown runs
+	}
+	logStopped(r.d.cfg.Provider, err)
 	r.cancel(nil)
 	if r.current != r {
 		return
@@ -305,7 +336,7 @@ func (r *directRun) meter(ctx context.Context) {
 				return
 			}
 			if !r.continuous && now.Sub(r.lastActivity) >= 30*time.Second {
-				r.cancel(nil)
+				r.cancel(errIdle)
 			} else {
 				r.d.setState("", func(s *ipc.Status) { s.StreamFPS = fps })
 			}
@@ -359,6 +390,9 @@ func (r *directRun) serve() error {
 			wait = 0
 		}
 		attempts++
+		if !rotated {
+			logStopped(r.d.cfg.Provider, err)
+		}
 		log.Printf("stream reconnect in %s: %v", wait, err)
 		if !rotated {
 			r.d.setState("error", func(s *ipc.Status) { s.Error = "Reconnecting: " + friendly(err) })
@@ -384,15 +418,26 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	defer capture.Close()
 	r.mu.Lock()
 	r.screen = capture
-	prompt := r.prompt
 	r.mu.Unlock()
 
 	cfg := &r.d.cfg
+	devTools := r.d.devToolsUp(ctx)
+	r.setDevTools(devTools)
+	r.mu.Lock()
+	prompt := r.prompt
+	select {
+	case <-r.updates: // already part of this prompt
+	default:
+	}
+	r.mu.Unlock()
 	s, err := r.provider.Connect(ctx, stream.SessionConfig{
-		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.DesktopTools(cfg.Provider),
+		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.DesktopTools(cfg.Provider, devTools),
 		ResumeHandle:      *resume,
 		LiveTranscription: cfg.Provider == "openai" && r.continuous,
 		OpenAIFastMode:    cfg.Provider == "openai" && cfg.OpenAIFastMode,
+		Memory:            r.memory,
+		OnDecision:        logDecision(cfg.Provider),
+		OnHeard:           logHeard(cfg.Provider),
 	})
 	if err != nil {
 		// A rejected handle must not strand an always-live listener.
@@ -405,6 +450,8 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	defer s.Close()
 	r.connected(true)
 	defer r.connected(false)
+	log.Printf("stream %s listening microphone=%t devtools=%t", cfg.Provider, r.continuous, devTools)
+	go r.watchDevTools(ctx, s, devTools)
 
 	// Only watch the pointer while a task owns the desktop. Moving the
 	// mouse during idle listening should never disconnect a warm session.
@@ -436,6 +483,14 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	}
 	defer disarm()
 	var transcript, captionID string
+	// OpenAI sessions report every final transcript themselves. Gemini only
+	// streams pieces of text, so log what they add up to.
+	heard := func() {
+		if cfg.Provider != "openai" && transcript != "" {
+			log.Print(heardLine(cfg.Provider, stream.Heard{ID: captionID, Text: transcript}))
+		}
+		transcript = ""
+	}
 	loop := &r.loop
 	if *resume == "" {
 		loop.ResumeActive = false
@@ -470,10 +525,14 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			if len(e.IDs) > 0 {
 				return
 			}
-			disarm()
-			r.d.settleDrive()
-			r.d.setState("idle", nil)
-			transcript = ""
+			if !e.Continues {
+				// Work that goes on after a pause must stay under the
+				// user's control, so keep watching the pointer for it.
+				disarm()
+				r.d.settleDrive()
+				r.d.setState("idle", nil)
+			}
+			heard()
 			if e.Kind == stream.EventSpeechStart {
 				r.mu.Lock()
 				r.speaking, r.ready = true, false
@@ -505,15 +564,11 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			r.d.server.Publish(ipc.Event{Type: "transcript", Text: transcript, Final: e.Final})
 			r.d.setState("", func(st *ipc.Status) { st.Transcript = transcript })
 			if e.Final {
-				transcript = ""
+				heard()
 			}
 		case stream.EventTurnEnd:
-			if m := e.Decision; m.Transport != "" {
-				log.Printf("stream %s revision=%d transport=%s decision=%s depth=%d steered=%t tier=%s planning=%s",
-					cfg.Provider, e.Live, m.Transport, m.Elapsed.Round(time.Millisecond), m.Depth, m.Steered, m.ServiceTier, m.Planning)
-			}
 			if e.Live == 0 {
-				transcript = ""
+				heard()
 			}
 		}
 	}
@@ -554,12 +609,16 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		var speech string
 		if t.SpeechToAction > 0 {
 			speech = fmt.Sprintf(" speech-to-action=%s during-speech=%t", t.SpeechToAction.Round(time.Millisecond), t.DuringSpeech)
+			if t.AfterSpeech > 0 {
+				speech += fmt.Sprintf(" after-speech=%s", t.AfterSpeech.Round(time.Millisecond))
+			}
 		}
 		log.Printf("stream %s tool=%q op=%s args=%q capture-to-send=%s frame-to-call=%s exec=%s success=%t early=%t method=%s failure=%s duplicate=%t%s",
 			cfg.Provider, t.Name, t.Operation, t.Arguments, capture.Round(time.Millisecond), inference.Round(time.Millisecond),
 			t.Executed.Sub(t.Received).Round(time.Microsecond), t.Err == nil, t.Early, t.Targeting, t.Failure, t.Replayed, speech)
 	}
 	err = loop.Run(ctx)
+	heard()
 	if completed.Load() {
 		return false, nil
 	}

@@ -59,7 +59,7 @@ func TestSystemPromptIncludesLiveConfiguration(t *testing.T) {
 func TestOpenAIDesktopClickSchema(t *testing.T) {
 	for _, p := range []string{"openai", "gemini", "openai"} {
 		set := map[string]ToolDecl{}
-		for _, d := range DesktopTools(p) {
+		for _, d := range DesktopTools(p, true) {
 			set[d.Name] = d
 		}
 		_, icons := set["click_icon"]
@@ -85,5 +85,40 @@ func TestOpenAIDesktopClickSchema(t *testing.T) {
 		} else if icons || props["label"] != nil || props["x"] == nil {
 			t.Fatal(props)
 		}
+	}
+}
+
+func TestToolsWithoutDevTools(t *testing.T) {
+	for _, p := range []string{"openai", "gemini"} {
+		// Building one set must not change the other.
+		full, _ := json.Marshal(DesktopTools(p, true))
+		tools := DesktopTools(p, false)
+		if again, _ := json.Marshal(DesktopTools(p, true)); string(again) != string(full) {
+			t.Fatal("tool declarations share state")
+		}
+		i := slices.IndexFunc(tools, func(d ToolDecl) bool { return d.Name == "browser" })
+		props := tools[i].Parameters["properties"].(map[string]any)
+		if ops := props["op"].(map[string]any)["enum"].([]string); !slices.Equal(ops, []string{"navigate", "new_window"}) {
+			t.Fatal(ops)
+		}
+		for _, field := range []string{"element", "text", "submit", "js"} {
+			if props[field] != nil {
+				t.Errorf("%s still offers browser argument %q", p, field)
+			}
+		}
+		if props["url"] == nil || (props["last"] != nil) != (p == "openai") {
+			t.Error(props)
+		}
+		rest, _ := json.Marshal(tools)
+		for _, text := range []string{string(rest), DesktopPrompt("binds", "catalog", "prefs", false)} {
+			for _, word := range []string{"devtools", "cdp", "elements", "element number", "eval"} {
+				if strings.Contains(strings.ToLower(text), word) {
+					t.Errorf("%s mentions %q without DevTools", p, word)
+				}
+			}
+		}
+	}
+	if s := DesktopPrompt("", "", "", true); !strings.Contains(s, "browser elements") || !strings.Contains(s, "If DevTools is unavailable") {
+		t.Error("DevTools guidance missing")
 	}
 }
