@@ -1749,7 +1749,17 @@ func (r *streamRun) respond(ctx context.Context) error {
 				}
 			}
 			if fast {
-				if err := r.Session.SendToolResult(ctx, j.timing.ID, j.timing.Name, j.result, true); err != nil {
+				if closer, ok := r.Session.(stream.RequestCloser); ok && j.complete && j.closing() && j.canFinish() {
+					closed, err := closer.CloseRequest(ctx, j.timing.ID, j.timing.Name, j.result)
+					if err != nil {
+						return err
+					}
+					if !closed {
+						// The user has just said more, dispatch will hear it next.
+						j.stale = true
+						j.request.completed.CompareAndSwap(j.part+1, 0)
+					}
+				} else if err := r.Session.SendToolResult(ctx, j.timing.ID, j.timing.Name, j.result, true); err != nil {
 					return err
 				}
 				if j.complete && j.closing() && j.canFinish() {

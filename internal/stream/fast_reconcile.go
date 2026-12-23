@@ -2,6 +2,7 @@ package stream
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -43,6 +44,26 @@ func (t *desktopTurn) recordWork(b *fastBatch) []fastActionRecord {
 func (t *desktopTurn) settledFor(words string) bool {
 	return fastWordsMatch(t.settled, words) ||
 		fastWordsMatch(t.done, words) && (t.work.asked == "" || t.work.covers(words))
+}
+
+// wentOn reports whether the user has said more than these words, or may be
+// about to because the final transcript is still missing.
+func (t *desktopTurn) wentOn(asked string) bool {
+	return !t.isTranscribed() || !fastWordsMatch(asked, t.said(t.heard))
+}
+
+// CloseRequest implements RequestCloser. The session hears the user before the
+// executor does, so only this decides whether a call can still be the last one.
+func (s *openAISession) CloseRequest(ctx context.Context, id, name, result string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	closed := true
+	if t := s.turn; t != nil && t.pending[id] && t.fastBatch != nil && !isExecutorStopError(result) {
+		if closed = !t.wentOn(t.fastBatch.asked); !closed {
+			t.fastBatch.sentStale = true
+		}
+	}
+	return closed, s.acknowledgeFast(ctx, id, name, result)
 }
 
 // requestText returns the request as it goes before the actions taken so far,

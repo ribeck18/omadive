@@ -185,6 +185,14 @@ type SpeechFinalizer interface {
 	FinalizeSpeech(ctx context.Context, id, progress, done string) error
 }
 
+// RequestCloser is implemented by sessions that can hear the user go on before
+// the executor has seen that event. CloseRequest delivers the result of a call
+// that would end the request, and reports whether it does. If not, the session
+// continues with the newer words, and the request stays open.
+type RequestCloser interface {
+	CloseRequest(ctx context.Context, callID, name, result string) (closed bool, err error)
+}
+
 func NewProvider(name string) (Provider, error) {
 	switch name {
 	case "gemini":

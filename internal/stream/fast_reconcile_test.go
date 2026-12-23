@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -491,4 +492,169 @@ func TestFormatFastActionKeepsTypedText(t *testing.T) {
 	if len(got) > maxFastActionRunes+100 || !strings.HasPrefix(got, "type aaa") || !strings.HasSuffix(got, "aEND") || !strings.Contains(got, "[3 characters left out]") {
 		t.Errorf("clipped to %d bytes ending in %q", len(got), got[len(got)-10:])
 	}
+}
+
+// midway starts a decision on final words that has typed something, and
+// returns a function that sends a further line of the same response.
+func (r *fastRig) midway() (typing Event, line func(string) Event, end func()) {
+	r.Helper()
+	r.speak("u1")
+	fastSpeakCommit(r.T, r.s, "u1")
+	fastSpeakFinal(r.T, r.s, "u1", "Write a letter")
+	r.handOff("u1", "", "")
+	var d decision
+	hold, sent := make(chan struct{}), []Event{}
+	claimed := make(chan struct{})
+	end = sync.OnceFunc(func() { close(hold) })
+	r.Cleanup(end) // before the session waits for its workers
+	r.look(func(got decision) responseOutput {
+		d = got
+		id := newCommandCallID()
+		text := d.sink.typing(id)
+		text.Append("Dear Mara")
+		text.Finish(TextEnd{})
+		sent = append(sent, Event{Kind: EventToolCall, ID: id, Name: "type", Args: marshalTypeArgs("Dear Mara")})
+		close(claimed)
+		<-hold
+		return responseOutput{calls: sent, begun: sent}
+	})
+	<-claimed
+	typing = fastWaitEvent(r.T, r.s, EventToolCall)
+	line = func(command string) Event {
+		e, err := testFastParser(command)
+		if err != nil {
+			r.Fatal(err)
+		}
+		e.ID = newCommandCallID()
+		sent = append(sent, e)
+		d.sink.call(e)
+		return fastWaitEvent(r.T, r.s, EventToolCall)
+	}
+	return typing, line, end
+}
+
+func (r *fastRig) closes(e Event, result string) bool {
+	r.Helper()
+	closed, err := r.s.CloseRequest(r.s.ctx, e.ID, e.Name, result)
+	if err != nil {
+		r.Fatal(err)
+	}
+	return closed
+}
+
+func TestFastLoopEachLineKnowsWhetherTheUserWentOn(t *testing.T) {
+	r := newFastRig(t)
+	typing, line, end := r.midway()
+	before := line("key Tab")
+	r.speak("u2")
+	started := line("key End")
+	fastSpeakCommit(t, r.s, "u2")
+	fastSpeakFinal(t, r.s, "u2", "and sign it")
+	done := line("done")
+	if typing.Stale || before.Stale || !started.Stale || !done.Stale {
+		t.Fatalf("stale: type %t, key %t, after speech started %t, done %t", typing.Stale, before.Stale, started.Stale, done.Stale)
+	}
+	for _, e := range []Event{typing, before, started, done} {
+		select {
+		case <-e.Invalidated:
+			t.Fatalf("added words cancelled %s", e.Name)
+		default:
+		}
+		r.ack(e, "ok")
+	}
+	end()
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	d := r.look(does("", "type Love", "done"))
+	wantAll(t, "next look", lastMessage(t, d.request.Input), `"and sign it"`, "The done above did not cover this.")
+	r.ran("type", "ok")
+	if e := fastWaitEvent(t, r.s, EventToolCall); e.Stale || !r.closes(e, "ok") {
+		t.Fatal("a done for all the words did not close the request")
+	}
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	if !r.finished() {
+		t.Fatal("not finished")
+	}
+}
+
+// The done leaves in time, but its result crosses with the start of speech.
+func TestFastLoopCloseRequestCrossesWithSpeech(t *testing.T) {
+	for _, order := range []string{"response ends first", "result comes first"} {
+		for _, added := range []string{"and sign it", ""} { // noise has no words
+			t.Run(order+", added "+added, func(t *testing.T) {
+				r := newFastRig(t)
+				typing, line, end := r.midway()
+				r.ack(typing, "ok")
+				done := line("done")
+				if done.Stale {
+					t.Fatal("stale before the user went on")
+				}
+				ends := func() {
+					end()
+					fastWaitEvent(t, r.s, EventTurnEnd)
+				}
+				if order == "response ends first" {
+					ends()
+				}
+				r.speak("u2")
+				if r.closes(done, "ok") {
+					t.Fatal("closed the request after the user went on")
+				}
+				if order != "response ends first" {
+					ends()
+				}
+				if r.finished() {
+					t.Fatal("finished after the user went on")
+				}
+				fastSpeakCommit(t, r.s, "u2")
+				fastSpeakFinal(t, r.s, "u2", added)
+				r.handOff("u2", "", "")
+				if added == "" {
+					// The executor was told no, so it needs to hear about it.
+					if e := fastWaitEvent(t, r.s, EventTurnEnd); e.Decision.Transport != "skipped" || !r.finished() {
+						t.Fatalf("not released after noise: %+v", e)
+					}
+					r.noLook("nothing was added")
+					return
+				}
+				wantAll(t, "next look", lastMessage(t, r.look(waits).request.Input), `"and sign it"`)
+			})
+		}
+	}
+}
+
+func TestFastLoopCloseRequestWithoutMoreSpeech(t *testing.T) {
+	r := newFastRig(t)
+	typing, line, end := r.midway()
+	r.ack(typing, "ok")
+	if done := line("done"); done.Stale || !r.closes(done, "ok") {
+		t.Fatal("refused a current done") // the response is still open
+	}
+	end()
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	r.noLook("finished")
+	if !r.finished() {
+		t.Fatal("not finished")
+	}
+}
+
+// The step limit ends a request whatever the user has added. A stale call
+// can't do that by itself, so the executor has to be told.
+func TestFastLoopStepLimitOnStaleCall(t *testing.T) {
+	const stopped = "ERROR: stopped after 12 actions"
+	r := newFastRig(t)
+	typing, line, end := r.midway()
+	r.ack(typing, "ok")
+	r.speak("u2")
+	fastSpeakCommit(t, r.s, "u2")
+	fastSpeakFinal(t, r.s, "u2", "and sign it")
+	key := line("key Tab")
+	if !key.Stale || !r.closes(key, stopped) {
+		t.Fatal("the step limit did not hold")
+	}
+	end()
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	if e := fastWaitEvent(t, r.s, EventTurnEnd); e.Decision.Transport != "skipped" {
+		t.Fatalf("not released: %+v", e)
+	}
+	r.noLook("stopped")
 }

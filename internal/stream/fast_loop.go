@@ -123,7 +123,7 @@ type fastBatch struct {
 	effort    string
 	local     bool
 	localKey  string
-	sentStale bool
+	sentStale bool // the last call can't close the request
 	failed    bool
 	noEffect  bool
 	stopped   bool // executor signaled MaxSteps or unauthorized stop
@@ -590,7 +590,6 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 		}
 		t.asked = c.asked
 		t.saw = c.frame
-		t.stale = c.isStale()
 		if t.pending == nil {
 			t.pending = make(map[string]bool)
 		}
@@ -601,7 +600,6 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 			before:    firstFrame(s.frame, c.frame),
 			revision:  c.revision,
 			effort:    c.effort,
-			sentStale: t.stale,
 			startedAt: time.Now(),
 		}
 	} else if t.fastBatch != nil {
@@ -621,16 +619,16 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 	c.openStream = nil
 	t.pending[e.ID] = true
 	t.fastBatch.addCall(e)
+	// The user can go on while the response is being written, so a line can be
+	// stale even if the ones before it were not.
+	t.stale = c.isStale()
+	t.fastBatch.sentStale = t.stale
 	s.postFastCall(t, c.revision, c.asked, c.frame, e)
 	return true
 }
 
 func (c *fastCandidate) isStale() bool {
-	t := c.t
-	if c.revision != 0 {
-		return false
-	}
-	return !t.isTranscribed() || !SameWords(c.asked, t.said(t.heard))
+	return c.revision == 0 && c.t.wentOn(c.asked)
 }
 
 func (s *openAISession) postFastCall(t *desktopTurn, revision uint64, asked string, frame []byte, e Event) {
@@ -1389,7 +1387,7 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 					break
 				}
 			}
-			open.Finish(TextEnd{Submit: p.Submit, Last: p.Last && !t.stale})
+			open.Finish(TextEnd{Submit: p.Submit, Last: p.Last && !c.isStale()})
 		}
 	} else if c.openStream != nil {
 		endErr := err
@@ -1435,6 +1433,11 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 func (s *openAISession) sendToolResultFast(ctx context.Context, id, name, result string, silent bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.acknowledgeFast(ctx, id, name, result)
+}
+
+// Under s.mu.
+func (s *openAISession) acknowledgeFast(ctx context.Context, id, name, result string) error {
 	t := s.turn
 	if t == nil || !t.pending[id] {
 		return ctx.Err()
@@ -1535,6 +1538,9 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 
 	if batch.stopped {
 		t.finished = true
+		if batch.sentStale {
+			s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
+		}
 		return
 	}
 
