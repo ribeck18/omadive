@@ -80,11 +80,20 @@ type Event struct {
 type DecisionTiming struct {
 	Transport   string
 	ServiceTier string // actual tier reported by OpenAI
+	Effort      string // actual reasoning effort reported by OpenAI
 	Planning    string // whether a concurrent decision was used or discarded
 	Elapsed     time.Duration
 	Depth       int
 	Steered     bool
 	Dropped     string // why a decision made during speech was not used
+
+	// Observed token usage reported by OpenAI. Nil means omitted by the response.
+	InputTokens      *int
+	OutputTokens     *int
+	CachedTokens     *int
+	CacheWriteTokens *int
+	ReasoningTokens  *int
+	TotalTokens      *int
 
 	// Set for OnDecision only.
 	Revision uint64        // zero for final or typed work

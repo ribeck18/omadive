@@ -136,12 +136,29 @@ type responseLink struct {
 	final   bool // the final wording has already been confirmed on this chain
 }
 
+type responseUsage struct {
+	InputTokens        *int `json:"input_tokens"`
+	OutputTokens       *int `json:"output_tokens"`
+	TotalTokens        *int `json:"total_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens     *int `json:"cached_tokens"`
+		CacheWriteTokens *int `json:"cache_write_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens *int `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
 type responseData struct {
 	ID, Status  string
 	ServiceTier string `json:"service_tier"`
-	Error       struct{ Code, Type string }
-	Output      []json.RawMessage
-	Incomplete  struct{ Reason string } `json:"incomplete_details"`
+	Reasoning   *struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
+	Usage      *responseUsage `json:"usage"`
+	Error      struct{ Code, Type string }
+	Output     []json.RawMessage
+	Incomplete struct{ Reason string } `json:"incomplete_details"`
 }
 
 func (c responsesClient) do(ctx context.Context, body responseRequest) (responseOutput, error) {
@@ -296,6 +313,29 @@ func (data responseData) validated() (responseOutput, error) {
 	default:
 		out.timing.ServiceTier = "unspecified"
 	}
+	// Only log known reasoning effort levels.
+	var effort string
+	if data.Reasoning != nil {
+		effort = data.Reasoning.Effort
+	}
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh":
+		out.timing.Effort = effort
+	default:
+		out.timing.Effort = "unspecified"
+	}
+	if u := data.Usage; u != nil {
+		out.timing.InputTokens = observedCount(u.InputTokens)
+		out.timing.OutputTokens = observedCount(u.OutputTokens)
+		out.timing.TotalTokens = observedCount(u.TotalTokens)
+		if u.InputTokensDetails != nil {
+			out.timing.CachedTokens = observedCount(u.InputTokensDetails.CachedTokens)
+			out.timing.CacheWriteTokens = observedCount(u.InputTokensDetails.CacheWriteTokens)
+		}
+		if u.OutputTokensDetails != nil {
+			out.timing.ReasoningTokens = observedCount(u.OutputTokensDetails.ReasoningTokens)
+		}
+	}
 	// Validate the entire batch before any desktop action is exposed.
 	seen := make(map[string]bool)
 	for _, raw := range data.Output {
@@ -330,6 +370,14 @@ func (data responseData) validated() (responseOutput, error) {
 	}
 	out.items = data.Output
 	return out, nil
+}
+
+func observedCount(n *int) *int {
+	if n == nil || *n < 0 {
+		return nil
+	}
+	v := *n
+	return &v
 }
 
 // callReader turns the events of one response into calls for the sink. Both
