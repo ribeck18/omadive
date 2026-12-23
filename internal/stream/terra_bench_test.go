@@ -331,13 +331,13 @@ func (b normBox) contains(x, y, margin float64) bool {
 func (b normBox) center() (float64, float64) { return (b.X1 + b.X2) / 2, (b.Y1 + b.Y2) / 2 }
 
 type terraBenchTask struct {
-	Index                              int
-	Archetype, Instruction, ImageURL   string
-	TargetLabel, TargetText            string
-	JPEG                               []byte
-	TargetBox                          normBox
-	Boxes                              []image.Rectangle
-	Check                              func([]Event) (bool, string)
+	Index                            int
+	Archetype, Instruction, ImageURL string
+	TargetLabel, TargetText          string
+	JPEG                             []byte
+	TargetBox                        normBox
+	Boxes                            []image.Rectangle
+	Check                            func([]Event) (bool, string)
 }
 
 func generateTerraBenchTasks(seed int64, n int) []terraBenchTask {
@@ -571,7 +571,7 @@ func makeClickAndTypeTask(i int, rng *rand.Rand) terraBenchTask {
 	return terraBenchTask{
 		Index: i, Archetype: "click_and_type",
 		Instruction: fmt.Sprintf("Click the %s input box, then type %s and press Enter.", fields[ti], token),
-		JPEG: jpg, ImageURL: imageURL(jpg), TargetLabel: fields[ti], TargetText: token, TargetBox: box, Boxes: rects,
+		JPEG:        jpg, ImageURL: imageURL(jpg), TargetLabel: fields[ti], TargetText: token, TargetBox: box, Boxes: rects,
 		Check: func(cmds []Event) (bool, string) {
 			cmds = stripTrailingDone(cmds)
 			if len(cmds) < 2 || len(cmds) > 3 {
@@ -775,16 +775,16 @@ func fmtCounts(m map[string]int) string {
 }
 
 type terraArmSummary struct {
-	Spec                                                      terraArmSpec
-	Transport, AbortReason                                    string
-	Planned, Attempted, Completed, Scored, Accurate, Wrong    int
-	ParseFailures, QuotaFailures, AuthFailures, NetFailures   int
-	StreamedEarly                                             int
-	Aborted                                                   bool
-	First, Complete                                           durationStats
-	Tiers, Efforts, Reasons, ArchOK, ArchTotal                map[string]int
-	In, Out, Cached, CacheWrite, Reas, Total                  usageCounter
-	ByTargetOK, ByTargetRan                                   map[int]bool
+	Spec                                                    terraArmSpec
+	Transport, AbortReason                                  string
+	Planned, Attempted, Completed, Scored, Accurate, Wrong  int
+	ParseFailures, QuotaFailures, AuthFailures, NetFailures int
+	StreamedEarly                                           int
+	Aborted                                                 bool
+	First, Complete                                         durationStats
+	Tiers, Efforts, Reasons, ArchOK, ArchTotal              map[string]int
+	In, Out, Cached, CacheWrite, Reas, Total                usageCounter
+	ByTargetOK, ByTargetRan                                 map[int]bool
 }
 
 func summarizeTerraArm(spec terraArmSpec, transport string, planned int, results []terraSampleResult, aborted bool, abortReason string) terraArmSummary {
@@ -1693,7 +1693,7 @@ func TestTerraBenchMatrixOffline(t *testing.T) {
 					return
 				}
 				var env struct {
-					Reasoning map[string]string `json:"reasoning"`
+					Reasoning map[string]string                           `json:"reasoning"`
 					Input     []struct{ Content []struct{ Text string } } `json:"input"`
 				}
 				_ = json.Unmarshal(raw, &env)
@@ -1820,7 +1820,7 @@ func TestTerraLinkedAndOverlapProbesOffline(t *testing.T) {
 			var seq atomic.Int64
 			srv := startMockPlainServer(t, "test-key", func(ctx context.Context, raw []byte, send func(string)) {
 				var env struct {
-					Reasoning map[string]string `json:"reasoning"`
+					Reasoning map[string]string                           `json:"reasoning"`
 					Input     []struct{ Content []struct{ Text string } } `json:"input"`
 				}
 				_ = json.Unmarshal(raw, &env)

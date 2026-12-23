@@ -13,14 +13,14 @@ func intPtr(v int) *int { return &v }
 func TestDecisionLineUsageAndEffort(t *testing.T) {
 	t.Run("all observed fields", func(t *testing.T) {
 		got := decisionLine("openai", stream.DecisionTiming{
-			Transport:       "websocket",
-			ServiceTier:     "fast",
-			Effort:          "low",
-			Planning:        "none",
-			Elapsed:         412 * time.Millisecond,
-			First:           280 * time.Millisecond,
-			Depth:           2,
-			Steered:         false,
+			Transport:        "websocket",
+			ServiceTier:      "fast",
+			Effort:           "low",
+			Planning:         "none",
+			Elapsed:          412 * time.Millisecond,
+			First:            280 * time.Millisecond,
+			Depth:            2,
+			Steered:          false,
 			InputTokens:      intPtr(1420),
 			OutputTokens:     intPtr(48),
 			CachedTokens:     intPtr(1024),
@@ -40,10 +40,10 @@ func TestDecisionLineUsageAndEffort(t *testing.T) {
 
 	t.Run("zero values are printed while nil values are omitted", func(t *testing.T) {
 		got := decisionLine("openai", stream.DecisionTiming{
-			Transport:       "http",
-			ServiceTier:     "default",
-			Effort:          "none",
-			Planning:        "none",
+			Transport:        "http",
+			ServiceTier:      "default",
+			Effort:           "none",
+			Planning:         "none",
 			InputTokens:      intPtr(0),
 			OutputTokens:     intPtr(0),
 			CachedTokens:     intPtr(0),
@@ -81,10 +81,10 @@ func TestDecisionLineUsageAndEffort(t *testing.T) {
 
 	t.Run("negative token counts are omitted", func(t *testing.T) {
 		got := decisionLine("openai", stream.DecisionTiming{
-			Transport:       "http",
-			ServiceTier:     "default",
-			Effort:          "low",
-			Planning:        "none",
+			Transport:        "http",
+			ServiceTier:      "default",
+			Effort:           "low",
+			Planning:         "none",
 			InputTokens:      intPtr(-1),
 			OutputTokens:     intPtr(5),
 			CachedTokens:     intPtr(-2),
@@ -126,10 +126,10 @@ func TestDecisionLineSanitizesTierAndEffort(t *testing.T) {
 func TestLogDecisionWritesUsageAndEffort(t *testing.T) {
 	out := captureLog(t)
 	logDecision("openai")(stream.DecisionTiming{
-		Transport:       "websocket",
-		ServiceTier:     "priority",
-		Effort:          "none",
-		Planning:        "none",
+		Transport:        "websocket",
+		ServiceTier:      "priority",
+		Effort:           "none",
+		Planning:         "none",
 		InputTokens:      intPtr(100),
 		OutputTokens:     intPtr(15),
 		CachedTokens:     intPtr(64),
