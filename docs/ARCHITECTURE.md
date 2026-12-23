@@ -3,8 +3,8 @@
 The daemon owns one microphone, a virtual input device and the connection to
 the Omarchy shell. It reads Hyprland's active keybindings and filters the
 local `omarchy commands --all --json` catalog at startup. Direct providers receive typed and spoken
-requests. OpenRouter can resolve simple instructions locally through
-`agent.MatchLocal`.
+requests. OpenAI and OpenRouter can resolve simple open requests locally.
+The OpenAI adapter only accepts a complete, unambiguous app or site command.
 
 The `provider` setting selects the control loop. New installations use
 `openai`. Existing files without a provider retain `openrouter`.
@@ -46,9 +46,14 @@ for the old executor to finish before taking control.
 `omadive live on` enables listening for the running daemon. The bar's Stop
 button, emergency shortcut, `omadive stop` and `omadive live off` cancel
 work and pause listening. A recognized spoken stop interrupts the task
-and leaves the listener available. Set `stop_on_mouse_move = true` to
-enable physical pointer interruption. `omadive quit` also releases the
-local PipeWire microphone stream.
+and leaves the listener available. With OpenAI, physical mouse activity
+during a task pauses execution. The listener stays connected. The executor
+cancels queued lines and active input, then requires two seconds of
+stillness and a fresh frame before it resumes. The deadline restarts on
+further motion, clicks or scrolls. Holding a physical button down keeps
+the pause active on readable input devices. There is no keyboard pause.
+OpenRouter retains the optional `stop_on_mouse_move` setting.
+`omadive quit` also releases the local PipeWire microphone stream.
 
 `stream_connected` reports a connected direct session independently of
 whether work is in progress. `stream_fps` can fall to zero when the screen
@@ -77,109 +82,61 @@ them to resolve references, never to resume them unasked.
    scaling and image encoder.
 2. The audio worker sends PCM chunks as they arrive. Typed input follows
    the first image. The provider detects speech boundaries.
-3. `agent.StreamSession` receives transcript events and complete function calls.
-   `ParseStreamTool` validates arguments before any input is emitted. The
-   dispatcher tracks recent call IDs and pending work, rejects unsolicited
-   actions and preserves its action budget across a resumed connection.
-4. A single executor runs desktop actions in order through `agent.Hands`.
-   Pointer calls use the monitor associated with the latest sent image.
-   A changed monitor invalidates queued pointer coordinates. A failed action
-   prevents dependent actions in the same batch from running on the wrong
-   target. The model can use a fresh batch to recover. The default
-   `max_steps = 0` has no action limit. A positive value limits each request.
-5. A separate worker sends results. Visual actions wake the sampler. The
-   executor stays available while the provider waits for a new image.
-   New speech or cancellation can interrupt pending work and playback.
+3. The OpenAI [scheduler](../internal/stream/fast_loop.go) races up to
+   five views of the same step. It launches on new words or a changed
+   image, coalescing updates roughly every 300 ms. It sends the time
+   since the last action so a slow page need not get a second click.
+   A static image with the same words never creates a polling loop.
+4. The [line reader](../internal/stream/command_reader.go) and
+   [command parser](../internal/agent/fast_commands.go) turn streamed
+   text into validated events. The first actionable command wins.
+   Other responses lose permission to act. The executor associates
+   every pointer command with the actual image and monitor the model saw.
+5. One [desktop executor](../internal/agent/stream_session.go) applies
+   commands through `agent.Hands` and acknowledges the result of each.
+   A failed step drops the rest of the batch. A correction, stop or
+   pointer pause can also interrupt execution before the next line.
+   The next step uses the results of completed actions. The default
+   `max_steps = 0` imposes no action count limit.
+6. A changed frame after a visual action can trigger the next look
+   immediately. A missing change after 500 ms triggers a low-effort
+   recovery attempt. Failed actions, an unmoved scroll and `escalate`
+   also select low effort. Success restores `none`. The scheduler never
+   asks Terra for a higher level.
 
-The shared tools cover `click`, `drag`, `scroll`, `type`, `key`, `launch`,
-`open_url`, `omarchy`, `shell`, `browser`, `reply` and `done`. OpenAI also
-gets `click_icon` and [`wait`](#waiting-for-the-screen). The prompt
-includes the user's live shortcut cheat sheet, allowed Omarchy routes and
-optional `desktop_context` preferences. Configuration reload refreshes them
-on an active connection. The catalog filters the `omarchy` tool. Shell
-commands and, where available, browser JavaScript have access to the
-user's environment. OpenAI tools can take effect during speech, including
-typing, submitting forms, sending messages and running commands.
+The [command list](../internal/stream/fast_prompt.go) includes screen input,
+clipboard, apps, browser controls, shell and the allowed Omarchy routes.
+Timed key and button holds release on cancellation. A monitor switch
+requires a new image before using coordinates there. Arrows, boxes, circles
+and lines use a temporary click-through shell overlay. The command list
+stays fixed when Chromium's debug port opens or closes. Operations that
+require DevTools can fail and the next decision can use native input.
+Shell commands and browser JavaScript can access the user's environment.
 
 ### OpenAI actions during speech
 
-The [OpenAI driver](../internal/stream/openai.go) resamples the microphone
-to 24 kHz PCM. A transcription session with `gpt-transcribe` detects speech
-boundaries with server VAD and returns the final transcript. A separate
-[`gpt-live-transcribe` connection](https://developers.openai.com/api/docs/guides/realtime-transcription)
-opens during silence and receives speech starting at the VAD boundary,
-including buffered pre-roll. If this connection fails, final transcription
-still works. Neither socket receives images, tools or desktop instructions.
+The [OpenAI driver](../internal/stream/openai.go) resamples microphone
+audio to 24 kHz PCM. The main transcriber detects speech and supplies the
+final text. The [live transcriber](../internal/stream/openai_live.go)
+receives buffered audio from the start boundary and feeds cumulative
+captions to the current request. A typed request replaces that request.
+Further speech during unfinished work extends it.
 
-The [speech scheduler](../internal/agent/speech.go) forwards the first
-partial immediately when a frame is available. The [turn manager](../internal/stream/openai_turn.go)
-releases common introductory fragments such as “Open my” locally, so the
-next words can trigger a decision without waiting for a network round trip.
-The first decision uses the current words, focused window title, screen,
-preferences, shortcuts and recent tool exchanges. The scheduler keeps
-only the latest change per revision while a decision or tool is running.
-It never blocks the microphone on window lookup or inference.
+A clear partial can trigger a decision mid-sentence. An unambiguous
+[local open](../internal/agent/local.go) bypasses Terra. At the speech
+boundary the latest usable caption can start the finishing decision.
+An unavailable live caption falls back to final transcription. Matching
+final words keep the work already done. Changed wording invalidates
+conflicting decisions and queued commands. This cannot reverse a click,
+keystroke or command that has already reached the desktop. There is no
+confirmation gate for sending, submitting, buying or deleting.
 
-The [Responses socket](../internal/stream/responses_live.go) connects in
-parallel with capture. Speech detection can prefill the instruction and
-tool prefix with `generate: false` while transcription catches up. The
-first actionable words proceed even if that request is still pending.
-After `response.created`, updates coalesce over 200 ms into at most one
-[`response.steer`](https://developers.openai.com/api/docs/guides/steering)
-per decision. A steer can contain updated wording, changed pixels or both.
-The server can continue automatically or queue the update until its
-client tool receives results. The driver distinguishes an accepted update
-from one used by the current proposal. It never acts on argument deltas.
-
-The [planner](../internal/stream/openai_ahead.go) can start one independent
-HTTP decision while an action is still running. It waits 40 ms to skip
-quick operations and has a three-second limit. It sees the current action
-as provisional data. It cannot deliver events or access the desktop.
-The executor reports actual results before a prepared step can be used.
-The next decision never waits for an unfinished prediction. Changed words,
-failed or replayed actions, interruption and speech commit discard the plan.
-Only a single launch, URL, browser inspection or navigation, or verified
-label click can qualify. Screen-dependent targets require the same window,
-title and image. A literal app or URL supplied by the user can be independent
-of the pixels. The normal routing, validation and execution checks still apply.
-
-After a visual action, a fresh frame releases the next decision. If more
-speech arrives, the timeout can shorten to 50 ms after the next eligible
-sample. The usual timeout is at least 400 ms. A live `done` yields until
-new words arrive or the screen changes. Up to two
-screen-only rechecks after new words or a visual action cover delayed rendering. Identical
-JPEG heartbeats do not trigger decisions.
-
-A pause doesn't end or cancel a request. The transcriber reports a new speech
-item after about 300 ms of silence. While the request is unfinished, the
-[turn](../internal/stream/openai_turn.go) adds that item to it. The decision
-in flight, queued actions and the running action all continue. A decision
-made before the newest words is marked stale, so it can act but can't end the
-request. The next decision sees its results and all the words. Speech starts
-a new request only once the last one has finished, or after five seconds
-without a decision or action.
-
-Added words never cancel anything. A decision acts as soon as it is ready,
-without waiting for the final transcript. If the final words contradict the
-ones it was made for, it is cancelled as long as it hasn't acted. Capitals,
-punctuation and small differences such as `dog` and `dogs` don't count,
-because the two transcribers work independently. Numbers and short words
-must match. These things still cancel work: a spoken stop, taking over the
-mouse if enabled, a typed request, words that take something back such as
-"scratch that", and changed words such as F1 becoming F12.
-The driver waits for the final transcript and all dispatched tool results
-before asking Terra to finish the task. Terra can mark an action as the `last`
-one. If it succeeds, the request ends without another decision. During speech
-this only applies if the final words match the ones the action was chosen for.
-A click at an unchecked estimate, a scroll that moved nothing or a click whose
-wait came to nothing always goes back to Terra. The executor checks
-for repeated actions at this transition. A new request cancels the previous
-inference and invalidates its queued events. Only a typed request or speech
-after a finished one counts as new. An ordered typed-request
-boundary keeps old calls from borrowing the new request's authorization.
-Corrections cancel pending input and lookups while preserving the original
-tool IDs for reporting. They cannot undo previously dispatched desktop input.
-See the [event sequence and live measurements](INTERLEAVING.md).
+The executor keeps accepting words and frames during long input.
+`type` opens a [text stream](../internal/stream/textstream.go) as soon as
+text is available. The [typing worker](../internal/agent/type_stream.go)
+checks the focused window and holds back a prefix that might duplicate
+earlier input. Commands after the text still run in sequence. See
+[acting during speech](INTERLEAVING.md) for the event sequence.
 
 ### Browser selection and recovery
 
@@ -208,119 +165,67 @@ and visual feedback. This fallback cannot reliably identify hidden tabs.
 
 ### Control selection and feedback
 
-OpenAI can request a named control or describe an unlabeled target and
-propose its location. Bare coordinates cannot trigger a click. For a label, [the executor](../internal/agent/target.go)
-can use [Chromium DevTools](../internal/cdp/label.go) in the focused tab,
-[AT-SPI](../internal/accessibility/click.go) in the active process or
-[local text recognition](../internal/grounding/locate.go). Local lookup
-uses a high-resolution frame of the focused monitor, restricted to the
-active window when available. It searches around the model's estimate first,
-then the whole window. If the label can't be read, the executor falls back to
-that estimate. For unlabeled controls and [risky labels](../internal/agent/risk.go)
-a separate OpenAI request first checks a 384 × 224 crop with the candidate
-marked. Other labels skip that check. For checked and located targets, the executor
-checks for movement after hover and reads back the cursor position before
-pressing. A rejected point never produces a click animation. The agent can also use keyboard shortcuts and DevTools actions.
+OpenAI uses normalized coordinates between 0 and 1000. The
+[point check](../internal/agent/target.go) compares pixels around the model's
+point in the original frame with a fresh [snapshot](../internal/screen/snapshot.go)
+of the same output. A missing image, changed output or changed target
+causes a new decision. The normal path skips label lookup and never
+waits for the companion animation. A stable point can still be the wrong
+control.
 
-If a click fails, the executor requests a screen update and returns an
-error describing how to recover. If the click may have taken effect, the
-model is told to check before repeating it. A failure does not disable
-later shortcuts, typing or other clicks. The model can inspect the new
-screen and choose a different tab, target or action.
+Icons and [irreversible labels](../internal/agent/risk.go) also require a
+separate 384 × 224 close-up. An unlabeled point can inherit the risk
+from the instruction. The crop is sent to an isolated verifier that
+cannot take desktop actions. Another local check catches changes during
+verification. Ordinary Save and OK buttons use the local check alone.
+The compatibility path for label-only calls retains DevTools, AT-SPI and
+local text recognition.
 
-[Scrolling](../internal/agent/scroll.go) without a position aims at the middle
-of the focused window. The result tells the model when nothing moved.
+After scrolling, the executor checks for visible movement and reports
+the result. When nothing moved, even a trailing `done` must leave room
+for recovery.
 
 ### Waiting for the screen
 
-OpenAI gets a [`wait` tool](../internal/agent/wait.go), and `click` and
-`click_icon` accept the same wait through `then_wait`, `wait_text` and
-`max_seconds`. A shell command that is only `sleep N` runs as a `settled` wait
-of at most N seconds. No wait lasts longer than 5 seconds (`stream.MaxWait`),
-whatever the model asks for. It then gets a new screen and can wait again.
+A bare `wait` means there is nothing to do on this image. The scheduler
+discards it without adding a desktop step, chaining its response or
+occupying the executor. Other looks can still win. Such requests can
+still incur charges. A timed `wait MS` requires an explicit duration in
+the user's request and supports up to one hour. The older function-call
+driver still supports its screen-settling, change and text waits for
+compatibility tests.
 
-The wait compares capture thumbnails every 25 ms. The starting point matters,
-because a decision takes over a second and the page can finish loading
-meanwhile:
-
-- A wait on its own compares with the image that decision was based on. The
-  provider attaches it to each call.
-- After an action in the same response, or as part of a click, it compares with
-  the screen just before that action. Frames from before the press don't count.
-
-The companion, the area around the pointer and the outermost ring of cells, where
-the glow is, are ignored. Fewer than four changed cells count as nothing, so
-a blinking text cursor doesn't keep a page from settling. A frame rate below about
-four per second lengthens the 0.4 seconds of stillness, since a change could
-otherwise fall between two frames.
-
-`text` reads the whole monitor at high resolution. Lines it has already read are
-skipped, so only the first look at a full page is slow. It looks again when the
-screen changes and at least about once a second, which also catches changes too
-small for the thumbnail. After an action, the first look waits for the screen to
-react, for up to 0.4 seconds, so words left on the old page don't count. A page
-that stays up longer than that can still match, so the prompt asks for words that
-only appear once the new one is ready.
-
-New words, resumed speech or a correction end a wait within one 25 ms step, even
-during text recognition. A wait never reports an error, since the click before
-it has already happened. Later calls in the same response are skipped if speech
-ended the wait, or if `change` or `text` never came true. After `settled` runs
-out they still go ahead, as they would after a sleep. A click marked `last`
-only ends the request if its wait got what it asked for. No next step is planned
-while a wait is running.
-
-The [direct timing log](../README.md#diagnosing-a-task) records the action, sanitized argument information,
-targeting method, timing, duplicate suppression and failure category.
-`early=true` identifies a live transcript response. The local IPC event
-stream carries human-readable transcripts, action summaries and replies,
-so it can contain more sensitive data than the timing log.
+The [timing log](../README.md#diagnosing-a-task) records effort, service
+tier, available token counts, frame and action timings, duplicate
+suppression and failure categories. The log contains transcripts. Use
+`go run ./cmd/loopstats` to summarize a selected interval locally.
 
 ### Provider protocols
 
 The drivers in `internal/stream` use `github.com/coder/websocket`.
-Audio connections wait for setup acknowledgement. OpenAI typed requests
-while paused use HTTP alone. Setup checks exclude mic data and screen images. The runtime maps tool
-cancellations, transcripts, text, optional spoken output and connection
-events into a common event channel.
+OpenAI opens transcription sockets only for voice sessions. Typed and
+voice sessions both warm a [Responses WebSocket](../internal/stream/responses_live.go)
+with `store: false` and support streaming HTTP fallback. Concurrent looks
+use separate named streams on the warm socket. Incoming events are bound
+to their stream and response. When a look loses, the reader discards
+its remaining output and can still collect usage. No decision may be
+retried after input has been exposed to the executor.
 
-**Gemini Live** has an unfinished driver that users cannot select. The local
-benchmarks and reconnect tests use its message format over loopback.
+The daemon loads the shortcut list, compact Omarchy command catalog
+and preferences at startup. These form a stable developer message with
+the command grammar. There is no per-request list of JSON tools in
+the fast loop. A change to this prefix invalidates old response links.
+A compatible previous response can accept just new words, results and
+a changed image. The chain is rebuilt from bounded local history at
+24 links. Effort changes use configuration updates so the reusable
+prefix stays the same.
 
-**OpenAI** opens `/v1/realtime?intent=transcription` only for voice input.
-Spoken decisions use [Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
-on `/v1/responses` with `store: false`. A matching `previous_response_id`
-lets the next request send just the tool results, new words and changed
-images as input. The driver rebuilds after six linked responses, including
-warmup and automatic continuations. It rebuilds on retracted wording to
-avoid inheriting a queued update. A matching final transcript confirms
-the existing request once. The API has no way to cancel a response on a
-socket, so an abandoned decision closes its connection. A spare connection is
-kept open to take over without a new handshake. The [HTTP client](../internal/stream/responses.go)
-handles typed input, independent work and transport fallback. Standalone
-requests include the current instruction, latest image and bounded history
-of complete tool exchanges with their encrypted reasoning items. Every
-decision uses low reasoning effort, including after failures.
-
-Both transports hand over calls while the response is still being written. A
-complete call goes to the desktop once another one follows it. A `type` call
-opens a [text stream](../internal/stream/textstream.go) at its first
-characters, and the [executor](../internal/agent/type_stream.go) types them as
-they arrive, also while the user is talking. It stops if another window takes
-the focus, and holds text back while it could be a repeat of an earlier one.
-There is no limit on the length of a response. It fails after 20 seconds
-without any data. Nothing is retried once a call has been handed over. The
-next decision continues from what was done. After steering, calls wait up to
-750 ms, because the update may still replace the response.
-
-The browser actions that need DevTools are only [offered](../internal/daemon/devtools.go)
-while Chromium's debug port is open.
-The optional `openai_fast_mode` setting requests the higher-priced
-`fast` service tier. By default the client omits `service_tier`.
-A click preview receives just its own crop, instructions and verification
-tool. Its result cannot dispatch a desktop action. The OpenAI driver
-never requests or plays spoken replies. Setup also checks model access
-using a synthetic text request and the tool definitions.
+`openai_fast_mode` requests the paid `fast` tier for subsequent decisions.
+By default the client omits `service_tier`. Configuration reload updates
+this setting on the live session. The fast loop is active on both tiers.
+OpenAI replies appear as text. Setup uses a synthetic request and sends
+no microphone or screen data. The Gemini Live driver remains unavailable
+as a provider and is used for loopback tests.
 
 ## OpenRouter
 
@@ -426,8 +331,8 @@ to fit 1280×800 by default, preserving aspect ratio. If the compositor
 explicitly stops capture, the daemon ends the session. On other failures,
 such as a missing capture protocol or unsupported pixel format, the stream
 logs a warning and falls back to `grim` PPM capture with CPU downscaling.
-The OpenRouter path and OpenAI's local high-resolution control checks
-also use `grim`.
+The OpenRouter path also uses `grim`. OpenAI point checks use a fresh
+snapshot with matching scaling and JPEG settings.
 
 The sampler reads the latest scaled frame from an atomic slot. It compares
 a 128×80 grayscale thumbnail with the last sent image. Two changed cells
@@ -479,12 +384,14 @@ compositor refuses it. Key combos go through uinput, so they trigger the user's 
 Hyprland binds.
 
 With `fast_cursor = true`, direct control uses one Hyprland warp. The
-companion animates from queued cursor events. A named click starts its flight
-while the label is looked up, holds it just short of the target until the
-hover check is done, and presses when it lands. A single
-click sends separate press and release reports without a deliberate hold.
-Multi-clicks retain a short gap for debouncing. Cancellation releases held
-buttons and modifiers. A marker under the runtime directory lets the daemon
+companion animates independently using the selected `pointer_speed`
+preset. With a real glide, the movement is interruptible. The four
+presets are `instant`, `fast`, `normal` and `slow`. A single fast click
+sends separate press and release reports. Multi-clicks keep a short
+gap for debouncing. Timed holds last up to 30 seconds. Cancellation
+releases held keys, buttons and modifiers. For an extra held modifier,
+the daemon temporarily registers a matching stop chord and removes
+its own binding when the hold ends. A marker under the runtime directory lets the daemon
 restore a hidden cursor after a crash.
 
 ```go
@@ -606,8 +513,10 @@ The daemon registers binds through `eval` at runtime and on
 | `SUPER + CTRL + ESCAPE` | cancel work and pause listening |
 | `SUPER + ALT + J` | typed command bar |
 
-Edit these shortcuts in `config.toml`. Physical pointer interruption is
-optional and disabled by default.
+Edit these shortcuts in `config.toml`. OpenAI watches physical pointers
+during a request. OpenRouter has a separate opt-in stop setting. Without
+access to the pointer event nodes, the fallback watches compositor cursor
+positions. It can miss clicks, scrolling and a stationary held button.
 
 ## Verification
 
@@ -617,7 +526,13 @@ Run the following offline tests from the checkout.
 go test ./internal/agent ./internal/cdp ./internal/daemon ./internal/stream
 ```
 
-Focused regressions include [single-destination browser launches](../internal/agent/browser_routes_test.go),
+Fast-loop regressions cover [concurrent decisions](../internal/stream/fast_loop_test.go),
+[command streaming](../internal/stream/command_reader_test.go),
+[provisional speech](../internal/agent/fast_speech_integration_test.go),
+[physical interruption](../internal/agent/fast_loop_integration_test.go)
+and [click checks](../internal/agent/target_point_first_test.go).
+
+Compatibility tests also include [single-destination browser launches](../internal/agent/browser_routes_test.go),
 [tab switching after failed clicks](../internal/agent/target_test.go),
 [immediate partial transcripts and retries](../internal/agent/speech_test.go),
 [live steering and screen changes](../internal/agent/interleave_test.go),
@@ -639,9 +554,10 @@ OMADIVE_WAYLAND_BENCH=60s go test -v -count=1 ./tools/waylandbench
 ```
 
 For a target that changes only after each successful click, 150 hits per
-minute allows 400 ms from one hit to the next. The 5 FPS default leaves a
-200 ms minimum spacing between JPEGs. The measured intervals include frame
-sampling and the provider's response time. Tool timings associate calls
-with the most recently sent frame because the provider does not identify
-which image informed a particular action. Actual hits and misses come from
-the page.
+minute allows 400 ms from one hit to the next. The paired 5 FPS and 30 FPS
+cases measure the effect of local sampling on the same detector.
+The [fast-loop fixture](../tools/waylandbench/testdata/fast_loop.html)
+records readiness and trusted clicks in Chromium. Its optional live
+trial includes network and inference latency. The timing logs show the
+frame supplied to the winning decision, which can be older than the
+latest image on the desktop.

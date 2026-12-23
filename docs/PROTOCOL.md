@@ -43,6 +43,11 @@ a full `status`. Each subscriber has a bounded queue. If a consumer falls
 behind, events can be dropped. A separate `status` request fetches the latest
 snapshot.
 
+A client that can draw temporary marks on the desktop subscribes with
+`{"v":1,"cmd":"subscribe","annotations":true}`. Leave the field out on
+log viewers and other clients without a drawing surface. Only a drawing
+client counts as an available renderer. Every subscriber can see the events.
+
 ### Status object
 
 A direct session can remain connected and listening between tasks. For
@@ -74,7 +79,11 @@ example, a still desktop can produce this status.
 ```
 
 - `state` describes activity (`idle`, `listening`, `transcribing`, `thinking`,
-  `acting` or `error`). `since` is the start of that state in Unix milliseconds.
+  `acting`, `paused` or `error`). `since` is the start of that state in Unix milliseconds.
+  A task in `paused` is temporarily suspended by pointer activity. It
+  can resume after two seconds of stillness and a fresh screen capture.
+  The microphone may **still be live**. Use the listening fields below
+  to distinguish mouse control from a disabled microphone.
 - Check `always_live` for OpenAI or `always_on` for OpenRouter
   to display the listening switch. The optional `stt` field identifies
   speech recognition. `hearing` indicates speech in progress on OpenRouter.
@@ -94,6 +103,7 @@ example, a still desktop can produce this status.
 | `transcript` | `text` replaces the previous caption. `final` is true for a finished phrase or typed request. |
 | `action` | `op`, `summary` and, for some pointer actions, `x` and `y` |
 | `cursor` | `x`, `y` and optional `ms` for the companion's pointer animation |
+| `annotation` | A temporary drawing, removal or clear operation in `annotation` |
 | `reply` | `text` is the agent's message for the reply card |
 | `error` | `message` |
 
@@ -101,6 +111,23 @@ Absent optional fields have their zero values. Coordinates are global logical
 Hyprland coordinates, in the same space as `hyprctl cursorpos`. A return to
 `idle` or `error` ends the pointer animation. Transcripts, action summaries
 and replies can contain private content.
+
+### Temporary drawings
+
+The four drawing shapes are `line`, `arrow`, `box` and `circle`. Each
+event has global logical endpoints. Use them as the bounding corners
+for boxes and circles, or the start and end points for lines and arrows.
+Subtract the target output's origin once when painting locally.
+
+```json
+{"type":"annotation","annotation":{"id":"example","monitor":"DP-1","shape":"arrow","x":800,"y":260,"end_x":920,"end_y":340,"ms":6000}}
+```
+
+The drawing must let pointer and keyboard input pass through. Expire it
+locally after `ms`, even if a later event is lost. A matching `id` with
+`shape: "expire"` removes one mark. A `clear` removes all marks on the
+specified monitor, or all marks if the monitor is omitted. Clear all
+drawings on disconnect. The status snapshot contains no drawings.
 
 ## CLI mapping
 
