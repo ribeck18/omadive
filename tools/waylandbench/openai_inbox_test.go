@@ -116,7 +116,11 @@ func TestOpenAIInbox(t *testing.T) {
 			}
 		},
 		OnDecision: func(m stream.DecisionTiming) {
-			if !testDone.Load() {
+			switch {
+			case testDone.Load():
+			case usageOnly(m):
+				t.Log(elapsed(), usageLine(m))
+			default:
 				t.Logf("%s decision revision=%d %s %q elapsed=%s first=%s %s tier=%s calls=%v",
 					elapsed(), m.Revision, m.Outcome, m.Reason,
 					m.Elapsed.Round(time.Millisecond), m.First.Round(time.Millisecond),
@@ -127,7 +131,7 @@ func TestOpenAIInbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
+	defer joinStreamSession(t, session)
 	loop := agent.StreamSession{
 		Session: session, Screen: capture, Hands: fixture.hands(), Audio: audio, Text: text, GroundClicks: true,
 		MaxSteps: 3, FocusedWindow: fixture.focus, FrameInterval: time.Second / 30,

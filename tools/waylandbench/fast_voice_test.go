@@ -45,7 +45,6 @@ const (
 
 	fastVoiceSettle = 250 * time.Millisecond  // lets the result reach the session after the last measurement
 	fastVoiceGrace  = 2500 * time.Millisecond // waits for a boundary or transcript that never came
-	fastVoiceDrain  = 5 * time.Second
 
 	// Bounds spend while nothing has opened. Overlapping looks that lost to a
 	// sibling count too, so this is well above what one phrase needs.
@@ -213,8 +212,15 @@ func runFastVoice(t *testing.T, cfg fastVoiceRun) *fastVoiceTrial {
 	cancel()
 	<-fed
 
-	// Close returns before in-flight requests do, and those still report their
-	// cancelled decisions. The event stream closes only after all of them.
+	joinStreamSession(t, session)
+	trial.finish(runErr, timedOut)
+	return trial
+}
+
+// joinStreamSession closes a session whose events nobody reads anymore. Close
+// returns before in-flight requests do, and those still report cancelled
+// decisions and usage. The event stream closes only after all of them.
+func joinStreamSession(t *testing.T, session stream.Session) {
 	_ = session.Close()
 	joined := make(chan struct{})
 	go func() {
@@ -224,11 +230,49 @@ func runFastVoice(t *testing.T, cfg fastVoiceRun) *fastVoiceTrial {
 	}()
 	select {
 	case <-joined:
-	case <-time.After(fastVoiceDrain):
-		t.Logf("session workers still running %s after close, ignoring their callbacks", fastVoiceDrain)
+	case <-time.After(5 * time.Second):
+		t.Log("session workers are still running 5s after close")
 	}
-	trial.finish(runErr, timedOut)
-	return trial
+}
+
+// usageOnly reports whether a row only bills a response that no decision
+// accounts for: a prompt warm-up, or a look that had already lost.
+func usageOnly(m stream.DecisionTiming) bool {
+	return m.Outcome == "prefill" || m.Outcome == "drained"
+}
+
+// billedUsage adds up the tokens OpenAI reported in a trial. A lost look is
+// counted once, by its decision or later by a drained row.
+type billedUsage struct {
+	prefills, drained              int
+	input, cached, output, thought int
+}
+
+func (u *billedUsage) add(m stream.DecisionTiming) {
+	switch m.Outcome {
+	case "prefill":
+		u.prefills++
+	case "drained":
+		u.drained++
+	}
+	for _, c := range []struct {
+		sum *int
+		n   *int
+	}{{&u.input, m.InputTokens}, {&u.cached, m.CachedTokens}, {&u.output, m.OutputTokens}, {&u.thought, m.ReasoningTokens}} {
+		if c.n != nil {
+			*c.sum += *c.n
+		}
+	}
+}
+
+func (u billedUsage) String() string {
+	return fmt.Sprintf("prefills=%d drained=%d reported tokens_in=%d cached=%d out=%d reasoning=%d",
+		u.prefills, u.drained, u.input, u.cached, u.output, u.thought)
+}
+
+func usageLine(m stream.DecisionTiming) string {
+	return fmt.Sprintf("usage only, not a decision: %s tier=%s effort=%s tokens_in=%s cached=%s out=%s", m.Outcome, m.ServiceTier, m.Effort,
+		fastVoiceCount(m.InputTokens), fastVoiceCount(m.CachedTokens), fastVoiceCount(m.OutputTokens))
 }
 
 // fastVoiceCall is one proposed tool call and where it came from.
@@ -280,6 +324,7 @@ type fastVoiceTrial struct {
 
 	localDecisions int
 	external       []fastVoiceDecision
+	usage          billedUsage
 
 	runErr   error
 	timedOut bool
@@ -350,6 +395,11 @@ func (r *fastVoiceTrial) heard(h stream.Heard) {
 
 func (r *fastVoiceTrial) decision(m stream.DecisionTiming) {
 	r.record(func(now time.Time) {
+		r.usage.add(m)
+		if usageOnly(m) {
+			r.log(now, "%s", usageLine(m))
+			return
+		}
 		if m.Transport == "local" {
 			r.localDecisions++
 		} else {
@@ -664,6 +714,7 @@ func (r *fastVoiceTrial) metrics() []string {
 			fastVoiceDelta(r.speechEndAt, r.dispatchedAt), fastVoiceDelta(route.decisionStarted, r.dispatchedAt), confirm),
 		fmt.Sprintf("DECISIONS: local=%d external=%d completed=%d cancelled=%d failed=%d winner=(%s)",
 			r.localDecisions, len(r.external), outcomes["completed"], outcomes["cancelled"], outcomes["failed"], model),
+		fmt.Sprintf("USAGE: %s", r.usage),
 		fmt.Sprintf("TRANSCRIPTS: live_partials=%d first_live=%s voiced_end->first_live=%s last_live=%s (%q) final=%s (%q) live_error=%v",
 			r.partials, r.since(r.firstLiveAt), fastVoiceDelta(r.voicedEndAt, r.firstLiveAt),
 			r.since(r.lastLiveAt), r.lastLive, r.since(r.finalAt), r.final, r.liveErr),
@@ -1112,6 +1163,29 @@ func TestFastVoiceTrial(t *testing.T) {
 		r.finish(ctx.Err(), false)
 		if f := r.failures(); len(f) != 0 || r.interrupted != 1 {
 			t.Fatalf("failures = %q, interrupted = %d", f, r.interrupted)
+		}
+	})
+	t.Run("usage rows are not decisions", func(t *testing.T) {
+		r, ctx, _ := newTrial()
+		n := 10
+		for range fastVoiceMaxDecisions {
+			for _, outcome := range []string{"prefill", "drained"} {
+				r.decision(stream.DecisionTiming{Outcome: outcome, Transport: "websocket", InputTokens: &n, OutputTokens: &n})
+			}
+		}
+		if ctx.Err() != nil || r.stopReason != "" {
+			t.Fatalf("billing rows used up the decision budget, stop=%q", r.stopReason)
+		}
+		r.decision(stream.DecisionTiming{Outcome: "completed", Transport: "local", Calls: []string{"open_url"}})
+		r.dispatched("xdg-open", time.Now())
+		r.timing(report(nil))
+		r.released()
+		r.finish(ctx.Err(), false)
+		if f := r.failures(); len(f) != 0 || r.localDecisions != 1 || len(r.external) != 0 || r.routing().route != "local" {
+			t.Fatalf("failures = %q, local = %d, external = %d, route = %+v", f, r.localDecisions, len(r.external), r.routing())
+		}
+		if want := (billedUsage{prefills: fastVoiceMaxDecisions, drained: fastVoiceMaxDecisions, input: 200, output: 200}); r.usage != want {
+			t.Fatalf("usage = %+v, want %+v", r.usage, want)
 		}
 	})
 	t.Run("late callbacks are dropped", func(t *testing.T) {
