@@ -390,18 +390,19 @@ func TestFastLoopOrdinaryWaitIsNotQuestioned(t *testing.T) {
 }
 
 func TestFastLoopWaitAfterActionWithoutEffect(t *testing.T) {
-	for result, why := range map[string]string{
-		"Scrolled, but nothing on screen moved.": "no effect",
-		"ERROR: Save not found":                  "failed",
+	for _, c := range []struct{ name, line, result, why string }{
+		{"scroll", "scroll down", "Scrolled, but nothing on screen moved.", "no effect"},
+		{"click", "click Save", "ERROR: Save not found", "failed"},
 	} {
+		why, result := c.why, c.result
 		t.Run(why, func(t *testing.T) {
 			r := newFastRig(t)
 			if err := r.s.SendText(r.s.ctx, "save it"); err != nil {
 				t.Fatal(err)
 			}
-			r.look(does("", "click Save"))
+			r.look(does("", c.line))
 			r.effort("none")
-			r.ran("click", result)
+			r.ran(c.name, result)
 			wantNone(t, "recovery", lastMessage(t, r.look(waits).request.Input), nudged)
 			r.effort("low")
 			wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged, "failed or had no effect")

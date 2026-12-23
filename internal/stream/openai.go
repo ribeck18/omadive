@@ -134,7 +134,6 @@ type openAISession struct {
 	memory    *Memory
 	turn      *desktopTurn
 	paused    bool
-	roundSeq  uint64
 	localSeq  uint64
 
 	onDecision func(DecisionTiming)

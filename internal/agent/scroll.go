@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/stream"
 )
 
 // Wheel events go to whatever is under the pointer, which may be a toolbar
@@ -59,5 +60,5 @@ func (r *streamRun) checkedScroll(j *streamJob, a Action, shot *screen.Shot) (st
 		}
 	}
 	j.timing.Targeting = "unmoved"
-	return "Scrolled, but nothing on screen moved. The page may already be at its end, or the pointer may be over an area that doesn't scroll. Try x,y over the main content or a key such as Page_Down.", nil
+	return stream.ResultScrollUnmoved + " The page may already be at its end, or the pointer may be over an area that doesn't scroll. Try x,y over the main content or a key such as Page_Down.", nil
 }

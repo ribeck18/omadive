@@ -39,7 +39,6 @@ var (
 // fastRound manages bounded concurrent looks for a single authorization round
 // (one typed/final step or one live speech revision). Accessed under s.mu.
 type fastRound struct {
-	id       uint64
 	revision uint64
 	asked    string
 	focus    string
@@ -50,15 +49,13 @@ type fastRound struct {
 	candidates map[*fastCandidate]struct{}
 	winner     *fastCandidate
 	winnerDone bool
-	winnerOut  responseOutput
 	winnerErr  error
 
-	lastLookAt     time.Time
-	lastLookFrame  []byte
-	lastLookFrom   FrameSource
-	lastLookWords  string
-	lastLookEffort string
-	looked         bool
+	lastLookAt    time.Time
+	lastLookFrame []byte
+	lastLookFrom  FrameSource
+	lastLookWords string
+	looked        bool
 
 	timer         *time.Timer
 	timerGen      uint64
@@ -118,17 +115,15 @@ type fastActionRecord struct {
 // command until both the response has ended and every call has been acknowledged.
 type fastBatch struct {
 	asked     string
-	frame     picture
 	before    picture // latest pre-press frame before actions ran
 	revision  uint64
 	effort    string
 	local     bool
-	localKey  string
 	sentStale bool // the last call can't close the request
-	failed    bool
+	failed    bool // a step failed or was cut short, so the rest of the batch is dropped
+	faulted   bool // a step really failed, not merely cut short by a correction or pause
 	noEffect  bool
 	stopped   bool // executor signaled MaxSteps or unauthorized stop
-	startedAt time.Time
 	records   []fastActionRecord
 	index     map[string]int
 }
@@ -192,16 +187,8 @@ func (b *fastBatch) expectsVisualChange() bool {
 	if b.failed || b.noEffect || len(b.records) == 0 {
 		return false
 	}
-	lastRec := b.records[len(b.records)-1]
-	if isNonVisualCommand(lastRec.call) || isNoPixelChangeResult(lastRec.call, lastRec.result) {
-		return false
-	}
-	for _, r := range b.records {
-		if !isNonVisualCommand(r.call) && !isNoPixelChangeResult(r.call, r.result) {
-			return true
-		}
-	}
-	return false
+	last := b.records[len(b.records)-1]
+	return !isNonVisualCommand(last.call) && !isNoPixelChangeResult(last.call, last.result)
 }
 
 func isNoPixelChangeResult(e Event, result string) bool {
@@ -265,22 +252,6 @@ func hasLastFlag(e Event) bool {
 	}
 	var p struct{ Last bool }
 	return json.Unmarshal(e.Args, &p) == nil && p.Last
-}
-
-func isNoEffectResult(result string) bool {
-	if strings.HasPrefix(result, "Already performed") {
-		return true
-	}
-	lower := strings.ToLower(result)
-	return strings.Contains(lower, "nothing on screen moved") ||
-		strings.Contains(lower, "nothing moved") ||
-		strings.Contains(lower, "no visible change") ||
-		strings.Contains(lower, "no effect")
-}
-
-func isExecutorStopError(result string) bool {
-	return strings.HasPrefix(result, "ERROR: stopped after ") ||
-		result == "ERROR: wait for a user request"
 }
 
 func (t *desktopTurn) clearLink() {
@@ -614,12 +585,10 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 		}
 		s.flushDrainedFastBatch(t)
 		t.fastBatch = &fastBatch{
-			asked:     c.asked,
-			frame:     c.frame,
-			before:    firstFrame(s.frame, c.frame),
-			revision:  c.revision,
-			effort:    c.effort,
-			startedAt: time.Now(),
+			asked:    c.asked,
+			before:   firstFrame(s.frame, c.frame),
+			revision: c.revision,
+			effort:   c.effort,
 		}
 	} else if t.fastBatch != nil {
 		if latest := firstFrame(s.frame, c.frame); len(latest.jpeg) > 0 {
@@ -830,7 +799,7 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 		return true
 	}
 	key := localCommandKey(ev)
-	if t.localAttempted[key] || t.localExecuted[key] {
+	if t.localAttempted[key] {
 		return false
 	}
 	if t.localAttempted == nil {
@@ -854,14 +823,11 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 	t.pending[ev.ID] = true
 	t.fastBatch = &fastBatch{
 		asked:     words,
-		frame:     frame,
 		before:    firstFrame(s.frame, frame),
 		revision:  revision,
 		effort:    fastEffortNone,
 		local:     true,
-		localKey:  key,
 		sentStale: t.stale,
-		startedAt: time.Now(),
 	}
 	t.fastBatch.addCall(ev)
 	s.postFastCall(t, revision, words, frame, ev)
@@ -893,9 +859,7 @@ func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, f
 	}
 	t.closeFastRound(nil)
 	rctx, rcancel := context.WithCancelCause(t.ctx)
-	s.roundSeq++
 	r := &fastRound{
-		id:         s.roundSeq,
 		revision:   revision,
 		asked:      words,
 		focus:      focus,
@@ -1036,7 +1000,6 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 	r.looked = true
 	r.lastLookAt = now
 	r.lastLookWords = r.asked
-	r.lastLookEffort = effort
 
 	s.workers.Go(func() {
 		defer ccancel(nil)
@@ -1386,7 +1349,6 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	out.timing.Effort = c.effort
 	s.decidedFast(c, out, err)
 	r.winnerDone = true
-	r.winnerOut = out
 	r.winnerErr = err
 	t.worked = time.Now()
 
@@ -1479,6 +1441,9 @@ func (s *openAISession) acknowledgeFast(ctx context.Context, id, name, result st
 	if failed {
 		if t.fastBatch != nil {
 			t.fastBatch.failed = true
+			if !isCutResult(result) {
+				t.fastBatch.faulted = true
+			}
 			if isExecutorStopError(result) {
 				t.fastBatch.stopped = true
 			}
@@ -1491,7 +1456,7 @@ func (s *openAISession) acknowledgeFast(ctx context.Context, id, name, result st
 			r.winner.cancel(errStepFailed)
 		}
 		t.clearLink()
-	} else if isNoEffectResult(result) {
+	} else if isNoEffectResult(name, result) {
 		if t.fastBatch != nil {
 			t.fastBatch.noEffect = true
 		}
@@ -1529,12 +1494,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	if batch != nil {
 		if !batch.failed {
 			t.actionRounds++
-			if batch.local {
-				if t.localExecuted == nil {
-					t.localExecuted = make(map[string]bool)
-				}
-				t.localExecuted[batch.localKey] = true
-			} else {
+			if !batch.local {
 				t.modelActed = true
 			}
 		}
@@ -1552,10 +1512,11 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	}
 
 	// Update adaptive reasoning effort: low on failure/no effect/broken stream,
-	// none after success, capped at low.
-	streamErr := r != nil && r.winnerErr != nil
+	// none after success, capped at low. A step cut short by a correction, a
+	// pause or a cancellation is no failure, and neither is the stream we broke.
+	streamErr := r != nil && r.winnerErr != nil && (r.winner == nil || !r.winner.broken)
 	switch {
-	case batch.failed || batch.noEffect || streamErr:
+	case batch.faulted || batch.noEffect || streamErr:
 		t.effort = fastEffortLow
 	default:
 		t.effort = fastEffortNone
@@ -1656,17 +1617,12 @@ func (s *openAISession) flushDrainedFastBatch(t *desktopTurn) {
 	commitFastBatchHistory(t, batch)
 	if !batch.failed {
 		t.actionRounds++
-		if batch.local {
-			if t.localExecuted == nil {
-				t.localExecuted = make(map[string]bool)
-			}
-			t.localExecuted[batch.localKey] = true
-		} else {
+		if !batch.local {
 			t.modelActed = true
 		}
 	}
 	switch {
-	case batch.failed || batch.noEffect:
+	case batch.faulted || batch.noEffect:
 		t.effort = fastEffortLow
 	default:
 		t.effort = fastEffortNone

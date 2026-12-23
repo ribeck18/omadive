@@ -36,6 +36,9 @@ func testFastParser(line string) (Event, error) {
 	case strings.HasPrefix(line, "click "):
 		b, _ := json.Marshal(map[string]string{"label": strings.TrimPrefix(line, "click ")})
 		return Event{Kind: EventToolCall, Name: "click", Args: b}, nil
+	case strings.HasPrefix(line, "scroll "):
+		b, _ := json.Marshal(map[string]string{"direction": strings.TrimPrefix(line, "scroll ")})
+		return Event{Kind: EventToolCall, Name: "scroll", Args: b}, nil
 	case strings.HasPrefix(line, "launch "):
 		b, _ := json.Marshal(map[string]string{"app": strings.TrimPrefix(line, "launch ")})
 		return Event{Kind: EventToolCall, Name: "launch", Args: b}, nil
