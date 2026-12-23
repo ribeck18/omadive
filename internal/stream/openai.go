@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -63,12 +64,14 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 		ctx: lifetime, cancel: cancel, events: make(chan Event, 32),
 		asr: asr, speech: openAISpeech{endpoint: endpoint},
 		client: client, prompt: cfg.SystemPrompt, tools: cfg.Tools, memory: cfg.Memory,
+		parseCommand: cfg.ParseCommand, localCommand: cfg.LocalCommand,
 		onDecision: cfg.OnDecision, onHeard: cfg.OnHeard,
 	}
+	s.fastMode.Store(cfg.OpenAIFastMode)
 	if s.memory == nil {
 		s.memory = NewMemory()
 	}
-	if asr != nil && (p.ResponsesURL == "" || strings.HasPrefix(p.ResponsesURL, "ws")) {
+	if (asr != nil || s.FastLoop()) && (p.ResponsesURL == "" || strings.HasPrefix(p.ResponsesURL, "ws")) {
 		ready := make(chan struct{})
 		s.live = &liveResponses{ctx: lifetime, key: cfg.APIKey, url: strings.Replace(client.endpoint, "http", "ws", 1), ready: ready}
 		s.workers.Go(func() {
@@ -81,28 +84,55 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 }
 
 type openAISession struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	events chan Event
-	asr    *socket
-	client responsesClient
-	live   *liveResponses
-	tools  []ToolDecl
+	ctx          context.Context
+	cancel       context.CancelFunc
+	events       chan Event
+	queue        eventQueue // everything sent on events goes through here
+	asr          *socket
+	client       responsesClient
+	live         *liveResponses
+	tools        []ToolDecl
+	parseCommand func(string) (Event, error)
+	localCommand func(string) (Event, bool)
+	fastMode     atomic.Bool
+	inferFn      func(context.Context, *desktopTurn, uint64, decision) (responseOutput, error)
 
 	// Audio never waits on HTTP. If both locks are needed, take audioMu first.
 	audioMu sync.Mutex
 	pcm     pcm24
 	speech  openAISpeech
 
-	mu      sync.Mutex
-	workers sync.WaitGroup
-	prompt  string
-	frame   []byte
-	memory  *Memory
-	turn    *desktopTurn
+	mu        sync.Mutex
+	workers   sync.WaitGroup
+	prompt    string
+	promptVer uint64
+	frame     []byte
+	memory    *Memory
+	turn      *desktopTurn
+	paused    bool
+	roundSeq  uint64
+	localSeq  uint64
 
 	onDecision func(DecisionTiming)
 	onHeard    func(Heard)
+}
+
+func (s *openAISession) FastLoop() bool { return s.parseCommand != nil }
+
+func (s *openAISession) SetFastMode(fast bool) { s.fastMode.Store(fast) }
+
+func (s *openAISession) SetPaused(paused bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setPausedLocked(paused)
+}
+
+// requestClient returns a value copy of the immutable Responses client with
+// the live-reloaded fast tier applied per decision snapshot.
+func (s *openAISession) requestClient() responsesClient {
+	c := s.client
+	c.fast = s.fastMode.Load()
+	return c
 }
 
 func (s *openAISession) Events() <-chan Event { return s.events }
@@ -111,6 +141,9 @@ func (s *openAISession) Close() error {
 	s.cancel()
 	// The next session may start as soon as this returns.
 	s.mu.Lock()
+	if s.turn != nil {
+		s.turn.closeFastRound(nil)
+	}
 	s.archive(s.turn)
 	s.mu.Unlock()
 	if s.asr != nil {
@@ -119,38 +152,36 @@ func (s *openAISession) Close() error {
 	return nil
 }
 
+func (s *openAISession) pipe() eventPipe { return eventPipe{s.ctx, s.cancel, s.events} }
+
+// emit never waits for the executor, so it is safe under any session lock.
 func (s *openAISession) emit(e Event) {
-	if s.ctx.Err() != nil {
-		return
-	}
 	e.Err = redactKey(e.Err, s.client.key)
-	select {
-	case s.events <- e:
-	case <-s.ctx.Done():
-	}
+	s.queue.push(s.pipe(), e)
 }
 
 func (s *openAISession) run() {
-	defer close(s.events)
-	if s.asr == nil {
-		<-s.ctx.Done()
-	} else {
+	defer s.queue.close(s.pipe())
+	if s.asr != nil {
 		for s.ctx.Err() == nil {
 			b, err := s.asr.read(s.ctx)
 			if err == nil {
 				err = s.handle(b)
 			}
 			if err != nil {
-				s.emit(Event{Kind: EventError, Err: err})
+				// Ends the session, but not before the executor has the error.
+				s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(err, s.client.key)})
 				break
 			}
 		}
 	}
+	<-s.ctx.Done()
 	s.Close()
 	s.closeSpeech()
 	// Requests are started under mu only while the session is alive.
 	s.mu.Lock()
 	if s.turn != nil {
+		s.turn.closeFastRound(nil)
 		s.turn.cancel(nil)
 	}
 	s.mu.Unlock()

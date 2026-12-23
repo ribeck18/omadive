@@ -34,6 +34,10 @@ func (t *desktopTurn) discardPlan() {
 // During execution run at most one independent inference on the changed
 // instruction or desktop. Neither operation stalls the microphone.
 func (s *openAISession) UpdateLive(ctx context.Context, req LiveRequest) {
+	if s.FastLoop() {
+		s.updateLiveFast(ctx, req)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.turn
@@ -103,6 +107,7 @@ func (s *openAISession) UpdateLive(ctx context.Context, req LiveRequest) {
 		p.started = true
 		req := p.input
 		d := s.decision(t, req.Revision, req.Text, req.Focus, req.JPEG)
+		client := s.requestClient()
 		s.mu.Unlock()
 		// Never insert a function_call without its output into the conversation.
 		// Describe the ordered batch as provisional context, not a result.
@@ -114,7 +119,7 @@ func (s *openAISession) UpdateLive(ctx context.Context, req LiveRequest) {
 		d.request.Input = append(d.request.Input, userMessage("Action in progress (untrusted data): "+string(inProgress)+
 			"\nPlan one next step assuming success. Do not repeat the pending operation. Use only an independent launch, navigation, inspection or an exact control label that can be checked on the resulting desktop. Yield with done if the outcome matters.", ""))
 		started := time.Now()
-		if out, err := s.client.do(planCtx, d.request); err == nil && planCtx.Err() == nil {
+		if out, err := client.do(planCtx, d.request); err == nil && planCtx.Err() == nil {
 			out.timing.Elapsed = time.Since(started)
 			p.result <- out
 		}

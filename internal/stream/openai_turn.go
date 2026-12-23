@@ -58,6 +58,21 @@ type desktopTurn struct {
 	recovering   bool
 	actionRounds int
 	worked       time.Time // when the last decision or action ended
+
+	// Fast-loop state (unused when ParseCommand == nil).
+	invalidated     chan struct{}
+	effort          string // effective reasoning effort ("none" or "low")
+	linkEffort      string // effective effort active on link.id
+	linkPromptVer   uint64 // promptVer active on link.id
+	round           *fastRound
+	fastBatch       *fastBatch
+	lastActionAt    time.Time
+	provisional     bool
+	provisionalText string
+	liveUnavailable bool
+	modelActed      bool
+	localAttempted  map[string]bool
+	localExecuted   map[string]bool
 }
 
 // A pause splits one request into several speech items.
@@ -91,8 +106,18 @@ func (t *desktopTurn) segment(id string) *segment {
 // continues reports whether this request can still go on. The executor gives up
 // without a word at its step limit. Later speech must not revive that task.
 func (t *desktopTurn) continues() bool {
-	idle := t.finalized && t.inflight == nil && len(t.pending) == 0
+	idle := t.finalized && t.inflight == nil && t.round == nil && t.fastBatch == nil && !t.provisional && len(t.pending) == 0
 	return t.ctx.Err() == nil && !t.finished && !(idle && time.Since(t.worked) > abandonedAfter)
+}
+
+func (s *openAISession) turnContinues(t *desktopTurn) bool {
+	if t == nil || t.ctx.Err() != nil || t.finished {
+		return false
+	}
+	if s.FastLoop() && (s.paused || t.round != nil || t.fastBatch != nil || t.provisional || len(t.pending) > 0) {
+		return true
+	}
+	return t.continues()
 }
 
 // The next decision normally follows within half a second.
@@ -104,6 +129,7 @@ func (t *desktopTurn) resume(id string) {
 	t.id = id
 	t.heard = append(t.heard, segment{id: id})
 	t.committed, t.transcribed, t.handedOff, t.finalized, t.due, t.finished = false, false, false, false, false, false
+	t.provisional, t.provisionalText, t.liveUnavailable = false, "", false
 	t.done = ""
 }
 
@@ -138,10 +164,13 @@ func remember(history []exchange, items []any) []exchange {
 func (s *openAISession) UpdateContext(ctx context.Context, prompt string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.prompt = prompt
-	if s.turn != nil {
-		s.turn.discardPlan()
-		s.turn.link = responseLink{}
+	if prompt != s.prompt {
+		s.prompt = prompt
+		s.promptVer++
+		if s.turn != nil {
+			s.turn.discardPlan()
+			s.turn.clearLink()
+		}
 	}
 	return ctx.Err()
 }
@@ -152,9 +181,9 @@ func (s *openAISession) UpdateTools(ctx context.Context, tools []ToolDecl) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tools = tools
-	if s.turn != nil {
+	if !s.FastLoop() && s.turn != nil {
 		s.turn.discardPlan()
-		s.turn.link = responseLink{}
+		s.turn.clearLink()
 	}
 	return ctx.Err()
 }
@@ -166,6 +195,9 @@ func (s *openAISession) SendFrame(ctx context.Context, jpeg []byte) error {
 	frame := bytes.Clone(jpeg)
 	s.mu.Lock()
 	s.frame = frame
+	if s.FastLoop() {
+		s.onFastFrame(frame)
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -177,11 +209,18 @@ func (s *openAISession) newTurn(id string) *desktopTurn {
 		if id == "" {
 			cause = errReplaced
 		}
+		prev.closeFastRound(cause)
+		prev.invalidate()
 		prev.cancel(cause)
 		s.archive(prev)
 	}
 	ctx, cancel := context.WithCancelCause(s.ctx)
-	s.turn = &desktopTurn{id: id, ctx: ctx, cancel: cancel, started: time.Now(), heard: []segment{{id: id}}}
+	s.turn = &desktopTurn{
+		id: id, ctx: ctx, cancel: cancel, started: time.Now(),
+		heard:       []segment{{id: id}},
+		invalidated: make(chan struct{}),
+		effort:      fastEffortNone,
+	}
 	return s.turn
 }
 
@@ -213,6 +252,9 @@ func (s *openAISession) sendText(ctx context.Context, text string, ordered bool)
 	t.instruction, t.finalized = text, true
 	t.heard[0] = segment{text: text, final: true}
 	s.hear(Heard{Text: text, Typed: true})
+	if s.FastLoop() {
+		return s.startFastText(t, text)
+	}
 	return s.start(t, 0)
 }
 
@@ -254,15 +296,29 @@ func (s *openAISession) RespondLive(ctx context.Context, req LiveRequest) error 
 	if t.inflight != nil || len(t.pending) > 0 {
 		return ErrLiveBusy
 	}
+	if t.round != nil {
+		if s.FastLoop() && t.round.revision == 0 && t.round.winner == nil &&
+			(len(t.round.candidates) == 0 || !fastWordsExtend(t.round.asked, req.Text)) {
+			t.closeFastRound(errRetracted)
+		} else {
+			return ErrLiveBusy
+		}
+	}
 	if len(t.sent) != 0 {
 		return ErrLiveBusy
 	}
 	t.instruction, t.focus, t.jpeg = req.Text, req.Focus, req.JPEG
 	t.window = req.Window
 	l.revision = req.Revision
+	if s.FastLoop() {
+		t.setLiveWords(req.ID, req.Text)
+	}
 	if t.actionRounds == 0 && speechLeadIn.MatchString(req.Text) {
 		s.post(t, Event{Kind: EventTurnEnd, Live: req.Revision})
 		return nil
+	}
+	if s.FastLoop() {
+		return s.respondLiveFast(t, req)
 	}
 	return s.start(t, req.Revision)
 }
@@ -280,6 +336,9 @@ func (s *openAISession) FinalizeSpeech(ctx context.Context, id, progress, done s
 		return nil
 	}
 	t.progress, t.done, t.handedOff = progress, done, true
+	if s.FastLoop() {
+		return s.finishSpeechFast(t)
+	}
 	return s.finishSpeech(t)
 }
 
@@ -322,20 +381,28 @@ func (s *openAISession) handle(b []byte) error {
 		}
 		s.mu.Lock()
 		t := s.turn
-		if t != nil && t.continues() {
+		if t != nil && s.turnContinues(t) {
 			// A pause is not a new request. Nothing in progress is cancelled.
 			t.resume(e.ItemID)
+			if s.FastLoop() {
+				s.onFastSpeechResumed(t)
+			}
 			s.post(t, Event{Kind: EventSpeechStart, ID: e.ItemID, Continues: true, Words: t.before()})
 		} else {
 			t = s.newTurn(e.ItemID)
 			s.post(t, Event{Kind: EventSpeechStart, ID: e.ItemID})
-			s.prefill(t)
+			if s.FastLoop() {
+				s.prefillFast(t)
+			} else {
+				s.prefill(t)
+			}
 		}
 		s.mu.Unlock()
 		s.speechReady()
 	case "input_audio_buffer.committed":
 		s.audioMu.Lock()
 		defer s.audioMu.Unlock()
+		liveBroken := s.speech.vadID == e.ItemID && s.speech.turn == nil
 		if !s.commitSpeech(e.ItemID) {
 			return nil
 		}
@@ -343,8 +410,14 @@ func (s *openAISession) handle(b []byte) error {
 		defer s.mu.Unlock()
 		t := s.turn
 		t.committed = true
+		if liveBroken {
+			t.liveUnavailable = true
+		}
 		t.discardPlan()
 		s.post(t, Event{Kind: EventSpeechEnd, ID: t.id})
+		if s.FastLoop() {
+			s.onFastSpeechCommitted(t)
+		}
 		s.workers.Go(func() {
 			select {
 			case <-t.ctx.Done():
@@ -381,10 +454,14 @@ func (s *openAISession) handle(b []byte) error {
 		}
 		if t.id != e.ItemID {
 			// The user went on before this arrived. Their live words already
-			// stand in for it. Even so, it can turn out to be a "stop".
+			// stand in for it. Even so, it can turn out to be a "stop" or edit
+			// a word that an active fast-loop look/batch acted on.
 			if completed {
 				part.text, part.final = text, true
 				s.post(t, Event{Kind: EventTranscript, ID: e.ItemID, Text: text, Words: t.before(), Final: true})
+				if s.FastLoop() {
+					s.onFastEarlierSegmentFinal(t)
+				}
 			}
 			return nil
 		}
@@ -396,9 +473,13 @@ func (s *openAISession) handle(b []byte) error {
 		}
 		part.text, part.final = text, true
 		t.transcribed = true
-		t.instruction = t.said(t.heard)
+		finalWords := t.said(t.heard)
 		t.focus, t.jpeg = "", nil
-		s.post(t, Event{Kind: EventTranscript, ID: t.id, Text: text, Words: t.instruction, Final: true})
+		s.post(t, Event{Kind: EventTranscript, ID: t.id, Text: text, Words: finalWords, Final: true})
+		if s.FastLoop() {
+			return s.onFastFinalTranscript(t, finalWords)
+		}
+		t.instruction = finalWords
 		// Added words never stop a decision. Only a real change does, and
 		// only before it has started to act.
 		if t.inflight != nil && t.revision != 0 && len(t.sent) == 0 && !StillAsks(t.asked, t.instruction) {
@@ -423,7 +504,7 @@ func (s *openAISession) prefill(t *desktopTurn) {
 	if s.live == nil || s.ctx.Err() != nil {
 		return
 	}
-	req := s.client.request(s.prompt, thinking, s.tools)
+	req := s.requestClient().request(s.prompt, thinking, s.tools)
 	past, memory := s.memory.items()
 	req.Input = append(req.Input, past...)
 	req.Input = append(req.Input, userMessage("A spoken request is starting.", ""))
@@ -458,6 +539,9 @@ func (s *openAISession) prefill(t *desktopTurn) {
 }
 
 func (s *openAISession) SendToolResult(ctx context.Context, id, name, result string, silent bool) error {
+	if s.FastLoop() {
+		return s.sendToolResultFast(ctx, id, name, result, silent)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.turn
@@ -507,6 +591,9 @@ func (s *openAISession) SendToolResult(ctx context.Context, id, name, result str
 func (s *openAISession) Continue(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.FastLoop() {
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -565,7 +652,7 @@ const thinking = "low"
 // pixels to its previous decision. The same snapshot can stand alone
 // after a disconnect, a cache miss or a branch planned during execution.
 func (s *openAISession) decision(t *desktopTurn, revision uint64, words, focus string, jpeg []byte) decision {
-	req := s.client.request(s.prompt, thinking, s.tools)
+	req := s.requestClient().request(s.prompt, thinking, s.tools)
 	req.Include = []string{"reasoning.encrypted_content"}
 	past, memory := s.memory.items()
 	req.Input = append(req.Input, past...)
@@ -927,6 +1014,9 @@ func (s *openAISession) heardLive(id, text string) {
 	if s.turn != nil {
 		if part := s.turn.segment(id); part != nil && !part.final {
 			part.text = text
+			if s.FastLoop() {
+				s.onFastHeardLive(s.turn)
+			}
 		}
 	}
 }

@@ -99,6 +99,10 @@ func (s *openAISession) archive(t *desktopTurn) {
 		return
 	}
 	t.archived = true
+	if s.FastLoop() {
+		s.archiveFast(t)
+		return
+	}
 	p := pastRequest{at: t.started, text: t.instruction, finished: t.finished && t.inflight == nil && len(t.pending) == 0}
 	if t.committed && !t.transcribed {
 		p.id = t.id
@@ -116,6 +120,34 @@ func (s *openAISession) archive(t *desktopTurn) {
 	for _, id := range ids {
 		p.items = append(p.items, map[string]string{"type": "function_call_output", "call_id": id,
 			"output": "Interrupted by the user. It may or may not have taken effect."})
+	}
+	if p.text != "" || p.id != "" || len(p.items) != 0 {
+		s.memory.add(p)
+	}
+}
+
+// archiveFast saves plaintext turns using brief normal assistant/user messages
+// (never function_call / function_call_output) and omits configuration_update
+// items so archived memory never carries an effort override into later turns.
+func (s *openAISession) archiveFast(t *desktopTurn) {
+	p := pastRequest{
+		at:       t.started,
+		text:     t.instruction,
+		finished: t.finished && t.round == nil && t.fastBatch == nil && len(t.pending) == 0,
+	}
+	if t.committed && !t.transcribed {
+		p.id = t.id
+	}
+	for _, x := range t.history {
+		for _, item := range x.items {
+			if isConfigUpdate(item) {
+				continue
+			}
+			p.items = append(p.items, item)
+		}
+	}
+	if t.fastBatch != nil || len(t.pending) > 0 {
+		p.items = append(p.items, formatInterruptedFastBatch(t.fastBatch, t.pending)...)
 	}
 	if p.text != "" || p.id != "" || len(p.items) != 0 {
 		s.memory.add(p)

@@ -182,22 +182,15 @@ func (s *openAISession) publishLive(e Event) {
 		return
 	}
 	l := &s.speech
-	// Leave room for an ASR failure even during a flood of partials.
-	if !l.ready || e.Kind == EventLiveTranscript && len(s.events) >= cap(s.events)-1 {
+	if !l.ready {
 		l.held = e
 		return
 	}
 	l.held = Event{}
-	select {
-	case s.events <- e:
-	default:
-		if e.Kind == EventLiveTranscript {
-			l.held = e
-		} else {
-			// Primary events filled the channel. Deliver the tagged failure
-			// without holding up the microphone, even if the turn has ended.
-			l.workers.Go(func() { s.emit(e) })
-		}
+	if e.Kind != EventLiveTranscript {
+		s.emit(e)
+	} else if !s.queue.offer(s.pipe(), e) {
+		l.held = e
 	}
 }
 
