@@ -963,8 +963,17 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					r.request.speechStarted.Store(received.UnixNano())
 				}
 			case stream.EventLiveTranscript:
-				if r.speech == nil || e.ID != r.speech.id {
+				if e.ID != speechID {
 					continue
+				}
+				if r.speech == nil || r.speech.committed != "" {
+					// The caption of a short utterance can follow its end. The
+					// session acts on it by itself. Without these words, the
+					// calls answering them would look outdated.
+					if e.Words != "" {
+						latestWords = e.Words
+					}
+					break
 				}
 				words := joinWords(r.speech.before, e.Text)
 				if r.speech.corrected(words) {
