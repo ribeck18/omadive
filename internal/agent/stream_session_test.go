@@ -584,3 +584,118 @@ func TestUntaggedStopIsOnlyFinalAtSpeechEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStreamSessionToolCancelOrderAndSuppression(t *testing.T) {
+	cases := []struct {
+		name  string
+		empty bool
+		ids   func(slow, q1, q2 string) []string
+	}{
+		{
+			name: "running_then_queued",
+			ids:  func(slow, q1, q2 string) []string { return []string{slow, q1, q2} },
+		},
+		{
+			name: "queued_then_running",
+			ids:  func(slow, q1, q2 string) []string { return []string{q2, q1, slow} },
+		},
+		{
+			name: "interleaved",
+			ids:  func(slow, q1, q2 string) []string { return []string{q1, slow, q2} },
+		},
+		{
+			name:  "empty_ids_reset",
+			empty: true,
+			ids:   func(_, _, _ string) []string { return nil },
+		},
+	}
+	const rounds = 10
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newStreamRig()
+			entered := make(chan struct{}, 1)
+			r.s.Hands.TypeText = func(ctx context.Context, _ string) error {
+				entered <- struct{}{}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			cancel, done := r.run(t, true)
+			wantLog := make([]string, 0, rounds)
+			for i := range rounds {
+				slow := fmt.Sprintf("slow-%d", i)
+				q1 := fmt.Sprintf("q1-%d", i)
+				q2 := fmt.Sprintf("q2-%d", i)
+				next := fmt.Sprintf("new-%d", i)
+				r.events <- call(slow, "type", `{"text":"hi"}`)
+				streamRead(t, entered)
+				r.events <- call(q1, "click", clickArgs)
+				r.events <- call(q2, "key", `{"combo":"Return"}`)
+				r.events <- stream.Event{Kind: stream.EventToolCancel, IDs: tc.ids(slow, q1, q2)}
+				if tc.empty {
+					r.events <- stream.Event{Kind: stream.EventSpeechStart}
+					r.events <- stream.Event{Kind: stream.EventTranscript, Text: "go"}
+					r.events <- stream.Event{Kind: stream.EventSpeechEnd}
+				}
+				r.events <- call(next, "key", `{"combo":"super+space"}`)
+				r.expect(t, next+" true ok")
+				wantLog = append(wantLog, "combo super+space")
+			}
+			cancel(nil)
+			streamRead(t, done)
+			if !slices.Equal(r.keys.log, wantLog) {
+				t.Fatalf("keys = %v, want %v", r.keys.log, wantLog)
+			}
+		})
+	}
+}
+
+func TestStreamSessionPartialCancelAndInvalidationAck(t *testing.T) {
+	t.Run("partial_batch_cancel_drops_remaining_with_error", func(t *testing.T) {
+		r := newStreamRig()
+		entered := make(chan struct{})
+		r.s.Hands.TypeText = func(ctx context.Context, _ string) error {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		cancel, done := r.run(t, true)
+		slow := call("slow", "type", `{"text":"hi"}`)
+		slow.MoreInBatch = true
+		r.events <- slow
+		streamRead(t, entered)
+		r.events <- call("queued", "click", clickArgs)
+		r.events <- stream.Event{Kind: stream.EventToolCancel, IDs: []string{"slow"}}
+		r.expect(t, "queued false ERROR")
+		cancel(nil)
+		streamRead(t, done)
+		if len(r.keys.log) != 0 {
+			t.Fatalf("unexpected desktop actions: %v", r.keys.log)
+		}
+	})
+
+	t.Run("execution_only_invalidation_still_acks", func(t *testing.T) {
+		r := newStreamRig()
+		entered := make(chan struct{})
+		r.s.Hands.TypeText = func(ctx context.Context, _ string) error {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		cancel, done := r.run(t, true)
+		inv := make(chan struct{})
+		slow := call("slow", "type", `{"text":"hi"}`)
+		slow.Invalidated = inv
+		r.events <- slow
+		streamRead(t, entered)
+		queued := call("queued", "click", clickArgs)
+		queued.Invalidated = inv
+		r.events <- queued
+		close(inv)
+		r.expect(t, "slow false ERROR", "queued false ERROR")
+		cancel(nil)
+		streamRead(t, done)
+		if len(r.keys.log) != 0 {
+			t.Fatalf("unexpected desktop actions: %v", r.keys.log)
+		}
+	})
+}

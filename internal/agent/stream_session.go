@@ -199,6 +199,7 @@ type streamJob struct {
 	invalidated                <-chan struct{} // closed by session on correction or pause
 	pauseGen                   uint64          // request pause generation at arrival
 	dropped                    atomic.Bool     // invalidated or paused before completion
+	cancelled                  atomic.Bool     // cancelled by the provider; do not run or deliver a result
 	frame                      []byte          // exact e.Frame bytes from the tool call event
 	timing                     StreamTiming
 	action                     Action
@@ -256,6 +257,7 @@ type streamRun struct {
 	pushFrame     chan framePush
 	pauseResumed  chan pauseResume
 	pausing       sync.Mutex // held from stopping input until the session is paused
+	cancelling    sync.Mutex // held while marking and cancelling a batch of provider tool calls
 	plans         chan planRequest
 	failures      chan planFailure
 	revision      uint64
@@ -788,12 +790,16 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 	}
 	reset := func(authorized bool) {
 		clearPauseLocal()
-		r.request.cancel()
-		r.request, r.speech = newDesktopRequest(ctx), nil
+		r.cancelling.Lock()
 		for _, p := range pending {
-			p.cancelExec()
+			p.job.cancelled.Store(true)
+		}
+		r.request.cancel()
+		for _, p := range pending {
 			p.cancelDelivery()
 		}
+		r.cancelling.Unlock()
+		r.request, r.speech = newDesktopRequest(ctx), nil
 		active, r.steps, transcript, reply, latestWords, hadTool, finishing = authorized, 0, "", "", "", false, false
 		finishingReq, finishingPart = nil, 0
 		batch = new(streamBatch)
@@ -891,7 +897,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				return err
 			}
 		case j := <-r.finished:
-			if j.request == r.request && j.ctx.Err() == nil {
+			if j.request == r.request && !j.cancelled.Load() && j.ctx.Err() == nil {
 				if j.step > 0 && !j.pressPossible && (errors.Is(j.timing.Err, errSpeechChanged) || errors.Is(j.timing.Err, errInvalidated) || errors.Is(j.timing.Err, errPaused)) {
 					r.steps-- // superseded or paused before dispatch, no input consumed
 				}
@@ -1136,12 +1142,19 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 						continue
 					}
 					reset(false)
-				}
-				for _, id := range e.IDs {
-					if p, ok := pending[id]; ok {
-						p.cancelExec()
-						p.cancelDelivery()
+				} else {
+					r.cancelling.Lock()
+					for _, id := range e.IDs {
+						if p, ok := pending[id]; ok {
+							p.job.cancelled.Store(true)
+						}
 					}
+					for _, id := range e.IDs {
+						if p, ok := pending[id]; ok {
+							p.cancelDelivery()
+						}
+					}
+					r.cancelling.Unlock()
 				}
 			}
 			if r.OnStream != nil {
@@ -1375,6 +1388,8 @@ func (j *streamJob) isPaused() bool {
 
 func (j *streamJob) abortedErr() error {
 	switch {
+	case j.cancelled.Load():
+		return context.Canceled
 	case j.isPaused():
 		return errPaused
 	case j.isInvalidated():
@@ -1391,7 +1406,7 @@ func (j *streamJob) abortedErr() error {
 }
 
 func (j *streamJob) canFinish() bool {
-	return j.ctx.Err() == nil && (j.execution == nil || j.execution.Err() == nil) &&
+	return !j.cancelled.Load() && j.ctx.Err() == nil && (j.execution == nil || j.execution.Err() == nil) &&
 		!j.isInvalidated() && !j.dropped.Load() && !j.isPaused()
 }
 
@@ -1443,6 +1458,8 @@ func (r *streamRun) execute(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case j := <-r.jobs:
+			r.cancelling.Lock()
+			r.cancelling.Unlock() // only waits for a cancellation batch under way
 			if j.finalize != "" {
 				if j.ctx.Err() == nil {
 					if err := r.handoff(ctx, j); err != nil {
@@ -1451,7 +1468,7 @@ func (r *streamRun) execute(ctx context.Context) error {
 				}
 				continue
 			}
-			if j.ctx.Err() == nil {
+			if !j.cancelled.Load() && j.ctx.Err() == nil {
 				if err := j.abortedErr(); err != nil {
 					j.timing.Err = err
 					j.complete, j.terminal = false, false
@@ -1501,7 +1518,7 @@ func (r *streamRun) execute(ctx context.Context) error {
 					j.ctx = delivery
 				}
 			}
-			if j.timing.Err != nil || j.ctx.Err() != nil || (j.execution != nil && j.execution.Err() != nil) || j.isInvalidated() || j.isPaused() {
+			if j.timing.Err != nil || j.cancelled.Load() || j.ctx.Err() != nil || (j.execution != nil && j.execution.Err() != nil) || j.isInvalidated() || j.isPaused() {
 				j.batch.failed = true
 			}
 			select {
@@ -1776,7 +1793,7 @@ func (r *streamRun) respond(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case j := <-r.results:
-			if j.ctx.Err() != nil {
+			if j.cancelled.Load() || j.ctx.Err() != nil {
 				r.finished <- j
 				continue
 			}
@@ -1852,7 +1869,7 @@ func (r *streamRun) respond(ctx context.Context) error {
 		case <-fallback:
 		case <-cancelled:
 		}
-		if !wait.early && wait.ctx.Err() == nil {
+		if !wait.early && !wait.cancelled.Load() && wait.ctx.Err() == nil {
 			if err := cont.Continue(ctx); err != nil {
 				return err
 			}
