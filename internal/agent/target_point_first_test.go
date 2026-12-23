@@ -1,0 +1,868 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/ribeck18/omadive/internal/grounding"
+	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/input"
+	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/stream"
+)
+
+type fastLoopPreviewRig struct {
+	*streamRig
+	fast     bool
+	answers  []string
+	err      error
+	calls    int
+	texts    []string
+	onVerify func(call int, req stream.PreviewRequest)
+}
+
+func (s *fastLoopPreviewRig) FastLoop() bool { return s.fast }
+
+func (s *fastLoopPreviewRig) Preview(ctx context.Context, req stream.PreviewRequest) (json.RawMessage, error) {
+	s.calls++
+	s.texts = append(s.texts, req.Text)
+	if s.onVerify != nil {
+		s.onVerify(s.calls, req)
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(req.JPEG))
+	if err != nil || req.Tool.Name != "verify" || cfg.Width != 384 || cfg.Height != 224 {
+		return nil, errors.New("bad preview request")
+	}
+	if len(s.answers) == 0 {
+		return json.RawMessage(`{"match":true}`), nil
+	}
+	idx := min(s.calls-1, len(s.answers)-1)
+	return json.RawMessage(s.answers[idx]), nil
+}
+
+type fastLoopNoPreviewRig struct {
+	*streamRig
+	fast bool
+}
+
+func (s *fastLoopNoPreviewRig) FastLoop() bool { return s.fast }
+
+func pointTestShot(t testing.TB, mon hypr.Monitor, w, h int, taken time.Time, mutate func(*image.RGBA)) *screen.Shot {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{240, 244, 248, 255}), image.Point{}, draw.Src)
+	// Draw a clear target box around (512, 340) and (250, 500) on 0..1000.
+	for _, pt := range [][2]float64{{512, 340}, {250, 500}, {500, 500}} {
+		cx, cy := int(pt[0]*float64(w)/1000), int(pt[1]*float64(h)/1000)
+		draw.Draw(img, image.Rect(cx-24, cy-12, cx+24, cy+12), image.NewUniform(color.RGBA{40, 100, 210, 255}), image.Point{}, draw.Src)
+	}
+	if mutate != nil {
+		mutate(img)
+	}
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: 70}); err != nil {
+		t.Fatal(err)
+	}
+	return &screen.Shot{
+		JPEG:      b.Bytes(),
+		Width:     w,
+		Height:    h,
+		Monitor:   mon,
+		StartedAt: taken,
+		TakenAt:   taken,
+	}
+}
+
+func cloneShotWithTime(src *screen.Shot, taken time.Time) *screen.Shot {
+	cp := *src
+	cp.StartedAt, cp.TakenAt = taken, taken
+	return &cp
+}
+
+func newPointFirstRig(t testing.TB) (*streamRig, *fastLoopPreviewRig, *screen.Shot, *hypr.Window) {
+	t.Helper()
+	r := newStreamRig()
+	mon := hypr.Monitor{Name: "DP-1", X: -2560, Y: 100, Width: 5120, Height: 2880, Scale: 2}
+	t0 := time.Now()
+	saw := pointTestShot(t, mon, 640, 360, t0, nil)
+	r.latest.Store(saw)
+	w := &hypr.Window{Address: "win-1", Class: "app", Title: "Workspace", At: [2]int{-2560, 100}, Size: [2]int{2560, 1440}}
+	v := &fastLoopPreviewRig{streamRig: r, fast: true}
+	r.s.Session = v
+	r.s.GroundClicks = true
+	r.s.FocusedWindow = func() (*hypr.Window, error) {
+		cp := *w
+		return &cp, nil
+	}
+	r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+		t.Errorf("label capture should not run for supplied points")
+		return nil, errors.New("unexpected label capture")
+	}
+	r.s.CapturePoint = func(_ context.Context, got hypr.Monitor) (*screen.Shot, error) {
+		if got != mon {
+			return nil, errors.New("wrong monitor")
+		}
+		return cloneShotWithTime(saw, time.Now()), nil
+	}
+	return r, v, saw, w
+}
+
+func TestPointFirstRiskClassification(t *testing.T) {
+	for _, label := range []string{
+		"Send", "Delete", "Delete…", "Buy now", "SUBMIT ORDER", "Pay $19",
+		"Purchase", "Checkout", "Transfer", "Publish", "Post", "Confirm",
+		"Approve", "Authorize", "Revoke", "Merge", "Deploy", "Uninstall",
+		"Format", "Wipe", "Erase", "Destroy", "Trash", "Remove",
+		"Sign out", "Log out", "Shut down", "Power off", "Place order", "Move to trash",
+	} {
+		if !pointNeedsVerify(Action{Op: "click", Label: label}, "") {
+			t.Errorf("irreversible label %q did not require close-up", label)
+		}
+	}
+
+	for _, label := range []string{
+		"OK", "Okay", "Save", "Apply", "Update", "Yes", "No",
+		"Continue", "Proceed", "Finish", "Done",
+		"Close", "Back", "Forward", "Cancel", "Restart", "Reboot",
+		"Next", "Previous", "Skip", "Dismiss",
+		"Compose", "Issues", "Pull requests", "Settings", "Search mail",
+		"README.md", "Senders", "Watch later", "Checkouts",
+		"Reply", "Comment", "Share",
+		"Café", "設定", "Menü", "Suivant", "42", "×",
+	} {
+		if pointNeedsVerify(Action{Op: "click", Label: label}, "") {
+			t.Errorf("ordinary/non-English label %q should not force close-up", label)
+		}
+	}
+
+	for _, icon := range []string{"pencil", "close x", "back arrow", "settings gear", "OK"} {
+		if !pointNeedsVerify(Action{Op: "click", Icon: icon}, "") {
+			t.Errorf("click_icon %q must always require close-up", icon)
+		}
+	}
+
+	for _, instr := range []string{
+		"send the email", "sending it now", "delete that file", "deleting the draft",
+		"buy it now", "buying this item", "pay for the order", "submit the form",
+		"transfer 50 dollars", "sign out", "signing out", "log out",
+		"shut down the computer", "merge the pull request", "deploy to production",
+		"uninstall this app", "move to trash", "confirm the payment",
+	} {
+		if !pointNeedsVerify(Action{Op: "click"}, instr) {
+			t.Errorf("bare point with irreversible instruction %q did not require close-up", instr)
+		}
+	}
+
+	for _, instr := range []string{
+		"", "   ", "click 512 340", "click the blue square", "move to e4",
+		"move forward", "click the empty square", "click the green block",
+		"place a stone on the board", "click OK", "save the document",
+		"close the dialog", "cancel", "restart level", "設定を開く",
+	} {
+		if pointNeedsVerify(Action{Op: "click"}, instr) {
+			t.Errorf("bare point with ordinary/game instruction %q should not force close-up", instr)
+		}
+	}
+}
+
+func TestPointFirstSuppliedCoordinatesSkipLabelSearchAndClick(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, instr string
+		wantX, wantY      float64
+		wantBtn           input.Button
+		wantCount         int
+	}{
+		{"labeled-compose", `{"label":"Compose","x":250,"y":500}`, "open compose", -1920, 820, input.Left, 1},
+		{"everyday-ok", `{"label":"OK","x":250,"y":500}`, "click OK", -1920, 820, input.Left, 1},
+		{"everyday-save", `{"label":"Save","x":250,"y":500}`, "save file", -1920, 820, input.Left, 1},
+		{"everyday-close", `{"label":"Close","x":250,"y":500}`, "close popup", -1920, 820, input.Left, 1},
+		{"everyday-cancel", `{"label":"Cancel","x":250,"y":500}`, "cancel dialog", -1920, 820, input.Left, 1},
+		{"everyday-restart", `{"label":"Restart","x":250,"y":500}`, "restart game", -1920, 820, input.Left, 1},
+		{"non-english-label", `{"label":"設定","x":250,"y":500}`, "open settings", -1920, 820, input.Left, 1},
+		{"bare-game-target", `{"x":512,"y":340}`, "", -2560 + 512*2.56, 100 + 340*1.44, input.Left, 1},
+		{"bare-game-instruction", `{"x":512,"y":340,"button":"right","count":2}`, "move to e4", -2560 + 512*2.56, 100 + 340*1.44, input.Right, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, v, saw, _ := newPointFirstRig(t)
+			keys := &captureKeys{}
+			r.s.Hands.Keys = keys
+			// Simulate an unrelated screen update in the top-right corner so
+			// Unchanged exercises actual pixel comparison, not just bytes.Equal.
+			clockTick := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+				draw.Draw(img, image.Rect(580, 4, 636, 20), image.Black, image.Point{}, draw.Src)
+			})
+			var captures int
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				captures++
+				return clockTick, nil
+			}
+			a, err := ParseStreamTool("click", []byte(tc.args))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			job := &streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw, instruction: tc.instr}
+			run := streamRun{StreamSession: &r.s}
+			out, err := run.groundedClick(job)
+			if err != nil || out != "click dispatched" {
+				t.Fatalf("got %q, %v", out, err)
+			}
+			if job.timing.Targeting != "point" || v.calls != 0 || captures != 1 {
+				t.Fatalf("targeting=%q verify=%d captures=%d", job.timing.Targeting, v.calls, captures)
+			}
+			if keys.button != tc.wantBtn || keys.count != tc.wantCount {
+				t.Fatalf("button=%v count=%d, want %v %d", keys.button, keys.count, tc.wantBtn, tc.wantCount)
+			}
+			if gx, gy, _ := r.ptr.CursorPos(); math.Abs(gx-tc.wantX) > 1e-6 || math.Abs(gy-tc.wantY) > 1e-6 {
+				t.Fatalf("cursor at (%v,%v), want (%v,%v)", gx, gy, tc.wantX, tc.wantY)
+			}
+		})
+	}
+}
+
+func TestPointFirstDoesNotWaitOnDrawnPointer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		p, k := &drawnPointer{}, &timedKeys{}
+		r.s.Hands.Pointer, r.s.Hands.Keys = p, k
+		a, err := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		start := time.Now()
+		run := streamRun{StreamSession: &r.s}
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw}); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := k.at.Sub(start); elapsed != 0 {
+			t.Fatalf("fast click waited %v for drawn pointer", elapsed)
+		}
+		if !slices.Equal(p.log, []string{"warp", "land"}) {
+			t.Fatalf("pointer log = %v, want [warp land]", p.log)
+		}
+	})
+}
+
+func TestPointFirstLatestFallbackRequiresFreshFrame(t *testing.T) {
+	t.Run("same-old-screenshot-refused", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		r.s.CapturePoint = nil // FastLoop() == true, no CapturePoint
+		r.latest.Store(saw)    // exact same old screenshot
+		a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := streamRun{StreamSession: &r.s}
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw}); !errors.Is(err, errTargetChanged) {
+			t.Fatalf("expected errTargetChanged for stale same shot, got %v", err)
+		}
+		if len(r.keys.log) != 0 {
+			t.Fatalf("clicked despite missing fresh capture: %v", r.keys.log)
+		}
+	})
+
+	t.Run("cloned-same-timestamp-refused", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		r.s.CapturePoint = nil
+		// Simulates shownFrames.find cloning the same old screenshot.
+		cloned := cloneShotWithTime(saw, saw.TakenAt)
+		r.latest.Store(cloned)
+		a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := streamRun{StreamSession: &r.s}
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: cloned}); !errors.Is(err, errTargetChanged) {
+			t.Fatalf("expected errTargetChanged for same-timestamp clone, got %v", err)
+		}
+		if len(r.keys.log) != 0 {
+			t.Fatal(r.keys.log)
+		}
+	})
+
+	t.Run("newer-matching-latest-accepted", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		r.s.CapturePoint = nil
+		fresh := cloneShotWithTime(saw, saw.TakenAt.Add(20*time.Millisecond))
+		r.latest.Store(fresh)
+		a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := streamRun{StreamSession: &r.s}
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: fresh}); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.keys.log) != 1 {
+			t.Fatalf("expected 1 click, got %v", r.keys.log)
+		}
+	})
+
+	t.Run("slow-verify-without-new-latest-refused", func(t *testing.T) {
+		r, v, saw, _ := newPointFirstRig(t)
+		r.s.CapturePoint = nil
+		fresh := cloneShotWithTime(saw, saw.TakenAt.Add(20*time.Millisecond))
+		r.latest.Store(fresh)
+		a, _ := ParseStreamTool("click", []byte(`{"label":"Delete","x":250,"y":500}`))
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := streamRun{StreamSession: &r.s}
+		// After slow verify, Latest() still holds the pre-verify frame -> must refuse!
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: fresh}); !errors.Is(err, errTargetChanged) {
+			t.Fatalf("expected errTargetChanged when no fresh frame arrived after verify, got %v", err)
+		}
+		if v.calls != 1 || len(r.keys.log) != 0 {
+			t.Fatalf("verify=%d clicks=%v", v.calls, r.keys.log)
+		}
+	})
+}
+
+func TestPointFirstIrreversibleAndIconRequireCloseupAndRecheck(t *testing.T) {
+	cases := []struct {
+		name, tool, args, instr, wantTargeting, wantText string
+	}{
+		{"send-label", "click", `{"label":"Send","x":250,"y":500}`, "", "point-check", "Send"},
+		{"delete-label", "click", `{"label":"Delete","x":250,"y":500}`, "", "point-check", "Delete"},
+		{"buy-label", "click", `{"label":"Buy now","x":250,"y":500}`, "", "point-check", "Buy now"},
+		{"bare-irreversible-instruction", "click", `{"x":512,"y":340}`, "send the email", "point-check", "send the email"},
+		{"click-icon", "click_icon", `{"target":"pencil","x":500,"y":500}`, "", "icon", "pencil"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/confirmed", func(t *testing.T) {
+			r, v, saw, _ := newPointFirstRig(t)
+			var captures int
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				captures++
+				return cloneShotWithTime(saw, time.Now()), nil
+			}
+			a, err := ParseStreamTool(tc.tool, []byte(tc.args))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			job := &streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw, instruction: tc.instr}
+			run := streamRun{StreamSession: &r.s}
+			if out, err := run.groundedClick(job); err != nil || out != "click dispatched" {
+				t.Fatalf("got %q, %v", out, err)
+			}
+			// Capture 1: before verify; Capture 2: post-verify recheck; Capture 3: hover check.
+			if job.timing.Targeting != tc.wantTargeting || v.calls != 1 || captures != 3 || len(r.keys.log) != 1 {
+				t.Fatalf("targeting=%q verify=%d captures=%d clicks=%v", job.timing.Targeting, v.calls, captures, r.keys.log)
+			}
+			if !strings.Contains(v.texts[0], tc.wantText) {
+				t.Fatalf("verify prompt %q missing %q", v.texts[0], tc.wantText)
+			}
+		})
+
+		t.Run(tc.name+"/changed-during-slow-verify", func(t *testing.T) {
+			r, v, saw, _ := newPointFirstRig(t)
+			moved := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Second), func(img *image.RGBA) {
+				draw.Draw(img, img.Bounds(), image.Black, image.Point{}, draw.Src)
+			})
+			var captures int
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				captures++
+				if captures >= 2 {
+					return moved, nil
+				}
+				return cloneShotWithTime(saw, time.Now()), nil
+			}
+			a, _ := ParseStreamTool(tc.tool, []byte(tc.args))
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			run := streamRun{StreamSession: &r.s}
+			if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw, instruction: tc.instr}); !errors.Is(err, errTargetChanged) {
+				t.Fatalf("expected errTargetChanged after target changed during verify, got %v", err)
+			}
+			if v.calls != 1 || captures != 2 || len(r.keys.log) != 0 {
+				t.Fatalf("verify=%d captures=%d clicks=%v", v.calls, captures, r.keys.log)
+			}
+			// Cursor must never have moved onto the changed target.
+			if x, y, _ := r.ptr.CursorPos(); x != 0 || y != 0 {
+				t.Fatalf("cursor moved to (%v,%v) despite failed post-verify recheck", x, y)
+			}
+		})
+
+		t.Run(tc.name+"/rejected-closeup", func(t *testing.T) {
+			r, v, saw, _ := newPointFirstRig(t)
+			v.answers = []string{`{"match":false}`}
+			a, _ := ParseStreamTool(tc.tool, []byte(tc.args))
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			run := streamRun{StreamSession: &r.s}
+			if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw, instruction: tc.instr}); !errors.Is(err, errCheckRejected) {
+				t.Fatalf("expected errCheckRejected, got %v", err)
+			}
+			if len(r.keys.log) != 0 {
+				t.Fatal(r.keys.log)
+			}
+		})
+	}
+}
+
+func TestPointFirstHoverChecksOnVerifiedClick(t *testing.T) {
+	for _, mode := range []string{"hover-style-ok", "hover-moved-rejected", "hover-never-settles"} {
+		t.Run(mode, func(t *testing.T) {
+			r, v, saw, _ := newPointFirstRig(t)
+			hovered := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Second), func(img *image.RGBA) {
+				draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{80, 80, 90, 255}), image.Point{}, draw.Src)
+			})
+			if mode == "hover-moved-rejected" {
+				v.answers = []string{`{"match":true}`, `{"match":false}`}
+			} else {
+				v.answers = []string{`{"match":true}`, `{"match":true}`}
+			}
+			n := 0
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				n++
+				switch {
+				case n <= 2:
+					return cloneShotWithTime(saw, time.Now()), nil
+				case mode == "hover-never-settles" && n%2 == 0:
+					return cloneShotWithTime(saw, time.Now()), nil
+				default:
+					return cloneShotWithTime(hovered, time.Now()), nil
+				}
+			}
+			a, _ := ParseStreamTool("click_icon", []byte(`{"target":"pencil","x":500,"y":500}`))
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			run := streamRun{StreamSession: &r.s}
+			_, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw})
+			if mode == "hover-style-ok" {
+				if err != nil || len(r.keys.log) != 1 || v.calls != 2 {
+					t.Fatalf("got err=%v clicks=%v verify=%d", err, r.keys.log, v.calls)
+				}
+				return
+			}
+			if !errors.Is(err, errTargetChanged) || len(r.keys.log) != 0 {
+				t.Fatalf("mode %s: err=%v clicks=%v", mode, err, r.keys.log)
+			}
+		})
+	}
+}
+
+func TestPointFirstRefusals(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(t *testing.T, r *streamRig, v *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, d *desktopRequest, cancel context.CancelCauseFunc) (Action, *screen.Shot)
+		wantErr error
+	}{
+		{
+			name: "missing-saw",
+			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, _ *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				return a, nil
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "stripped-saw-no-jpeg",
+			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				bad := *saw
+				bad.JPEG = nil
+				return a, &bad
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "corrupt-saw-jpeg",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				bad := *saw
+				bad.JPEG = []byte("A")
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+					return cloneShotWithTime(&bad, time.Now()), nil
+				}
+				return a, &bad
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "capture-point-error-no-fallback",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				r.latest.Store(cloneShotWithTime(saw, time.Now().Add(time.Second)))
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+					return nil, errors.New("capture failed")
+				}
+				return a, saw
+			},
+		},
+		{
+			name: "stale-capture-older-than-saw",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+					return cloneShotWithTime(saw, saw.TakenAt.Add(-time.Second)), nil
+				}
+				return a, saw
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "moved-target",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				moved := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+					cx, cy := int(512*float64(saw.Width)/1000), int(340*float64(saw.Height)/1000)
+					draw.Draw(img, image.Rect(cx-10, cy-10, cx+10, cy+10), image.Black, image.Point{}, draw.Src)
+				})
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return moved, nil }
+				return a, saw
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "mismatched-dimensions",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				other := pointTestShot(t, saw.Monitor, 320, 180, time.Now().Add(time.Millisecond), nil)
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return other, nil }
+				return a, saw
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "monitor-changed",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				other := *saw
+				other.Monitor.Name = "DP-2"
+				r.latest.Store(&other)
+				return a, saw
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "outside-focused-window",
+			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":900,"y":500}`))
+				w.Size[0] = 600
+				return a, saw
+			},
+			wantErr: errOutsideWindow,
+		},
+		{
+			name: "changed-focus-before-press",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				calls := 0
+				r.s.FocusedWindow = func() (*hypr.Window, error) {
+					calls++
+					cp := *w
+					if calls > 1 {
+						cp.Address = "win-2"
+					}
+					return &cp, nil
+				}
+				return a, saw
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "changed-window-title-tab-switch",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				calls := 0
+				r.s.FocusedWindow = func() (*hypr.Window, error) {
+					calls++
+					cp := *w
+					if calls > 1 {
+						cp.Title = "Different Tab"
+					}
+					return &cp, nil
+				}
+				return a, saw
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "resized-window-before-press",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				calls := 0
+				r.s.FocusedWindow = func() (*hypr.Window, error) {
+					calls++
+					cp := *w
+					if calls > 1 {
+						cp.Size[0] -= 40
+					}
+					return &cp, nil
+				}
+				return a, saw
+			},
+			wantErr: errTargetChanged,
+		},
+		{
+			name: "overlay-ignore-target",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				r.s.IgnoreTarget = func(*screen.Shot, float64, float64) bool { return true }
+				return a, saw
+			},
+			wantErr: errOutsideWindow,
+		},
+		{
+			name: "overlay-own-areas",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				gx, gy := saw.ToGlobalNorm(512, 340)
+				r.s.OwnAreas = func(hypr.Monitor) []image.Rectangle {
+					return []image.Rectangle{image.Rect(int(gx)-20, int(gy)-20, int(gx)+20, int(gy)+20)}
+				}
+				return a, saw
+			},
+			wantErr: errOutsideWindow,
+		},
+		{
+			name: "cursor-miss",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				r.s.Hands.Pointer = &missPointer{}
+				return a, saw
+			},
+			wantErr: errCursorMiss,
+		},
+		{
+			name: "physical-takeback-during-move",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, cancel context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				r.s.Hands.Pointer = &takebackPointer{stopAt: 1, stop: cancel}
+				return a, saw
+			},
+			wantErr: ErrUserMoved,
+		},
+		{
+			name: "missing-previewer-for-irreversible",
+			setup: func(t *testing.T, r *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"label":"Delete","x":250,"y":500}`))
+				r.s.Session = &fastLoopNoPreviewRig{streamRig: r, fast: true}
+				return a, saw
+			},
+			wantErr: errCheckFailed,
+		},
+		{
+			name: "unnormalized-bare-point",
+			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				x, y := 512.0, 340.0
+				return Action{Op: "click", X: &x, Y: &y, Normalized: false}, saw
+			},
+		},
+		{
+			name: "nan-guess-point",
+			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, _ *hypr.Window, _ *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				x, y := math.NaN(), 340.0
+				return Action{Op: "click", Label: "Compose", GuessX: &x, GuessY: &y}, saw
+			},
+		},
+		{
+			name: "still-on-previous-window-after-navigation",
+			setup: func(t *testing.T, _ *streamRig, _ *fastLoopPreviewRig, saw *screen.Shot, w *hypr.Window, d *desktopRequest, _ context.CancelCauseFunc) (Action, *screen.Shot) {
+				a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+				origin := *w
+				d.updateFocus(Action{Op: "launch", App: "Firefox"}, &origin)
+				return a, saw
+			},
+			wantErr: grounding.ErrNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, v, saw, w := newPointFirstRig(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			d := newDesktopRequest(ctx)
+			defer d.cancel()
+			a, jobSaw := tc.setup(t, r, v, saw, w, d, cancel)
+			run := streamRun{StreamSession: &r.s}
+			_, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: jobSaw, shot: saw})
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+			if tc.name == "cursor-miss" && strings.Contains(err.Error(), "may have taken effect") {
+				t.Fatalf("cursor miss should not claim press may have taken effect: %v", err)
+			}
+			if len(r.keys.log) != 0 {
+				t.Fatalf("unexpected desktop click: %v", r.keys.log)
+			}
+		})
+	}
+}
+
+func TestPointFirstSupersededAndCanceledDuringVerify(t *testing.T) {
+	t.Run("superseded-during-verify", func(t *testing.T) {
+		r, v, saw, _ := newPointFirstRig(t)
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		v.onVerify = func(int, stream.PreviewRequest) {
+			d.invalidLive.Store(3)
+		}
+		a, _ := ParseStreamTool("click", []byte(`{"label":"Delete","x":250,"y":500}`))
+		run := streamRun{StreamSession: &r.s}
+		_, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, early: true, revision: 3, action: a, saw: saw, shot: saw})
+		if !errors.Is(err, errSpeechChanged) || len(r.keys.log) != 0 {
+			t.Fatalf("got err=%v clicks=%v", err, r.keys.log)
+		}
+	})
+
+	t.Run("user-takeback-during-capture", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		d := newDesktopRequest(ctx)
+		defer d.cancel()
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			cancel(ErrUserMoved)
+			return nil, context.Canceled
+		}
+		a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+		run := streamRun{StreamSession: &r.s}
+		_, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw})
+		if !errors.Is(err, ErrUserMoved) || len(r.keys.log) != 0 {
+			t.Fatalf("got err=%v clicks=%v", err, r.keys.log)
+		}
+	})
+
+	t.Run("paused-during-verify", func(t *testing.T) {
+		r, v, saw, _ := newPointFirstRig(t)
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		v.onVerify = func(int, stream.PreviewRequest) {
+			d.paused.Store(true)
+		}
+		a, _ := ParseStreamTool("click", []byte(`{"label":"Delete","x":250,"y":500}`))
+		run := streamRun{StreamSession: &r.s}
+		_, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw})
+		if !errors.Is(err, errPaused) || len(r.keys.log) != 0 {
+			t.Fatalf("got err=%v clicks=%v", err, r.keys.log)
+		}
+	})
+
+	t.Run("invalidated-job", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		inv := make(chan struct{})
+		close(inv)
+		a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+		run := streamRun{StreamSession: &r.s}
+		_, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw, invalidated: inv})
+		if !errors.Is(err, errInvalidated) || len(r.keys.log) != 0 {
+			t.Fatalf("got err=%v clicks=%v", err, r.keys.log)
+		}
+	})
+}
+
+func TestPointFirstCapturePointAloneEnablesPointFirst(t *testing.T) {
+	r, _, saw, _ := newPointFirstRig(t)
+	r.s.Session = r // does not implement FastLoop()
+	a, err := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDesktopRequest(t.Context())
+	defer d.cancel()
+	job := &streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw}
+	run := streamRun{StreamSession: &r.s}
+	if out, err := run.groundedClick(job); err != nil || out != "click dispatched" {
+		t.Fatalf("got %q, %v", out, err)
+	}
+	if job.timing.Targeting != "point" || len(r.keys.log) != 1 {
+		t.Fatalf("targeting=%q clicks=%v", job.timing.Targeting, r.keys.log)
+	}
+}
+
+func TestPointFirstLabelOnlyFallsBackToLegacyFlow(t *testing.T) {
+	r, _, saw, _ := newPointFirstRig(t)
+	labelCaptures := 0
+	r.s.CaptureLabel = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+		labelCaptures++
+		return nil, grounding.ErrNotFound
+	}
+	a, err := ParseStreamTool("click", []byte(`{"label":"Compose"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDesktopRequest(t.Context())
+	defer d.cancel()
+	run := streamRun{StreamSession: &r.s}
+	if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw}); !errors.Is(err, grounding.ErrNotFound) {
+		t.Fatalf("got %v, want grounding.ErrNotFound", err)
+	}
+	if labelCaptures != 1 || len(r.keys.log) != 0 {
+		t.Fatalf("labelCaptures=%d clicks=%v", labelCaptures, r.keys.log)
+	}
+}
+
+func BenchmarkPointFirstClickIdenticalFrame(b *testing.B) {
+	r, _, saw, _ := newPointFirstRig(b)
+	shot := pointTestShot(b, saw.Monitor, 1280, 720, time.Now(), nil)
+	r.latest.Store(shot)
+	r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return shot, nil }
+	a, err := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	d := newDesktopRequest(context.Background())
+	defer d.cancel()
+	run := streamRun{StreamSession: &r.s}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		r.keys.log = r.keys.log[:0]
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: shot, shot: shot}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPointFirstClickUnrelatedUpdate(b *testing.B) {
+	r, _, saw, _ := newPointFirstRig(b)
+	base := pointTestShot(b, saw.Monitor, 1280, 720, time.Now(), nil)
+	updated := pointTestShot(b, saw.Monitor, 1280, 720, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+		draw.Draw(img, image.Rect(1180, 8, 1268, 28), image.Black, image.Point{}, draw.Src)
+	})
+	r.latest.Store(updated)
+	r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return updated, nil }
+	a, err := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	d := newDesktopRequest(context.Background())
+	defer d.cancel()
+	run := streamRun{StreamSession: &r.s}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		r.keys.log = r.keys.log[:0]
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: base, shot: updated}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
