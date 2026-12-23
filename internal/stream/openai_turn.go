@@ -45,6 +45,7 @@ type desktopTurn struct {
 	inflight     context.CancelCauseFunc
 	asked        string // wording of the active or last decision
 	saw          []byte // image that decision was based on
+	sawFrom      FrameSource
 	active       *turnSink
 	revision     uint64
 	pending      map[string]bool
@@ -193,10 +194,14 @@ func (s *openAISession) UpdateTools(ctx context.Context, tools []ToolDecl) error
 }
 
 func (s *openAISession) SendFrame(ctx context.Context, jpeg []byte) error {
+	return s.SendFrameFrom(ctx, jpeg, nil)
+}
+
+func (s *openAISession) SendFrameFrom(ctx context.Context, jpeg []byte, source FrameSource) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	frame := bytes.Clone(jpeg)
+	frame := picture{bytes.Clone(jpeg), source}
 	s.mu.Lock()
 	s.frame = frame
 	if s.FastLoop() {
@@ -680,7 +685,7 @@ func (s *openAISession) decision(t *desktopTurn, revision uint64, words, focus s
 		req.Input = append(req.Input, x.items...)
 	}
 	if len(jpeg) == 0 {
-		jpeg = s.frame
+		jpeg = s.frame.jpeg
 	}
 	link := t.link
 	if link.memory != memory {

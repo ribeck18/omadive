@@ -36,6 +36,7 @@ var (
 	errPaused          = errors.New("paused while the user moved the pointer")
 	errInvalidated     = errors.New("action superseded by a newer update or pause")
 	errMonitorChanged  = errors.New("skipped after switching monitors. Inspect the new display before continuing")
+	errMonitorMoved    = errors.New("screen changed monitors or is not ready")
 	errNoEffect        = errors.New("skipped because the preceding action had no visible effect. Inspect the current screen and try another approach")
 	errUnrequestedWait = errors.New("timed wait or shell sleep is only allowed when the user explicitly requests a duration; do not wait for page readiness, use bare wait to yield")
 )
@@ -96,8 +97,8 @@ type AudioChunk struct {
 	PCM []byte
 }
 
-// StreamTiming associates a call with the last frame actually sent when it
-// arrived. Providers don't report which frame the model looked at.
+// StreamTiming associates a call with the frame it was decided from. Where a
+// provider doesn't report that, it is the last one sent when the call arrived.
 type StreamTiming struct {
 	ID, Name                      string
 	Targeting                     string // lookup method
@@ -153,6 +154,19 @@ type sentFrame struct {
 	shot  *screen.Shot
 	at    time.Time
 	fresh bool // true when delivered from a synchronous FreshFrame snapshot
+	from  *shownFrame
+}
+
+func (f *sentFrame) source() stream.FrameSource {
+	if f.from == nil {
+		return nil // not a nil pointer in an interface
+	}
+	return f.from
+}
+
+// placed reports whether the model gave a position on the frame it saw.
+func (a Action) placed() bool {
+	return a.X != nil || a.Y != nil || a.EndX != nil || a.EndY != nil || a.GuessX != nil || a.GuessY != nil
 }
 
 // Only the ordered executor touches this state. A failed focus operation
@@ -232,6 +246,7 @@ type pauseResume struct {
 type streamRun struct {
 	*StreamSession
 	liveUpdater   stream.LiveUpdater
+	sources       stream.FrameSourceSender // fast sessions that report the source of a call's frame
 	last          atomic.Pointer[sentFrame]
 	shown         shownFrames
 	first         chan struct{}
@@ -240,6 +255,7 @@ type streamRun struct {
 	restart       chan textTurn // typed request, ordered=true if a provider boundary follows
 	pushFrame     chan framePush
 	pauseResumed  chan pauseResume
+	pausing       sync.Mutex // held from stopping input until the session is paused
 	plans         chan planRequest
 	failures      chan planFailure
 	revision      uint64
@@ -291,6 +307,9 @@ func (s *StreamSession) Run(parent context.Context) error {
 	}
 	if u, ok := s.Session.(stream.LiveUpdater); ok {
 		r.liveUpdater = u
+	}
+	if r.fastLoop() {
+		r.sources, _ = s.Session.(stream.FrameSourceSender)
 	}
 	if r.liveUpdater != nil || r.fastLoop() {
 		r.observed = make(chan struct{}, 1)
@@ -361,11 +380,19 @@ func (r *streamRun) frames(ctx context.Context) error {
 				return nil
 			}
 		}
-		if err := r.Session.SendFrame(ctx, shot.JPEG); err != nil {
+		// The frame can start a decision whose calls arrive before the send
+		// returns, so record it first.
+		from := r.shown.add(shot)
+		var err error
+		if r.sources != nil && from != nil {
+			err = r.sources.SendFrameFrom(ctx, shot.JPEG, from)
+		} else {
+			err = r.Session.SendFrame(ctx, shot.JPEG)
+		}
+		if err != nil {
 			return err
 		}
-		r.shown.add(shot)
-		r.last.Store(&sentFrame{shot: shot, at: time.Now(), fresh: fresh})
+		r.last.Store(&sentFrame{shot: shot, at: time.Now(), fresh: fresh, from: from})
 		if !force && staleMon != nil && (shot.Monitor != *staleMon || shot.StartedAt.After(staleAt)) {
 			staleMon = nil
 		}
@@ -467,6 +494,22 @@ func (r *streamRun) pushShot(ctx context.Context, shot *screen.Shot, force, fres
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// decidedFrom returns the frame a call was decided from, or nil if it is
+// unknown or could have been on either of two displays.
+func (r *streamRun) decidedFrom(e stream.Event) *shownFrame {
+	if e.Source == nil && r.sources == nil {
+		return r.shown.find(e.Frame)
+	}
+	from, _ := e.Source.(*shownFrame)
+	return from.with(e.Frame)
+}
+
+// showing reports whether the display in shot is still the one in view.
+func (r *streamRun) showing(shot *screen.Shot) bool {
+	latest := r.latestShot()
+	return shot != nil && latest != nil && latest.Monitor == shot.Monitor
 }
 
 func (r *streamRun) latestShot() *screen.Shot {
@@ -787,12 +830,17 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			pauseTimer = time.NewTimer(pointerPauseQuiet)
 			pauseCh = pauseTimer.C
 			if !paused {
+				// Input stops first, without waiting for the session. The
+				// results of what this cancels must then find it paused, or
+				// they would start another look.
+				r.pausing.Lock()
 				paused = true
 				r.request.paused.Store(true)
 				r.request.pauseGen.Add(1)
 				cancelAllExec()
 				sessionPaused = true
 				r.setFastPaused(true)
+				r.pausing.Unlock()
 				if r.OnPause != nil {
 					r.OnPause(true)
 				}
@@ -1228,13 +1276,15 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 	if frame != nil {
 		j.shot = frame.shot
 		j.timing.FrameStarted, j.timing.FrameSent = frame.shot.StartedAt, frame.at
+		if !r.fastLoop() {
+			j.saw = frame.shot
+		}
 	}
-	if r.fastLoop() {
-		j.saw = r.shown.find(e.Frame)
-	} else if frame != nil {
-		j.saw = frame.shot
-		if s := r.shown.find(e.Frame); s != nil {
-			j.saw = s
+	if from := r.decidedFrom(e); from != nil {
+		j.saw = &from.Shot
+		j.timing.FrameStarted, j.timing.FrameSent = from.StartedAt, from.sent
+		if frame == nil || frame.from != nil && from.seq > frame.from.seq {
+			j.shot = j.saw // this call overtook the end of its own frame's send
 		}
 	}
 	if alreadyAborted {
@@ -1487,20 +1537,18 @@ func (r *streamRun) perform(j *streamJob) {
 		// Repeating something after a pause is a new wish, not a replay.
 		d.progressPart, d.progress, d.changedSinceSpeech = j.part, nil, false
 	}
-	if t.Err == nil && r.fastLoop() && a.Op == "click" && (a.X != nil || a.GuessX != nil) {
-		if j.saw == nil || len(j.saw.JPEG) == 0 || !bytes.Equal(j.saw.JPEG, j.frame) {
+	// Coordinates only mean something on the frame the model took them from.
+	// The last one sent can already show another display.
+	ref, placed := j.shot, r.fastLoop() && a.placed()
+	if placed {
+		ref = j.saw
+		if t.Err == nil && (ref == nil || len(ref.JPEG) == 0 || !bytes.Equal(ref.JPEG, j.frame)) {
 			t.Err = errTargetChanged
 		}
 	}
-	if t.Err == nil && a.X != nil && a.Icon == "" {
-		ref := j.shot
-		if r.fastLoop() && a.Op == "click" && j.saw != nil {
-			ref = j.saw
-		}
-		// A queued call must never jump to a different output after focus moves.
-		if latest := r.latestShot(); ref == nil || latest == nil || latest.Monitor != ref.Monitor {
-			t.Err = errors.New("screen changed monitors or is not ready")
-		}
+	// A queued call must never jump to a different output after focus moves.
+	if t.Err == nil && a.X != nil && a.Icon == "" && !r.showing(ref) {
+		t.Err = errMonitorMoved
 	}
 	if t.Err == nil && !j.complete {
 		a, t.Err = j.request.prepareBrowser(j.ctx, r.Hands, a)
@@ -1519,7 +1567,7 @@ func (r *streamRun) perform(j *streamJob) {
 		}
 	}
 	if t.Err == nil && a.Op == "scroll" && r.GroundClicks {
-		a = r.aimScroll(a, j.shot)
+		a = r.aimScroll(a, ref)
 		j.action = a
 	}
 	if j.complete {
@@ -1546,7 +1594,7 @@ func (r *streamRun) perform(j *streamJob) {
 		r.emit(Event{Kind: "state", State: "acting", Step: j.step})
 		ev := Event{Kind: "action", Op: a.Op, Summary: a.Summary()}
 		if a.Op != "click" {
-			if x, y, ok := PointerTarget(a, j.shot); ok {
+			if x, y, ok := PointerTarget(a, ref); ok {
 				ev.X, ev.Y = &x, &y
 			}
 			r.emit(ev)
@@ -1579,6 +1627,8 @@ func (r *streamRun) perform(j *streamJob) {
 			t.Err = errSpeechChanged
 		case j.abortedErr() != nil:
 			t.Err = j.abortedErr()
+		case placed && a.X != nil && a.Icon == "" && !r.showing(ref):
+			t.Err = errMonitorMoved
 		case a.typing != nil:
 			var end stream.TextEnd
 			a.Text, end, t.Err = r.typeStream(j.ctx, a.typing, j.request.typedBefore(j))
@@ -1593,23 +1643,15 @@ func (r *streamRun) perform(j *streamJob) {
 		case a.Op == "click" && (r.GroundClicks || a.Label != "" || a.Icon != ""):
 			j.result, t.Err = r.groundedClick(j)
 		case a.Op == "scroll" && r.GroundClicks:
-			j.result, t.Err = r.checkedScroll(j, a)
+			j.result, t.Err = r.checkedScroll(j, a, ref)
 		case a.Op == "wait" && a.wait != nil:
 			j.result = r.hold(j, *a.wait)
 		default:
-			execShot := j.shot
-			if r.fastLoop() && a.Op == "click" && j.saw != nil {
-				execShot = j.saw
-			}
-			j.result, t.Err = r.Hands.Exec(j.ctx, a, execShot)
+			j.result, t.Err = r.Hands.Exec(j.ctx, a, ref)
 		}
 		// The overlay draws a ring at the action point. Only publish a
 		// dispatched click, using the resolved position after local lookup.
 		if a.Op == "click" && t.Err == nil {
-			ref := j.shot
-			if r.fastLoop() && j.saw != nil {
-				ref = j.saw
-			}
 			if x, y, ok := PointerTarget(j.action, ref); ok {
 				ev.X, ev.Y = &x, &y
 			}
@@ -1623,6 +1665,8 @@ func (r *streamRun) perform(j *streamJob) {
 			if t.Err == nil {
 				if err := r.refreshAfterMonitor(j.ctx, j.shot, started); err != nil {
 					t.Err = err
+				} else if now := r.last.Load(); now != nil && j.shot != nil && !sameFrameOutput(now.shot, j.shot) {
+					r.shown.keepDisplay(now.shot)
 				}
 			}
 		}
@@ -1749,6 +1793,8 @@ func (r *streamRun) respond(ctx context.Context) error {
 				}
 			}
 			if fast {
+				r.pausing.Lock()
+				r.pausing.Unlock() // only waits for a pause under way
 				if closer, ok := r.Session.(stream.RequestCloser); ok && j.complete && j.closing() && j.canFinish() {
 					closed, err := closer.CloseRequest(ctx, j.timing.ID, j.timing.Name, j.result)
 					if err != nil {

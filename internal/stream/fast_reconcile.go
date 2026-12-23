@@ -1,7 +1,6 @@
 package stream
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -129,7 +128,7 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 		return false
 	}
 	frame := s.roundFrame(t, r)
-	if !bytes.Equal(frame, r.lastLookFrame) {
+	if !frame.same(r.lastLook()) {
 		return false // something is happening, look at that first
 	}
 	t.reconciled = r.asked

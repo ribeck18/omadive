@@ -116,7 +116,7 @@ type openAISession struct {
 	workers   sync.WaitGroup
 	prompt    string
 	promptVer uint64
-	frame     []byte
+	frame     picture
 	memory    *Memory
 	turn      *desktopTurn
 	paused    bool

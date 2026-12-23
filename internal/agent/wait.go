@@ -188,39 +188,66 @@ func takenAt(s *screen.Shot) time.Time {
 	return s.TakenAt
 }
 
-// shownFrames remembers recent frame metadata without retaining image bytes,
-// so a wait or coordinate check can compare against the exact frame a decision
-// was based on.
+// shownFrame remembers a frame sent to the model without retaining its image
+// bytes. It doubles as the frame's stream.FrameSource, so a call names the
+// very frame it was decided from however many have been sent since.
+type shownFrame struct {
+	screen.Shot // JPEG is only set on a copy from with
+	key         [sha256.Size]byte
+	size        int
+	sent        time.Time
+	seq         uint64
+}
+
+func (s *shownFrame) SameDisplay(other stream.FrameSource) bool {
+	o, ok := other.(*shownFrame)
+	return ok && sameFrameOutput(&s.Shot, &o.Shot)
+}
+
+// with returns the frame together with its image, or nil if jpeg isn't it.
+func (s *shownFrame) with(jpeg []byte) *shownFrame {
+	if s == nil || len(jpeg) == 0 || s.size != len(jpeg) || s.key != sha256.Sum256(jpeg) {
+		return nil
+	}
+	out := *s
+	out.JPEG, out.Thumb = slices.Clone(jpeg), slices.Clone(s.Thumb)
+	return &out
+}
+
+// shownFrames holds the most recent ones, for sessions that only return the
+// image a decision was based on.
 type shownFrames struct {
 	mu    sync.Mutex
 	next  int
-	shots [256]struct {
-		key  [sha256.Size]byte
-		size int
-		shot *screen.Shot
-	}
+	seq   uint64
+	shots [256]*shownFrame
 }
 
-func (f *shownFrames) add(s *screen.Shot) {
+func (f *shownFrames) add(s *screen.Shot) *shownFrame {
 	if s == nil || len(s.JPEG) == 0 {
-		return
+		return nil
 	}
-	small := &screen.Shot{
-		Width:     s.Width,
-		Height:    s.Height,
-		Thumb:     slices.Clone(s.Thumb),
-		Hash:      s.Hash,
-		Monitor:   s.Monitor,
-		StartedAt: s.StartedAt,
-		TakenAt:   s.TakenAt,
+	small := &shownFrame{
+		Shot: screen.Shot{
+			Width:     s.Width,
+			Height:    s.Height,
+			Thumb:     slices.Clone(s.Thumb),
+			Hash:      s.Hash,
+			Monitor:   s.Monitor,
+			StartedAt: s.StartedAt,
+			TakenAt:   s.TakenAt,
+		},
+		key:  sha256.Sum256(s.JPEG),
+		size: len(s.JPEG),
+		sent: time.Now(),
 	}
-	key := sha256.Sum256(s.JPEG)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.shots[f.next].key = key
-	f.shots[f.next].size = len(s.JPEG)
-	f.shots[f.next].shot = small
+	f.seq++
+	small.seq = f.seq
+	f.shots[f.next] = small
 	f.next = (f.next + 1) % len(f.shots)
+	return small
 }
 
 func sameFrameOutput(a, b *screen.Shot) bool {
@@ -235,37 +262,43 @@ func sameFrameOutput(a, b *screen.Shot) bool {
 		a.Monitor.Transform == b.Monitor.Transform
 }
 
-func (f *shownFrames) find(jpeg []byte) *screen.Shot {
+// find looks a frame up by its image. The same image shown on two displays is
+// ambiguous, and nothing is returned.
+func (f *shownFrames) find(jpeg []byte) *shownFrame {
 	if len(jpeg) == 0 {
 		return nil
 	}
 	key := sha256.Sum256(jpeg)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var match *screen.Shot
+	var match *shownFrame
 	for i := range f.shots {
 		x := f.shots[(f.next-1-i+2*len(f.shots))%len(f.shots)]
-		if x.shot == nil {
-			break
-		}
-		if x.key != key || x.size != len(jpeg) {
+		if x == nil || x.key != key || x.size != len(jpeg) {
 			continue
 		}
 		if match == nil {
-			match = x.shot
+			match = x
 			continue
 		}
-		if !sameFrameOutput(match, x.shot) {
+		if !sameFrameOutput(&match.Shot, &x.Shot) {
 			return nil
 		}
 	}
-	if match == nil {
-		return nil
+	return match.with(jpeg)
+}
+
+// keepDisplay forgets the frames of every other display, so an image seen on
+// both stops being ambiguous. This is only sound after our own switch, which
+// drops the rest of its batch: anything decided later has seen the new display.
+func (f *shownFrames) keepDisplay(shot *screen.Shot) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, x := range f.shots {
+		if x != nil && !sameFrameOutput(&x.Shot, shot) {
+			f.shots[i] = nil
+		}
 	}
-	out := *match
-	out.JPEG = slices.Clone(jpeg)
-	out.Thumb = slices.Clone(match.Thumb)
-	return &out
 }
 
 // spoken reports whether the user said something this job doesn't know about.

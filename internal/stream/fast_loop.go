@@ -55,6 +55,7 @@ type fastRound struct {
 
 	lastLookAt     time.Time
 	lastLookFrame  []byte
+	lastLookFrom   FrameSource
 	lastLookWords  string
 	lastLookEffort string
 	looked         bool
@@ -81,7 +82,7 @@ type fastCandidate struct {
 	effort    string // effective effort snapshotted for this entire look
 	promptVer uint64
 	asked     string
-	frame     []byte
+	frame     picture
 	revision  uint64
 	started   time.Time
 
@@ -117,8 +118,8 @@ type fastActionRecord struct {
 // command until both the response has ended and every call has been acknowledged.
 type fastBatch struct {
 	asked     string
-	frame     []byte
-	before    []byte // latest pre-press frame before actions ran
+	frame     picture
+	before    picture // latest pre-press frame before actions ran
 	revision  uint64
 	effort    string
 	local     bool
@@ -378,14 +379,32 @@ func (r *fastRound) close(cause error) {
 	r.cancel(cause)
 }
 
-func firstFrame(frames ...[]byte) []byte {
+// picture keeps a frame together with the executor's record of it, so a call
+// is never credited to a display other than the one the model looked at.
+type picture struct {
+	jpeg   []byte
+	source FrameSource // nil if the executor gave none
+}
+
+// same reports whether looking again would show the model nothing new. Equal
+// pixels on another display are a new picture, coordinates on it differ.
+func (p picture) same(q picture) bool {
+	return bytes.Equal(p.jpeg, q.jpeg) &&
+		(p.source == nil || q.source == nil || p.source.SameDisplay(q.source))
+}
+
+func firstFrame(frames ...picture) picture {
 	for _, f := range frames {
-		if len(f) != 0 {
+		if len(f.jpeg) != 0 {
 			return f
 		}
 	}
-	return nil
+	return picture{}
 }
+
+func (t *desktopTurn) lookedAt(p picture) { t.saw, t.sawFrom = p.jpeg, p.source }
+
+func (r *fastRound) lastLook() picture { return picture{r.lastLookFrame, r.lastLookFrom} }
 
 func capEffort(effort string) string {
 	if effort == fastEffortLow {
@@ -589,7 +608,7 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 			}
 		}
 		t.asked = c.asked
-		t.saw = c.frame
+		t.lookedAt(c.frame)
 		if t.pending == nil {
 			t.pending = make(map[string]bool)
 		}
@@ -603,7 +622,7 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 			startedAt: time.Now(),
 		}
 	} else if t.fastBatch != nil {
-		if latest := firstFrame(s.frame, c.frame); len(latest) > 0 {
+		if latest := firstFrame(s.frame, c.frame); len(latest.jpeg) > 0 {
 			t.fastBatch.before = latest
 		}
 	}
@@ -631,10 +650,10 @@ func (c *fastCandidate) isStale() bool {
 	return c.revision == 0 && c.t.wentOn(c.asked)
 }
 
-func (s *openAISession) postFastCall(t *desktopTurn, revision uint64, asked string, frame []byte, e Event) {
+func (s *openAISession) postFastCall(t *desktopTurn, revision uint64, asked string, frame picture, e Event) {
 	e.Live = revision
 	e.Stale = t.stale
-	e.Frame = frame
+	e.Frame, e.Source = frame.jpeg, frame.source
 	e.Invalidated = t.invalidated
 	if revision == 0 {
 		e.Asked = asked
@@ -712,7 +731,7 @@ func (s *openAISession) setPausedLocked(paused bool) {
 }
 
 // Under s.mu.
-func (s *openAISession) onFastFrame(frame []byte) {
+func (s *openAISession) onFastFrame(frame picture) {
 	if s.paused {
 		return
 	}
@@ -734,7 +753,7 @@ func (s *openAISession) onFastFrame(frame []byte) {
 	// next round's first look, cancel the recovery timer and start immediately
 	// at effort "none" as soon as a distinct screen arrives.
 	if !r.looked && r.recoveryTimer != nil {
-		if len(frame) > 0 && !bytes.Equal(frame, r.lastLookFrame) {
+		if len(frame.jpeg) > 0 && !frame.same(r.lastLook()) {
 			r.stopTimers()
 			s.launchFastLook(t, r, frame)
 		}
@@ -769,13 +788,13 @@ func (s *openAISession) respondLiveFast(t *desktopTurn, req LiveRequest) error {
 		s.post(t, Event{Kind: EventTurnEnd, Live: req.Revision, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 		return nil
 	}
-	frame := firstFrame(req.JPEG, s.frame)
+	frame := firstFrame(picture{req.JPEG, req.Source}, s.frame)
 	return s.startFastTask(t, req.Revision, req.Text, req.Focus, req.Window, frame)
 }
 
 // Under s.mu. Runs LocalCommand before paid requests for new simple opens;
 // otherwise starts a fast-loop round immediately.
-func (s *openAISession) startFastTask(t *desktopTurn, revision uint64, words, focus, window string, frame []byte) error {
+func (s *openAISession) startFastTask(t *desktopTurn, revision uint64, words, focus, window string, frame picture) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -793,7 +812,7 @@ func localCommandKey(e Event) string {
 }
 
 // Under s.mu.
-func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words string, frame []byte) bool {
+func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words string, frame picture) bool {
 	if s.localCommand == nil || s.paused || t.modelActed || strings.TrimSpace(words) == "" {
 		return false
 	}
@@ -820,7 +839,7 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 	}
 	ev.MoreInBatch = false
 	t.asked = words
-	t.saw = frame
+	t.lookedAt(frame)
 	t.stale = revision == 0 && (!t.isTranscribed() || !SameWords(words, t.said(t.heard)))
 	if t.pending == nil {
 		t.pending = make(map[string]bool)
@@ -859,7 +878,7 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 // Under s.mu. Starts a new fastRound. When immediate is true, launches the
 // first look right away; when false (waiting for visual change after an action),
 // arms the single low-effort recovery timer instead.
-func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, focus, window string, frame []byte, immediate bool) error {
+func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, focus, window string, frame picture, immediate bool) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -889,16 +908,16 @@ func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, f
 	}
 	// Waiting on a post-action screen change: record pre-press pixels so
 	// unchanged frames never trigger a redundant pre-press continuation.
-	r.lastLookFrame = frame
+	r.lastLookFrame, r.lastLookFrom = frame.jpeg, frame.source
 	r.lastLookWords = words
 	s.armRecoveryTimer(t, r)
 	return nil
 }
 
 // Under s.mu.
-func (s *openAISession) roundFrame(t *desktopTurn, r *fastRound) []byte {
+func (s *openAISession) roundFrame(t *desktopTurn, r *fastRound) picture {
 	if r.revision != 0 {
-		return firstFrame(s.frame, t.jpeg)
+		return firstFrame(s.frame, picture{jpeg: t.jpeg})
 	}
 	return s.frame
 }
@@ -916,7 +935,7 @@ func (s *openAISession) maybeScheduleFastLook(t *desktopTurn, r *fastRound, forc
 	}
 	frame := s.roundFrame(t, r)
 	wordsChanged := r.asked != r.lastLookWords
-	frameChanged := !bytes.Equal(frame, r.lastLookFrame)
+	frameChanged := !frame.same(r.lastLook())
 	if r.looked && !wordsChanged && !frameChanged {
 		return // static screen & unchanged words: never spin paid requests
 	}
@@ -979,17 +998,18 @@ func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 }
 
 // Under s.mu.
-func (s *openAISession) launchFastLook(t *desktopTurn, r *fastRound, frame []byte) {
+func (s *openAISession) launchFastLook(t *desktopTurn, r *fastRound, frame picture) {
 	s.launchLook(t, r, frame, t.effort, "")
 }
 
 // Under s.mu. A nudge is for this look only and follows everything else.
-func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame []byte, effort, nudge string) {
+func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, effort, nudge string) {
 	if s.ctx.Err() != nil || s.paused || r.closed || r.winner != nil || len(r.candidates) >= fastMaxConcurrency {
 		return
 	}
 	effort = capEffort(effort)
-	d, promptVer := s.fastDecision(t, r, effort, nudge, frame)
+	r.lastLookFrame, r.lastLookFrom = frame.jpeg, frame.source
+	d, promptVer := s.fastDecision(t, r, effort, nudge, frame.jpeg)
 	cctx, ccancel := context.WithCancelCause(r.ctx)
 	now := time.Now()
 	c := &fastCandidate{
@@ -1009,7 +1029,6 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame []byte, e
 	r.candidates[c] = struct{}{}
 	r.looked = true
 	r.lastLookAt = now
-	r.lastLookFrame = frame
 	r.lastLookWords = r.asked
 	r.lastLookEffort = effort
 
@@ -1054,7 +1073,7 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge
 	var statusText string
 	if !t.lastActionAt.IsZero() {
 		elapsedMS := max(int64(0), time.Since(t.lastActionAt).Milliseconds())
-		if len(jpeg) > 0 && len(t.saw) > 0 && bytes.Equal(jpeg, t.saw) {
+		if len(jpeg) > 0 && len(t.saw) > 0 && (picture{jpeg, r.lastLookFrom}).same(picture{t.saw, t.sawFrom}) {
 			statusText = fmt.Sprintf("Elapsed since last action: %d ms. Screen unchanged.", elapsedMS)
 		} else {
 			statusText = fmt.Sprintf("Elapsed since last action: %d ms.", elapsedMS)
@@ -1513,7 +1532,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 				t.modelActed = true
 			}
 		}
-		t.saw = batch.before
+		t.lookedAt(batch.before)
 	}
 
 	// Emit EventTurnEnd for the winning response when pending drained before
@@ -1608,7 +1627,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	if !immediate {
 		// If no frame exists at all, or a distinct post-action frame already
 		// arrived while the action ran, continue immediately at effort "none".
-		if len(batch.before) == 0 || (len(s.frame) > 0 && !bytes.Equal(s.frame, batch.before)) {
+		if len(batch.before.jpeg) == 0 || (len(s.frame.jpeg) > 0 && !s.frame.same(batch.before)) {
 			immediate = true
 		}
 	}
@@ -1646,7 +1665,7 @@ func (s *openAISession) flushDrainedFastBatch(t *desktopTurn) {
 	default:
 		t.effort = fastEffortNone
 	}
-	t.saw = batch.before
+	t.lookedAt(batch.before)
 }
 
 // Under s.mu. Called when speech_started continues an unfinished turn.

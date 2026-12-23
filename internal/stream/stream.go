@@ -71,6 +71,7 @@ type Event struct {
 	Asked        string          // wording this call answers, for decisions outside live speech
 	Stale        bool            // newer words arrived, so this call cannot end the request
 	Frame        []byte          // the image the model saw when it decided on this call, if known
+	Source       FrameSource     // the executor's record of Frame, from a FrameSourceSender or LiveRequest
 	IDs          []string        // cancelled calls, empty cancels all pending calls
 	Text         string          // transcript or reply text delta
 	Final        bool            // Text contains the complete transcript
@@ -132,6 +133,21 @@ type Session interface {
 	Close() error
 }
 
+// FrameSource is the executor's own record of a frame, such as the display it
+// was captured from. A session keeps it with the image and hands it back with
+// every call decided from that image. Two displays can show equal pixels, so
+// the image alone doesn't say where its coordinates are. Sources never leave
+// this process and must not become part of a provider request.
+type FrameSource interface {
+	SameDisplay(FrameSource) bool
+}
+
+// FrameSourceSender is implemented by sessions that set Event.Source. The
+// executor refuses coordinates from such a session when the source is missing.
+type FrameSourceSender interface {
+	SendFrameFrom(ctx context.Context, jpeg []byte, source FrameSource) error
+}
+
 // ToolUpdater can change the offered tools without reconnecting.
 type ToolUpdater interface {
 	UpdateTools(ctx context.Context, tools []ToolDecl) error
@@ -158,6 +174,7 @@ type LiveRequest struct {
 	Window          string // local identity for prepared actions, never sent to the provider
 	JPEG            []byte // immutable image paired with this revision
 	Superseded      bool   // the prior wording was corrected or withdrawn
+	Source          FrameSource
 }
 
 // LiveUpdater receives coalesced speech and desktop changes even during

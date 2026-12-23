@@ -40,13 +40,13 @@ const (
 // checkedScroll reports when the page did not move, so the model can try
 // another position instead of assuming success. Reaching the end of a page
 // looks the same, so this is a result and not an error.
-func (r *streamRun) checkedScroll(j *streamJob, a Action) (string, error) {
+func (r *streamRun) checkedScroll(j *streamJob, a Action, shot *screen.Shot) (string, error) {
 	from := r.look()
 	before, ignore := from.shot, from.own
-	if x, y, ok := PointerTarget(a, j.shot); ok {
+	if x, y, ok := PointerTarget(a, shot); ok {
 		ignore = append(ignore, around(x, y))
 	}
-	out, err := r.Hands.Exec(j.ctx, a, j.shot)
+	out, err := r.Hands.Exec(j.ctx, a, shot)
 	if err != nil || before == nil {
 		return out, err
 	}

@@ -14,7 +14,7 @@ func newStalledSession(t *testing.T) *openAISession {
 	ctx, cancel := context.WithCancel(t.Context())
 	s := &openAISession{
 		ctx: ctx, cancel: cancel, events: make(chan Event, 32), memory: NewMemory(),
-		frame:        []byte("first"),
+		frame:        picture{jpeg: []byte("first")},
 		parseCommand: func(string) (Event, error) { return Event{}, nil },
 	}
 	go s.run()

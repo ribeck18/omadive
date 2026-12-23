@@ -243,7 +243,7 @@ func (r *streamRun) updateSpeech(t *speechTurn, frame *sentFrame, changed bool) 
 	if !invalid && !t.dirty && !frameUpdate {
 		return
 	}
-	req := stream.LiveRequest{ID: t.id, Revision: r.revision, Text: t.text, JPEG: frame.shot.JPEG, Superseded: invalid}
+	req := stream.LiveRequest{ID: t.id, Revision: r.revision, Text: t.text, JPEG: frame.shot.JPEG, Source: frame.source(), Superseded: invalid}
 	if u := t.updated; u != nil && u.Text == req.Text && u.Superseded == invalid && bytes.Equal(u.JPEG, req.JPEG) {
 		return
 	}
@@ -267,7 +267,8 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		return nil
 	}
 	frame := r.last.Load()
-	changed := frame != nil && t.frame != nil && frame != t.frame && !bytes.Equal(frame.shot.JPEG, t.frame.shot.JPEG)
+	changed := frame != nil && t.frame != nil && frame != t.frame &&
+		(!bytes.Equal(frame.shot.JPEG, t.frame.shot.JPEG) || r.fastLoop() && !sameFrameOutput(frame.shot, t.frame.shot))
 	if pending != 0 || t.revision != 0 {
 		r.updateSpeech(t, frame, changed)
 		return nil
@@ -303,7 +304,7 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 	t.revision, t.frame, t.sent, t.updated = r.revision, frame, t.text, nil
 	t.dirty, t.follow = false, false
 	r.request.moreSpeech.Store(false)
-	req := stream.LiveRequest{Revision: t.revision, ID: t.id, Text: t.text, JPEG: frame.shot.JPEG}
+	req := stream.LiveRequest{Revision: t.revision, ID: t.id, Text: t.text, JPEG: frame.shot.JPEG, Source: frame.source()}
 	// Replace a queued write belonging to a superseded speech turn.
 	select {
 	case <-r.plans:

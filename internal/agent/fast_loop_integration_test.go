@@ -505,7 +505,22 @@ func TestFastLoopPointerPauseExtendsTimerAndResumesAfterStaticFreshFrame(t *test
 
 		// Physical mouse movement pauses immediately and cancels running + queued work.
 		ptrAct <- struct{}{}
-		r.expect(t, "session-pause true", "on-pause true", "t1 true ERROR", "k1 true ERROR", "d1 true ERROR")
+		// The session hears of the pause before any result can start another look.
+		// Its callback and the results are independent of each other.
+		r.expect(t, "session-pause true")
+		var results []string
+		for range 4 {
+			if w := streamRead(t, r.writes); w != "on-pause true" {
+				id, out, _ := strings.Cut(w, " true ")
+				if !strings.HasPrefix(out, "ERROR:") {
+					t.Fatalf("unexpected write during pause: %q", w)
+				}
+				results = append(results, id)
+			}
+		}
+		if !slices.Equal(results, []string{"t1", "k1", "d1"}) {
+			t.Fatalf("cancelled results = %v, want t1 k1 d1 in order", results)
+		}
 		if len(r.skeys.snapshot()) != 0 || doneCount.Load() != 0 {
 			t.Fatalf("paused work ran: keys=%v done=%d", r.skeys.snapshot(), doneCount.Load())
 		}
@@ -779,6 +794,11 @@ func TestFastLoopPointerActivityDuringInFlightFreshFrameExtendsQuiet(t *testing.
 }
 
 func TestFastLoopMonitorActionRefreshesNewDisplayAndDropsBatchTail(t *testing.T) {
+	t.Run("different pixels", func(t *testing.T) { testFastLoopMonitorAction(t, 210) })
+	t.Run("same pixels", func(t *testing.T) { testFastLoopMonitorAction(t, 120) })
+}
+
+func testFastLoopMonitorAction(t *testing.T, shade2 uint8) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newFastRig(true)
 		mon1 := hypr.Monitor{ID: 1, Name: "DP-1", Width: 2560, Height: 1440, Scale: 2, X: 0, Y: 0, Focused: true}
@@ -806,7 +826,7 @@ func TestFastLoopMonitorActionRefreshesNewDisplayAndDropsBatchTail(t *testing.T)
 			return nil
 		}
 
-		shot2JPEG := encodeSolidJPEG(t, 320, 180, 210)
+		shot2JPEG := encodeSolidJPEG(t, 320, 180, shade2)
 		mon2Focused := mon2
 		mon2Focused.Focused = true
 		r.s.FreshFrame = func(context.Context) (*screen.Shot, error) {
