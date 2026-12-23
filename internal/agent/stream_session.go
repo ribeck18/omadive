@@ -247,6 +247,7 @@ type streamRun struct {
 	pushFrame     chan framePush
 	pauseResumed  chan pauseResume
 	pausing       sync.Mutex // held from stopping input until the session is paused
+	typedInFlight atomic.Int32 // typed requests taken from Text but not yet handed to dispatch
 	cancelling    sync.Mutex // held while marking and cancelling a batch of provider tool calls
 	plans         chan planRequest
 	failures      chan planFailure
@@ -451,9 +452,14 @@ func (r *streamRun) frames(ctx context.Context) error {
 			if IsStop(task) {
 				return context.Canceled
 			}
+			// dispatch must keep seeing this request as pending between the
+			// channel and its restart, or pointer activity there is dropped.
+			r.typedInFlight.Add(1)
 			select {
 			case r.restart <- textTurn{ordered: ordered, text: task}:
+				r.typedInFlight.Add(-1)
 			case <-ctx.Done():
+				r.typedInFlight.Add(-1)
 				return ctx.Err()
 			}
 			if err := sendText(ctx, task); err != nil {
@@ -694,6 +700,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 		cancelSnap    context.CancelFunc
 		snapRunning   bool
 		sessionPaused bool
+		typedPause    bool // paused by a pointer while a typed request was still starting
 	)
 	stopPauseTimer := func() {
 		if pauseTimer != nil {
@@ -714,7 +721,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 
 	clearPauseLocal := func() {
 		pauseSeq++
-		paused, pauseReady = false, false
+		paused, pauseReady, typedPause = false, false, false
 		stopPauseTimer()
 		stopSnap()
 	}
@@ -815,9 +822,15 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				pointerCh = nil
 				continue
 			}
-			taskActive := paused || active || inSpeech || r.speech != nil || len(pending) > 0 || r.request.handoffPending.Load()
+			// A typed request owns the desktop from the moment it is queued,
+			// before its first frame, restart or ordered TextStart.
+			typedPending := len(r.Text) > 0 || r.typedInFlight.Load() > 0 || textStarts > 0
+			taskActive := paused || active || inSpeech || r.speech != nil || len(pending) > 0 || r.request.handoffPending.Load() || typedPending
 			if !taskActive {
 				continue
+			}
+			if typedPending {
+				typedPause = true
 			}
 			pauseSeq++
 			pauseReady = false
@@ -873,12 +886,25 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			sessionPaused = false
 			r.setFastPaused(false)
 		case req := <-r.restart:
+			// A pointer that moved while this request was starting still
+			// owns the desktop. Anything older is replaced by the new task.
+			keepPause := paused && typedPause
 			reset(!req.ordered)
 			latestWords = req.text
 			if req.ordered {
 				textStarts++
-			} else {
+			} else if !keepPause {
 				unpauseSessionForNewTask()
+			}
+			if keepPause {
+				r.pausing.Lock()
+				paused, typedPause = true, true
+				r.request.paused.Store(true)
+				r.request.pauseGen.Add(1)
+				r.pausing.Unlock()
+				pauseSeq++
+				pauseTimer = time.NewTimer(pointerPauseQuiet)
+				pauseCh = pauseTimer.C
 			}
 			speechID = ""
 			inSpeech = false
@@ -933,7 +959,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				if e.Kind == stream.EventTextStart {
 					textStarts--
 					active = textStarts == 0
-					if active {
+					if active && !paused {
 						unpauseSessionForNewTask()
 					}
 				}
