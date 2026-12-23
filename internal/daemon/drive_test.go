@@ -158,3 +158,49 @@ func TestSettleKeepsCursorHiddenUntilMouseMoves(t *testing.T) {
 		})
 	}
 }
+
+// A config reload drops runtime layer rules. Without this one Hyprland slides
+// the companion home again each time its window shrinks after a flight.
+func TestOverlayRuleReturnsAfterConfigReload(t *testing.T) {
+	dir := t.TempDir()
+	cmds, err := net.Listen("unix", filepath.Join(dir, ".socket.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cmds.Close()
+	events, err := net.Listen("unix", filepath.Join(dir, ".socket2.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+	rules := make(chan struct{}, 4)
+	go func() {
+		for {
+			conn, err := cmds.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			n, _ := conn.Read(buf)
+			if string(buf[:n]) == "eval "+steadyOverlayLua {
+				rules <- struct{}{}
+			}
+			_, _ = conn.Write([]byte("ok"))
+			conn.Close()
+		}
+	}()
+	go func() {
+		conn, err := events.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte("configreloaded>>\n"))
+	}()
+	d := &Daemon{server: &ipc.Server{}, hypr: hypr.NewWithDir(dir)}
+	go d.watchHyprland(t.Context())
+	select {
+	case <-rules:
+	case <-time.After(5 * time.Second):
+		t.Fatal("overlay rule was not restored")
+	}
+}

@@ -26,7 +26,7 @@ import (
 	"github.com/ribeck18/omadive/internal/voice"
 )
 
-const Version = "0.2.1"
+const Version = "0.2.2"
 
 // Daemon is the long-lived Omadive process.
 type Daemon struct {
@@ -178,6 +178,7 @@ func Run(ctx context.Context) error {
 	d.started.Store(true)
 	go d.startVoice(ctx, cfg)
 
+	d.steadyOverlay()
 	d.registerBinds()
 	go d.watchHyprland(ctx)
 	if d.llm != nil && d.llm.Key != "" {
@@ -871,8 +872,20 @@ func (d *Daemon) unregisterBinds() {
 	_ = d.hypr.Eval(sb.String())
 }
 
-// watchHyprland re-registers binds and refreshes the keybind cheat sheet
-// whenever the user's Hyprland config reloads.
+// steadyOverlayLua stops Hyprland from animating the companion's window. The
+// window covers the screen for a flight and shrinks to a small box afterwards
+// (Pill.qml). Animated, that resize slides the companion home a second time.
+// The rule is named, so setting it again replaces it.
+const steadyOverlayLua = `hl.layer_rule({name="omadive-pill", match={namespace="^omadive-pill$"}, no_anim=true})`
+
+func (d *Daemon) steadyOverlay() {
+	if err := d.hypr.Eval(steadyOverlayLua); err != nil {
+		log.Printf("overlay layer rule: %v", err)
+	}
+}
+
+// watchHyprland restores the overlay rule and binds, and refreshes the keybind
+// cheat sheet, whenever the user's Hyprland config reloads.
 func (d *Daemon) watchHyprland(ctx context.Context) {
 	for ctx.Err() == nil {
 		evs, err := d.hypr.Events(ctx)
@@ -886,6 +899,7 @@ func (d *Daemon) watchHyprland(ctx context.Context) {
 			}
 			if ev.Name == "configreloaded" {
 				time.Sleep(150 * time.Millisecond)
+				d.steadyOverlay()
 				d.registerBinds()
 				if b, err := d.hypr.Binds(); err == nil {
 					d.setPrompts(agent.Cheatsheet(b))
