@@ -26,6 +26,59 @@ var knownSites = map[string]string{
 	"hacker news": "news.ycombinator.com",
 }
 
+// compoundDestinations are named places that begin with another openable name,
+// so "Open YouTube" heard mid-sentence may still turn into "Open YouTube Music".
+var compoundDestinations = []string{
+	"youtube music", "youtube tv", "google docs", "google sheets", "google slides", "google drive",
+	"google maps", "google calendar", "google photos", "google meet", "amazon music", "amazon prime",
+}
+
+// openName is the app or site a spoken open names, if it does not give a URL.
+func openName(text string) string {
+	t := strings.Trim(strings.TrimSpace(text), " ,")
+	if reGoTo.MatchString(reSpoken.ReplaceAllString(t, ".")) {
+		return ""
+	}
+	for _, re := range []*regexp.Regexp{reOpen, reSite} {
+		if m := re.FindStringSubmatch(t); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+// growsBeyond reports whether a longer installed app or compound destination
+// starts with exactly these words.
+func growsBeyond(name string, apps []App) bool {
+	words := strings.Fields(name)
+	if len(words) == 0 {
+		return false
+	}
+	longer := func(candidate string) bool {
+		c := strings.Fields(candidate)
+		if len(c) <= len(words) {
+			return false
+		}
+		for i, w := range words {
+			if normalize(c[i]) != normalize(w) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, d := range compoundDestinations {
+		if longer(d) {
+			return true
+		}
+	}
+	for _, a := range apps {
+		if longer(a.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 // LocalKind says what a local match does.
 type LocalKind int
 
@@ -101,7 +154,9 @@ func LocalFastCommand(text string, apps []App) (stream.Event, bool) {
 	if _, err := ParseStreamTool(name, args); err != nil {
 		return stream.Event{}, false
 	}
-	return stream.Event{Kind: stream.EventToolCall, Name: name, Args: args}, true
+	// Only live speech waits on Prefix. Once the words are final, or typed,
+	// the match stands.
+	return stream.Event{Kind: stream.EventToolCall, Name: name, Args: args, Prefix: growsBeyond(openName(text), apps)}, true
 }
 
 // localURLWithOriginalCase lowercases only the matched host while keeping any

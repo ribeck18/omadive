@@ -70,6 +70,7 @@ type Event struct {
 	Words        string          // speech events: the whole request so far, across pauses
 	Asked        string          // wording this call answers, for decisions outside live speech
 	Stale        bool            // newer words arrived, so this call cannot end the request
+	Prefix       bool            // LocalCommand: the words may still grow into a longer destination name
 	Frame        []byte          // the image the model saw when it decided on this call, if known
 	Source       FrameSource     // the executor's record of Frame, from a FrameSourceSender or LiveRequest
 	IDs          []string        // cancelled calls, empty cancels all pending calls

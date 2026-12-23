@@ -289,7 +289,9 @@ func (s *openAISession) lateCaption(live *openAILiveTurn, text string, complete 
 	if !complete {
 		local := false
 		if s.localCommand != nil {
-			_, local = s.localCommand(words)
+			var ev Event
+			ev, local = s.localCommand(words)
+			local = local && !ev.Prefix
 		}
 		if !local {
 			s.queue.offer(s.pipe(), e)

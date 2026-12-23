@@ -823,6 +823,12 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 	if !ok || ev.Name == "" || ev.Name == "yield" || ev.Name == "escalate" {
 		return false
 	}
+	if ev.Prefix && revision != 0 {
+		// "Open YouTube" may become "Open YouTube Music". Wait for the next
+		// caption, or for the end of speech, but never ask the model.
+		s.post(t, Event{Kind: EventTurnEnd, Live: revision, Decision: DecisionTiming{Dropped: "prefix"}})
+		return true
+	}
 	key := localCommandKey(ev)
 	if t.localAttempted[key] || t.localExecuted[key] {
 		return false

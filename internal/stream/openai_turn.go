@@ -436,11 +436,15 @@ func (s *openAISession) handle(b []byte) error {
 			select {
 			case <-t.ctx.Done():
 				return
-			case <-time.After(15 * time.Second):
+			case <-time.After(finalTranscriptWait):
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				if t == s.turn && t.id == e.ItemID && !t.transcribed {
-					s.post(t, Event{Kind: EventError, Err: errors.New("final transcription timed out")})
+					if ok, err := s.liveStandsIn(t, t.segment(e.ItemID)); !ok {
+						s.post(t, Event{Kind: EventError, Err: errors.New("final transcription timed out")})
+					} else if err != nil {
+						s.post(t, Event{Kind: EventError, Err: err})
+					}
 				}
 			}
 		})
@@ -484,28 +488,56 @@ func (s *openAISession) handle(b []byte) error {
 		}
 		t.stopAwaiting()
 		if !completed {
+			if ok, err := s.liveStandsIn(t, part); ok {
+				return err
+			}
 			return e.Error
 		}
-		part.text, part.final = text, true
-		t.transcribed = true
-		finalWords := t.said(t.heard)
-		t.focus, t.jpeg = "", nil
-		s.post(t, Event{Kind: EventTranscript, ID: t.id, Text: text, Words: finalWords, Final: true})
-		if s.FastLoop() {
-			return s.onFastFinalTranscript(t, finalWords)
-		}
-		t.instruction = finalWords
-		// Added words never stop a decision. Only a real change does, and
-		// only before it has started to act.
-		if t.inflight != nil && t.revision != 0 && len(t.sent) == 0 && !StillAsks(t.asked, t.instruction) {
-			t.inflight(errRetracted)
-			t.inflight = nil
-			s.post(t, Event{Kind: EventTurnEnd, Live: t.revision, Decision: DecisionTiming{Dropped: "wording"}})
-		}
-		return s.finishSpeech(t)
+		return s.settleTranscript(t, part, text)
 	}
 	return nil
 }
+
+// Under s.mu. settleTranscript makes text the final wording of the request's
+// last speech item, and decides from it.
+func (s *openAISession) settleTranscript(t *desktopTurn, part *segment, text string) error {
+	t.stopAwaiting()
+	part.text, part.final = text, true
+	t.transcribed = true
+	finalWords := t.said(t.heard)
+	t.focus, t.jpeg = "", nil
+	s.post(t, Event{Kind: EventTranscript, ID: t.id, Text: text, Words: finalWords, Final: true})
+	if s.FastLoop() {
+		return s.onFastFinalTranscript(t, finalWords)
+	}
+	t.instruction = finalWords
+	// Added words never stop a decision. Only a real change does, and
+	// only before it has started to act.
+	if t.inflight != nil && t.revision != 0 && len(t.sent) == 0 && !StillAsks(t.asked, t.instruction) {
+		t.inflight(errRetracted)
+		t.inflight = nil
+		s.post(t, Event{Kind: EventTurnEnd, Live: t.revision, Decision: DecisionTiming{Dropped: "wording"}})
+	}
+	return s.finishSpeech(t)
+}
+
+// Under s.mu. When the final transcript fails or never comes, usable live
+// words stand in for it exactly as a matching final would: what they already
+// did stays done, and later parts keep their place. Without such words the
+// caller reports the failure.
+func (s *openAISession) liveStandsIn(t *desktopTurn, part *segment) (bool, error) {
+	if !s.FastLoop() || part == nil || part.final || !t.committed {
+		return false, nil
+	}
+	if _, usable := t.usableProvisional(); !usable {
+		return false, nil
+	}
+	return true, s.settleTranscript(t, part, part.text)
+}
+
+// finalTranscriptWait is how long a committed request waits for its final
+// transcript before live words stand in for it, or the request fails.
+var finalTranscriptWait = 15 * time.Second
 
 func (s *openAISession) post(t *desktopTurn, e Event) {
 	e.Obsolete = t.ctx.Done()
