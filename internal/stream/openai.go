@@ -62,7 +62,11 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	s := &openAISession{
 		ctx: lifetime, cancel: cancel, events: make(chan Event, 32),
 		asr: asr, speech: openAISpeech{endpoint: endpoint},
-		client: client, prompt: cfg.SystemPrompt, tools: cfg.Tools,
+		client: client, prompt: cfg.SystemPrompt, tools: cfg.Tools, memory: cfg.Memory,
+		onDecision: cfg.OnDecision, onHeard: cfg.OnHeard,
+	}
+	if s.memory == nil {
+		s.memory = NewMemory()
 	}
 	if asr != nil && (p.ResponsesURL == "" || strings.HasPrefix(p.ResponsesURL, "ws")) {
 		ready := make(chan struct{})
@@ -94,14 +98,21 @@ type openAISession struct {
 	workers sync.WaitGroup
 	prompt  string
 	frame   []byte
-	history []exchange
+	memory  *Memory
 	turn    *desktopTurn
+
+	onDecision func(DecisionTiming)
+	onHeard    func(Heard)
 }
 
 func (s *openAISession) Events() <-chan Event { return s.events }
 
 func (s *openAISession) Close() error {
 	s.cancel()
+	// The next session may start as soon as this returns.
+	s.mu.Lock()
+	s.archive(s.turn)
+	s.mu.Unlock()
 	if s.asr != nil {
 		return s.asr.Close()
 	}
@@ -140,7 +151,7 @@ func (s *openAISession) run() {
 	// Requests are started under mu only while the session is alive.
 	s.mu.Lock()
 	if s.turn != nil {
-		s.turn.cancel()
+		s.turn.cancel(nil)
 	}
 	s.mu.Unlock()
 	s.workers.Wait()

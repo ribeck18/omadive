@@ -7,7 +7,7 @@ import (
 )
 
 func TestOpenAIPreviewIsolated(t *testing.T) {
-	p := newOpenAIPeer(t, SessionConfig{SystemPrompt: "desktop instructions", Tools: DesktopTools("openai")})
+	p := newOpenAIPeer(t, SessionConfig{SystemPrompt: "desktop instructions", Tools: DesktopTools("openai", true)})
 	p.must(p.SendText(p.ctx, "my task"))
 	primary := p.next()
 	v := p.Session.(Previewer)

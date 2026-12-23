@@ -145,6 +145,7 @@ func (s *openAISession) newTranscriber() *openAILiveTurn {
 			s.audioMu.Lock()
 			defer s.audioMu.Unlock()
 			if l.turn == t {
+				s.heardLive(t.id, text)
 				s.publishLive(Event{Kind: EventLiveTranscript, ID: t.id, Text: text})
 			}
 		})

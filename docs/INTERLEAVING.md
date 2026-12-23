@@ -34,7 +34,8 @@ The two audio connections and screen capture run independently. One
 transcriber detects the start and end of speech and produces final text.
 The other supplies partial words. A typed instruction can replace the task.
 Terra receives text and selected JPEGs, including changed images during
-inference. It returns complete tool calls or text. OpenAI replies appear
+inference. It returns tool calls or text. Long text is typed while Terra is
+still writing it. OpenAI replies appear
 on screen. This path does not play synthesized speech.
 
 1. **While deciding**, Omadive can send a newer caption or image over the
@@ -48,11 +49,12 @@ on screen. This path does not play synthesized speech.
 3. **After acting**, the next input usually contains the tool result, just
    the additional words, and a new image if the screen changed. A first
    action can also wait for a loading page and resume when it appears.
-   A failed lookup can trigger a fresh look. “Actually…” or a rewritten target can
-   cancel pending work. Completed input cannot be undone automatically.
+   A failed lookup can trigger a fresh look. Added words and pauses never
+   cancel anything. “Scratch that” or a rewritten target can cancel pending work. Completed input cannot be undone automatically.
 4. **At speech end**, the final words and the last action result can arrive
-   in either order. Omadive waits for both, drops incompatible proposals,
-   and asks Terra to finish the remaining work. A new task interrupts this.
+   in either order. Omadive waits for both and asks Terra to finish the
+   remaining work. If the user goes on after a pause, the new words join the
+   same request and nothing in progress stops. A typed request replaces it.
 
 ## Measured example
 

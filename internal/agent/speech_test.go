@@ -39,7 +39,10 @@ func (r *speechRig) RespondLive(_ context.Context, req stream.LiveRequest) error
 	r.requests <- req
 	return err
 }
-func (r *speechRig) FinalizeSpeech(_ context.Context, id, progress string) error {
+func (r *speechRig) FinalizeSpeech(_ context.Context, id, progress, done string) error {
+	if done != "" {
+		return r.write(fmt.Sprintf("final %s done with %q", id, done))
+	}
 	return r.write(fmt.Sprintf("final %s [%s]", id, progress))
 }
 func (r *speechRig) start(id string) {

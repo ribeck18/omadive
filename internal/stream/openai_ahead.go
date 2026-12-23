@@ -45,7 +45,13 @@ func (s *openAISession) UpdateLive(ctx context.Context, req LiveRequest) {
 		t.discardPlan()
 		t.link = responseLink{}
 		if t.inflight != nil {
-			t.inflight()
+			if len(t.sent) != 0 {
+				// It has already acted. Stop it, but keep the results.
+				t.broken = true
+				t.inflight(errRetracted)
+				return
+			}
+			t.inflight(errWordGrew)
 			t.inflight, t.updates = nil, nil
 			s.post(t, Event{Kind: EventTurnEnd, Live: t.revision})
 		}

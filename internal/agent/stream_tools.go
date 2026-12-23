@@ -13,6 +13,36 @@ import (
 // Hands actions. Validate before moving or pressing anything. Never decode an
 // arbitrary Action from a model, especially its op or coordinate space.
 func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
+	args, last, err := takeLast(name, args)
+	if err != nil {
+		return Action{}, err
+	}
+	a, err := parseStreamTool(name, args)
+	a.last = last && err == nil && a.Op != "browser_elements" && a.Op != "browser_eval"
+	return a, err
+}
+
+// takeLast removes the flag shared by the desktop actions, leaving the
+// arguments of each tool to its own strict decoder.
+func takeLast(name string, args json.RawMessage) (json.RawMessage, bool, error) {
+	switch name {
+	case "shell", "reply", "done":
+		return args, false, nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(args, &fields) != nil || fields["last"] == nil {
+		return args, false, nil // malformed arguments are reported by the decoder
+	}
+	var last bool
+	if err := json.Unmarshal(fields["last"], &last); err != nil {
+		return nil, false, fmt.Errorf("%s last must be a boolean", name)
+	}
+	delete(fields, "last")
+	args, err := json.Marshal(fields)
+	return args, last, err
+}
+
+func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 	args = bytes.TrimSpace(args)
 	if name == "done" && len(args) == 0 {
 		return Action{Op: name}, nil // some providers omit empty arguments

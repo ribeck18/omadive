@@ -65,7 +65,7 @@ func TestClickMissReturnsWithoutPolling(t *testing.T) {
 			start := time.Now()
 			job := &streamJob{ctx: d.ctx, request: d, early: true, action: Action{Op: "click", Label: "Compose", Count: 1}}
 			_, err := run.groundedClick(job)
-			if !errors.Is(err, grounding.ErrNotFound) || !strings.Contains(err.Error(), "switch") || time.Since(start) > 0 || captures != i {
+			if !errors.Is(err, grounding.ErrNotFound) || !strings.Contains(err.Error(), "switch") || strings.Contains(err.Error(), "browser elements") || time.Since(start) > 0 || captures != i {
 				t.Fatalf("%s: %v, elapsed %s, %d captures", title, err, time.Since(start), captures)
 			}
 		}

@@ -25,12 +25,12 @@ func TestLiveUpgradeCancellationDoesNotDisableTheNextTurn(t *testing.T) {
 				return
 			}
 			defer c.CloseNow()
-			_, _, err = c.Read(req.Context())
-			if err == nil {
+			// The spare connection stays idle until the client closes it.
+			if _, _, err = c.Read(req.Context()); err == nil {
 				err = c.Write(req.Context(), websocket.MessageText, []byte(`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}`))
-			}
-			if err != nil {
-				t.Error(err)
+				if err != nil {
+					t.Error(err)
+				}
 			}
 		default:
 			close(started)
@@ -151,7 +151,8 @@ func TestResponsesInterruptionRetiresOldDecision(t *testing.T) {
 					`{"type":"response.completed","response":{"id":"r1",%s}`, stale[1:])))
 			}
 			next := p.next()
-			if !strings.Contains(next.body, "New instruction") || strings.Contains(next.body, "Press return") {
+			if !strings.Contains(next.body, "New instruction") || strings.Count(next.body, "Press return") != 1 ||
+				!strings.Contains(next.body, `interrupted before it finished] \"Press return\"`) {
 				t.Fatalf("old decision leaked or retried: %s", next.body)
 			}
 			next.respond <- completedCall("new", "key", `{"combo":"Tab"}`)

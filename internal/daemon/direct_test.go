@@ -202,6 +202,23 @@ func TestDirectTypedWhilePausedDoesNotOpenMic(t *testing.T) {
 	})
 }
 
+func TestDirectMemorySurvivesStop(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test")
+	synctest.Test(t, func(t *testing.T) {
+		f := setupDirect(t)
+		c := newDirectController(t.Context(), f.d)
+		f.d.direct.memory = c.memory
+		f.command(t, "ask", "open the budget")
+		f.command(t, "stop", "")
+		f.command(t, "ask", "sort it")
+		if len(f.p.sessions) != 2 || c.memory == nil || f.p.sessions[0].cfg.Memory != c.memory || f.p.sessions[1].cfg.Memory != c.memory {
+			t.Fatal("a new session lost the earlier requests")
+		}
+		f.command(t, "stop", "")
+		f.checkStopped(t)
+	})
+}
+
 func TestTypedCommandsWithoutMicrophoneOrKeyboard(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := setupDirect(t)
@@ -583,7 +600,7 @@ func (s liveTestSession) RespondLive(_ context.Context, req stream.LiveRequest) 
 	return nil
 }
 
-func (s liveTestSession) FinalizeSpeech(_ context.Context, id, progress string) error {
+func (s liveTestSession) FinalizeSpeech(_ context.Context, id, progress, _ string) error {
 	s.p.progress = id + " " + progress
 	return nil
 }

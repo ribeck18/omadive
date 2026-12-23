@@ -98,11 +98,11 @@ func TestOpenAIInbox(t *testing.T) {
 	}
 	// Deliberately offer a competing mail app shortcut. The new-window
 	// instruction must take precedence over the apparent shortcut.
-	prompt := stream.DesktopPrompt("SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor", "theme list — List installed themes", "My usual email service is Gmail.")
+	prompt := stream.DesktopPrompt("SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor", "theme list — List installed themes", "My usual email service is Gmail.", true)
 	session, err := (stream.OpenAI{}).Connect(ctx, stream.SessionConfig{
 		APIKey: key, Model: cfg.OpenAIModel, LiveTranscription: voice,
 		OpenAIFastMode: cfg.OpenAIFastMode,
-		SystemPrompt:   prompt, Tools: stream.DesktopTools("openai"),
+		SystemPrompt:   prompt, Tools: stream.DesktopTools("openai", true),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -1,5 +1,5 @@
 // Package input drives the keyboard and mouse through a uinput virtual device
-// (key combos, clicks, scrolling) and wtype (unicode text).
+// (key combos, clicks, scrolling) and a Wayland virtual keyboard (unicode text).
 package input
 
 import (
@@ -421,11 +421,23 @@ func (d *Device) KeyUp(name string) error {
 	return d.emit(evKey, c, 0)
 }
 
-// TypeText types text through wtype. Newlines are sent as Return key presses
-// (wtype -k Return); everything else is typed verbatim, including unicode.
+// TypeText types text into the focused window. Newlines become Return
+// presses, everything else is typed verbatim, including unicode. It uses a
+// virtual keyboard on the running compositor. wtype takes over only if that
+// is unavailable and nothing has been typed yet.
 func TypeText(ctx context.Context, text string) error {
-	args := wtypeArgs(text)
-	for _, a := range args {
+	err := keyboard.typeText(ctx, text)
+	if !errors.Is(err, errNoKeyboard) {
+		return err
+	}
+	if fallback := typeWithWtype(ctx, text); fallback != nil {
+		return fmt.Errorf("%w (%w)", fallback, err)
+	}
+	return nil
+}
+
+func typeWithWtype(ctx context.Context, text string) error {
+	for _, a := range wtypeArgs(text) {
 		if len(a) == 0 {
 			continue
 		}
