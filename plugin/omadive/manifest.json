@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "omadive.panel",
   "name": "Omadive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Riley Beck",
   "license": "Apache-2.0",
   "description": "Voice computer-use agent: bar status, drive-mode screen glow, reply card and a typed command bar.",

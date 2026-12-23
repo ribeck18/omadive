@@ -24,7 +24,7 @@ Omadive is a desktop agent you talk to. It listens between tasks, looks at your 
 
 ## Install
 
-You need Omarchy with Hyprland 0.57+ on x86_64, and an API key from OpenAI or OpenRouter. There is no prebuilt package yet, so you build it from this repository.
+You need Omarchy with Hyprland 0.57+ on x86_64 or aarch64, and an API key from OpenAI or OpenRouter. There is no prebuilt package yet, so you build it from this repository.
 
 ```sh
 git clone https://github.com/ribeck18/omadive.git

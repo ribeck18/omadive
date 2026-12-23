@@ -26,7 +26,7 @@ import (
 	"github.com/ribeck18/omadive/internal/voice"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // Daemon is the long-lived Omadive process.
 type Daemon struct {
