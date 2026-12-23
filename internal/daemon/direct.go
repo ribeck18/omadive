@@ -1061,15 +1061,20 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		}
 		completing := e.Kind == "done" && !r.speaking
 		if completing {
+			// Ready, the watch and idle change together under the controller
+			// lock. A typed begin that sees ready reuses the session and arms
+			// its own watch, so a late disarm must never undo that, and idle
+			// must never overwrite its thinking. Lock order is controller,
+			// then watch; the watch callback only cancels the context.
 			r.ready = true
 			r.paused = false
 			r.waiting = false
+			disarm()
+			r.d.setState("idle", nil)
 		}
 		r.mu.Unlock()
 		if completing {
-			disarm()
 			r.d.settleDrive()
-			r.d.setState("idle", nil)
 			if !r.continuous {
 				completed.Store(true)
 				cancel()
