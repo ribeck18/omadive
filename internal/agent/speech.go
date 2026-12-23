@@ -48,6 +48,7 @@ type desktopRequest struct {
 	paused             atomic.Bool   // paused while the user is moving the physical pointer
 	pauseGen           atomic.Uint64 // incremented on every physical-pointer pause
 	doneEmitted        atomic.Uint64 // part+1 once Event{Kind:"done"} has been emitted
+	waitSpent          atomic.Int64  // fast loop: nanoseconds already waited as asked
 }
 
 func newDesktopRequest(parent context.Context) *desktopRequest {
@@ -140,7 +141,9 @@ func correctedInstruction(instruction, text string, typing bool) bool {
 func (r *streamRun) resumeSpeech(e stream.Event) {
 	d := r.request
 	d.part.Add(1)
-	d.heard.Add(1)
+	if !r.fastLoop() { // there, a start with no words is noise until captions say otherwise
+		d.heard.Add(1)
+	}
 	d.handoffPending.Store(false)
 	d.speechEnded.Store(0)
 	r.steps = 0

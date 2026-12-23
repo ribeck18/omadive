@@ -48,20 +48,9 @@ const (
 )
 
 var (
-	fastOnlySleep      = regexp.MustCompile(`^\s*(?:/(?:usr/)?bin/)?sleep\s+(\d+\.?\d*|\.\d+)(ms|[smh])?\s*;?\s*$`)
-	fastAnySleep       = regexp.MustCompile(`(?:^|[;&|(\n])\s*(?:/(?:usr/)?bin/)?sleep(?:\s|$)`)
-	durationNumUnit    = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(?:\d+(?:\.\d+)?|\.\d+)\s*(?:ms|msecs?|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)(?:\b|$)`)
-	durationWordPlural = regexp.MustCompile(`(?i)\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|half(?:\s+an?)?|quarter(?:\s+of\s+an?)?|couple(?:\s+of)?|few)(?:[\s-]+(?:one|two|three|four|five|six|seven|eight|nine|and\s+a\s+half|hundred))*\s+(?:milliseconds?|msecs?|seconds|secs|minutes?|mins|hours?|hrs)\b`)
-	durationSingleSec  = regexp.MustCompile(`(?i)\b(?:wait|pause|sleep|delay|for|in|after|hold\s+on(?:\s+for)?)\s+(?:about\s+|around\s+|roughly\s+)?(?:a|one|half\s+a)\s+(?:second|sec)\b`)
+	fastOnlySleep = regexp.MustCompile(`^\s*(?:/(?:usr/)?bin/)?sleep\s+(\d+\.?\d*|\.\d+)(ms|[smh])?\s*;?\s*$`)
+	fastAnySleep  = regexp.MustCompile(`(?:^|[;&|(\n])\s*(?:/(?:usr/)?bin/)?sleep(?:\s|$)`)
 )
-
-func requestsDuration(text string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return false
-	}
-	return durationNumUnit.MatchString(text) || durationWordPlural.MatchString(text) || durationSingleSec.MatchString(text)
-}
 
 func parseFastShellSleep(cmd string) (dur time.Duration, plain, hasSleep bool) {
 	if m := fastOnlySleep.FindStringSubmatch(cmd); m != nil {
@@ -198,6 +187,7 @@ type streamJob struct {
 	execution                  context.Context // can be cancelled independently of reporting
 	invalidated                <-chan struct{} // closed by session on correction or pause
 	pauseGen                   uint64          // request pause generation at arrival
+	waitBudget                 time.Duration   // fast loop: how long the user asked to wait
 	dropped                    atomic.Bool     // invalidated or paused before completion
 	cancelled                  atomic.Bool     // cancelled by the provider; do not run or deliver a result
 	frame                      []byte          // exact e.Frame bytes from the tool call event
@@ -1039,8 +1029,8 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				if r.speech.text != "" {
 					latestWords = r.speech.text
 				}
-				if !stream.SameWords(before, r.speech.text) {
-					r.request.heard.Add(1)
+				if !stream.SameWords(before, r.speech.text) || r.fastLoop() && IsStop(e.Text) {
+					r.request.heard.Add(1) // a stop caption adds no words, but ends a timed wait
 				}
 				r.request.moreSpeech.Store(r.speech.dirty)
 				if r.speech.dirty && r.observed != nil {
@@ -1118,7 +1108,8 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				} else if transcript != "" {
 					latestWords = transcript
 				}
-				if t := r.speech; e.Final && t != nil && !stream.SameWords(t.sent, words) {
+				// Noise that transcribes to nothing adds no words.
+				if t := r.speech; e.Final && t != nil && !stream.SameWords(t.sent, words) && !(r.fastLoop() && strings.TrimSpace(e.Text) == "") {
 					r.request.heard.Add(1) // the live words missed some of it
 				}
 				// OpenAI deltas such as "stop" may grow into "stop the music".
@@ -1348,7 +1339,8 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 			}
 		}
 		if j.action.Op == "wait" {
-			if j.action.wait == nil || j.action.wait.mode != "time" || !requestsDuration(effectiveWords) {
+			j.waitBudget = requestedWait(effectiveWords)
+			if j.action.wait == nil || j.action.wait.mode != "time" || j.waitBudget <= 0 {
 				j.timing.Err = errUnrequestedWait
 				r.steps++
 				j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
@@ -1662,7 +1654,7 @@ func (r *streamRun) perform(j *streamJob) {
 		case a.Op == "scroll" && r.GroundClicks:
 			j.result, t.Err = r.checkedScroll(j, a, ref)
 		case a.Op == "wait" && a.wait != nil:
-			j.result = r.hold(j, *a.wait)
+			j.result = r.holdRequested(j, *a.wait)
 		default:
 			j.result, t.Err = r.Hands.Exec(j.ctx, a, ref)
 		}
