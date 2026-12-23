@@ -226,4 +226,132 @@ func TestWatchPointersFIFO(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("real motion not reported")
 	}
+
+	// Watcher keeps running: a slow-tail nudge resets a stillness timer.
+	send(evRel, relX, 5)
+	send(evSyn, synReport, 0)
+	select {
+	case <-moved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow tail motion not reported")
+	}
+
+	// Keyboard events on a combo receiver are ignored even while active.
+	send(evKey, 30 /* KEY_A */, 1)
+	send(evSyn, synReport, 0)
+	select {
+	case <-moved:
+		t.Fatal("keyboard key reported as pointer activity")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Repeated rapid bursts coalesce without blocking when unread.
+	for range 20 {
+		send(evRel, relX, 10)
+		send(evSyn, synReport, 0)
+	}
+	select {
+	case <-moved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("coalesced activity missing")
+	}
+	// Draining any single buffered notification leaves the channel quiet until new input.
+	select {
+	case <-moved:
+	case <-time.After(120 * time.Millisecond):
+	}
+	send(evRel, relWheel, 1)
+	send(evSyn, synReport, 0)
+	select {
+	case <-moved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("subsequent wheel activity not reported")
+	}
+}
+
+func TestActivitySlowTail(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+
+	a := activity{absThreshold: absDefault}
+	if !a.feed(evRel, relX, 30, at(0)) {
+		t.Fatal("initial burst did not trigger")
+	}
+	// Slow fine-positioning tail within the 2s stillness window resets the timer.
+	if !a.feed(evRel, relX, 4, at(800)) {
+		t.Fatal("slow-tail nudge did not trigger")
+	}
+	// Slow creep split across events within burstGap also resets.
+	if a.feed(evRel, relX, 2, at(1600)) {
+		t.Fatal("2 counts alone should not trigger yet")
+	}
+	if !a.feed(evRel, relY, -2, at(1750)) {
+		t.Fatal("4-count slow-tail creep did not trigger")
+	}
+	// Single-count optical jitter spaced past burstGap must not keep resetting forever.
+	for _, ms := range []int{2200, 2700, 3200, 3700} {
+		if a.feed(evRel, relX, 1, at(ms)) {
+			t.Fatalf("1-count jitter at %dms should not trigger", ms)
+		}
+	}
+	// After activeTail has elapsed with no trigger (1750 -> 4500 = 2750ms > 2500ms),
+	// full cold threshold applies again so a desk bump does not trigger.
+	if a.feed(evRel, relX, 15, at(4500)) {
+		t.Fatal("cold desk bump triggered after tail expired")
+	}
+	// Keyboard keys never trigger even during an active tail.
+	if !a.feed(evKey, btnLeft, 1, at(5000)) {
+		t.Fatal("mouse button press did not trigger")
+	}
+	if a.feed(evKey, 30 /* KEY_A */, 1, at(5100)) {
+		t.Fatal("keyboard key triggered during active tail")
+	}
+	// Button press activates the slow tail; releasing the pressed button also reports activity.
+	if !a.feed(evRel, relX, 4, at(5800)) {
+		t.Fatal("slow tail after click did not trigger")
+	}
+	if !a.feed(evKey, btnLeft, 0, at(6500)) {
+		t.Fatal("release of pressed mouse button did not trigger")
+	}
+	if a.feed(evKey, btnLeft, 0, at(6600)) {
+		t.Fatal("stray mouse button release should not trigger")
+	}
+	// Wheel activates the slow tail as well.
+	w := activity{}
+	if !w.feed(evRel, relWheel, 1, at(0)) {
+		t.Fatal("wheel did not trigger")
+	}
+	if !w.feed(evRel, relY, 4, at(1000)) {
+		t.Fatal("slow tail after wheel did not trigger")
+	}
+}
+
+func TestActivityAbsSlowTail(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+	frame := func(a *activity, ms int, x, y int32) bool {
+		a.feed(evAbs, absX, x, at(ms))
+		a.feed(evAbs, absY, y, at(ms))
+		return a.feed(evSyn, synReport, 0, at(ms))
+	}
+	a := activity{absThreshold: 100}
+	a.feed(evKey, btnTouch, 1, at(0))
+	frame(&a, 0, 500, 500)
+	if !frame(&a, 20, 620, 500) {
+		t.Fatal("initial swipe did not trigger")
+	}
+	// Slow follow-up adjustment (>= 25% of absThreshold) resets stillness timer.
+	if !frame(&a, 900, 650, 500) {
+		t.Fatal("slow touchpad tail did not trigger")
+	}
+	// Small resting wobble spaced past burstGap does not keep resetting.
+	for i := 1; i <= 6; i++ {
+		if frame(&a, 900+i*400, 650+int32(i%2)*4, 500) {
+			t.Fatalf("resting wobble %d should not trigger", i)
+		}
+	}
+	// After activeTail expires (900 -> 3600 = 2700ms > 2500ms), small motion stays below cold threshold.
+	if frame(&a, 3600, 680, 500) {
+		t.Fatal("small move triggered after touchpad tail expired")
+	}
 }

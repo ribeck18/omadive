@@ -39,14 +39,19 @@ const (
 	// relThreshold is how far (device counts, |dx|+|dy|) a mouse must travel
 	// in one burst to count: a deliberate nudge, not a bumped desk.
 	relThreshold = 25
+	// relTailThreshold is the smaller movement that keeps an active gesture
+	// alive during fine positioning (e.g., resetting a 2s stillness timer).
+	relTailThreshold = 4
 	// absFraction of a touchpad's width counts as a deliberate move.
 	absFraction = 0.02
 	absDefault  = 40 // abs units when the axis range is unknown
 	// burstGap ends a burst: motion further apart starts counting again.
 	burstGap = 300 * time.Millisecond
+	// activeTail keeps the lower threshold active across a 2s stillness window.
+	activeTail = 2500 * time.Millisecond
 
 	rescanEvery = time.Second
-	pollMs      = 250
+	pollMs      = 100
 	eventSize   = 24 // struct input_event on 64-bit
 )
 
@@ -128,8 +133,10 @@ func scanPointers(sysDir, devDir string) []pointerNode {
 type activity struct {
 	absThreshold int
 
-	accum    int
-	lastMove time.Time
+	accum      int
+	lastMove   time.Time
+	lastActive time.Time
+	buttons    uint32 // bitmask of mouse buttons pressed on this device
 
 	x, y         int32
 	haveX, haveY bool
@@ -138,25 +145,54 @@ type activity struct {
 	lifted       bool // finger or pen left in this report
 }
 
-// feed takes one event and reports whether the user has now clearly taken
-// the pointer: a mouse-button press, a wheel turn, or a burst of motion past
-// the threshold. Resting a finger on a touchpad, or lifting it and touching
-// down elsewhere, is not motion.
+func (a *activity) active(at time.Time) bool {
+	if a.lastActive.IsZero() {
+		return false
+	}
+	d := at.Sub(a.lastActive)
+	return d >= 0 && d <= activeTail
+}
+
+func (a *activity) trigger(at time.Time) bool {
+	a.accum = 0
+	a.lastActive = at
+	return true
+}
+
+// feed takes one event and reports whether the user has taken or is still
+// using the pointer: a mouse-button press (or release of a pressed button), a
+// wheel turn, a burst of motion past the threshold, or smaller follow-up motion
+// during the active tail. Resting a finger on a touchpad, or lifting it and
+// touching down elsewhere, is not motion. Keyboard keys are ignored.
 func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
 	switch typ {
 	case evKey:
 		if code >= btnMouseFirst && code <= btnMouseLast {
-			return val == 1
+			bit := uint32(1) << (code - btnMouseFirst)
+			switch val {
+			case 1:
+				a.buttons |= bit
+				return a.trigger(at)
+			case 0:
+				held := a.buttons&bit != 0
+				a.buttons &^= bit
+				if held {
+					return a.trigger(at)
+				}
+			}
+			return false
 		}
-		if (code == btnTouch || code == btnToolFinger || code == btnToolPen) && val == 0 {
+		if (code == btnTouch || code == btnToolFinger || code == btnToolPen || code == btnStylus) && val == 0 {
 			a.lifted = true
 		}
 	case evRel:
 		switch code {
 		case relX, relY:
-			return a.add(int(abs32(val)), relThreshold, at)
+			return a.add(int(abs32(val)), relThreshold, relTailThreshold, at)
 		case relWheel, relHWheel, relWheelHi, relHWheelHi:
-			return val != 0
+			if val != 0 {
+				return a.trigger(at)
+			}
 		}
 	case evAbs:
 		switch code {
@@ -179,7 +215,12 @@ func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
 			}
 			moved := false
 			if a.havePrev {
-				moved = a.add(int(abs32(a.x-a.px)+abs32(a.y-a.py)), a.absThreshold, at)
+				threshold := a.absThreshold
+				if threshold <= 0 {
+					threshold = absDefault
+				}
+				tail := max(1, threshold/4)
+				moved = a.add(int(abs32(a.x-a.px)+abs32(a.y-a.py)), threshold, tail, at)
 			}
 			a.px, a.py, a.havePrev = a.x, a.y, true
 			return moved
@@ -188,16 +229,23 @@ func (a *activity) feed(typ, code uint16, val int32, at time.Time) bool {
 	return false
 }
 
-func (a *activity) add(d, threshold int, at time.Time) bool {
+func (a *activity) add(d, threshold, tailThreshold int, at time.Time) bool {
 	if d == 0 {
 		return false
 	}
-	if at.Sub(a.lastMove) > burstGap {
+	limit := threshold
+	if a.active(at) {
+		limit = tailThreshold
+	}
+	if delta := at.Sub(a.lastMove); delta < 0 || delta > burstGap {
 		a.accum = 0
 	}
 	a.accum += d
 	a.lastMove = at
-	return a.accum >= threshold
+	if a.accum >= limit {
+		return a.trigger(at)
+	}
+	return false
 }
 
 func abs32(v int32) int32 {
@@ -239,10 +287,12 @@ func pointerAccess(sysDir, devDir string) (readable, unreadable []string) {
 }
 
 // WatchPointers watches the physical mice and touchpads Omadive can read and
-// sends once on moved when the user moves, clicks or scrolls one of them.
-// readable is how many pointer devices it opened, unreadable how many it
-// found but could not open (no access yet: see 70-omadive-pointers.rules).
-// It picks up devices plugged in later, and stops when ctx ends.
+// sends coalesced activity notifications on moved whenever the user moves,
+// clicks or scrolls one of them (including smaller follow-up motion during the
+// active tail) until ctx ends. readable is how many pointer devices it opened,
+// unreadable how many it found but could not open (no access yet: see
+// 70-omadive-pointers.rules). It skips Omadive's own virtual device and
+// keyboards, picks up devices plugged in later, and stops when ctx ends.
 func WatchPointers(ctx context.Context) (moved <-chan struct{}, readable, unreadable int) {
 	return watchPointers(ctx, "/sys/class/input", "/dev/input")
 }
@@ -293,6 +343,12 @@ func (w *pointerWatch) closeAll() {
 
 func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 	defer w.closeAll()
+	notify := func() {
+		select {
+		case moved <- struct{}{}:
+		default:
+		}
+	}
 	lastScan := time.Now()
 	buf := make([]byte, eventSize*64)
 	for ctx.Err() == nil {
@@ -321,12 +377,7 @@ func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 		}
 		for i, pfd := range fds {
 			if pfd.Revents&unix.POLLIN != 0 {
-				hit, gone := w.read(w.open[paths[i]], buf)
-				if hit {
-					moved <- struct{}{}
-					return
-				}
-				if gone {
+				if w.read(w.open[paths[i]], buf, notify) {
 					w.drop(paths[i])
 				}
 			} else if pfd.Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
@@ -336,20 +387,21 @@ func (w *pointerWatch) loop(ctx context.Context, moved chan<- struct{}) {
 	}
 }
 
-// read drains one device. hit: the user took the pointer; gone: the device
-// went away.
-func (w *pointerWatch) read(on *openNode, buf []byte) (hit, gone bool) {
-	for {
+// read drains queued events from one device, calling notify on pointer
+// activity. gone reports that the device closed or failed.
+func (w *pointerWatch) read(on *openNode, buf []byte, notify func()) (gone bool) {
+	for range 32 {
 		n, err := unix.Read(on.fd, buf)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
-				return false, false
+				return false
 			}
-			return false, true
+			return true
 		}
 		if n <= 0 {
-			return false, true
+			return true
 		}
+		hit := false
 		for off := 0; off+eventSize <= n; off += eventSize {
 			e := buf[off : off+eventSize]
 			sec := int64(binary.NativeEndian.Uint64(e[0:8]))
@@ -358,10 +410,14 @@ func (w *pointerWatch) read(on *openNode, buf []byte) (hit, gone bool) {
 			code := binary.NativeEndian.Uint16(e[18:20])
 			val := int32(binary.NativeEndian.Uint32(e[20:24]))
 			if on.act.feed(typ, code, val, time.Unix(sec, usec*1000)) {
-				return true, false
+				hit = true
 			}
 		}
+		if hit {
+			notify()
+		}
 	}
+	return false
 }
 
 // absRange reads an absolute axis's min and max (EVIOCGABS).
