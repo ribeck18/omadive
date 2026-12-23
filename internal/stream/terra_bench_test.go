@@ -247,7 +247,7 @@ func classifyBenchError(err error) (kind string, fatalGlobal bool) {
 	return "transport_error", false
 }
 
-// --- Plain-line sink & compact parser (uses production commandReader via sink.commandParser) ---
+// --- Plain-line sink (uses production commandReader and agent.ParseFastCommand via sink.commandParser) ---
 
 type terraPlainSink struct {
 	mu      sync.Mutex
@@ -263,124 +263,11 @@ func (s *terraPlainSink) mark() {
 }
 func (s *terraPlainSink) call(Event)                                 { s.mark() }
 func (s *terraPlainSink) typing(string) *TextStream                  { s.mark(); return NewTextStream() }
-func (s *terraPlainSink) commandParser() func(string) (Event, error) { return parseTerraFastLine }
+func (s *terraPlainSink) commandParser() func(string) (Event, error) { return ParseFastCommand }
 func (s *terraPlainSink) firstTime() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.firstAt
-}
-
-// parseTerraFastLine mirrors agent.ParseFastCommand without an import cycle.
-func parseTerraFastLine(line string) (Event, error) {
-	s := strings.TrimLeft(strings.TrimSpace(line), "-*• \t")
-	if s == "" || strings.HasPrefix(s, "```") || strings.HasPrefix(s, "#") {
-		return Event{}, nil
-	}
-	cmd, rest, _ := strings.Cut(s, " ")
-	cmd = strings.ToLower(strings.TrimSuffix(cmd, ":"))
-	rest = strings.TrimSpace(rest)
-	mk := func(name string, payload any) (Event, error) {
-		b := json.RawMessage("{}")
-		if payload != nil {
-			var err error
-			if b, err = json.Marshal(payload); err != nil {
-				return Event{}, err
-			}
-		}
-		return Event{Kind: EventToolCall, Name: name, Args: b}, nil
-	}
-	switch cmd {
-	case "wait":
-		if rest == "" {
-			return mk("yield", nil)
-		}
-		ms, err := strconv.Atoi(strings.TrimSuffix(rest, "ms"))
-		if err != nil || ms < 1 || ms > 3_600_000 {
-			return Event{}, errors.New("bad wait ms")
-		}
-		return mk("wait", map[string]any{"mode": "time", "max_seconds": float64(ms) / 1000})
-	case "done":
-		if rest == "" {
-			return mk("done", nil)
-		}
-		return mk("done", map[string]string{"say": rest})
-	case "say":
-		if rest == "" {
-			return Event{}, errors.New("say needs text")
-		}
-		return mk("reply", map[string]string{"text": rest})
-	case "escalate":
-		if rest != "" {
-			return Event{}, errors.New("escalate takes no args")
-		}
-		return mk("escalate", nil)
-	case "click", "double_click", "right_click", "middle_click":
-		x, y, tail, err := parseFastPoint(rest)
-		if err != nil {
-			return Event{}, err
-		}
-		p := map[string]any{"x": x, "y": y}
-		if tail != "" {
-			p["label"] = tail
-		}
-		if cmd == "double_click" {
-			p["count"] = 2
-		} else if cmd == "right_click" {
-			p["button"] = "right"
-		} else if cmd == "middle_click" {
-			p["button"] = "middle"
-		}
-		return mk("click", p)
-	case "click_icon":
-		x, y, desc, err := parseFastPoint(rest)
-		if err != nil || desc == "" {
-			return Event{}, errors.New("click_icon needs x y desc")
-		}
-		return mk("click_icon", map[string]any{"x": x, "y": y, "target": desc})
-	case "type":
-		if rest == "" {
-			return Event{}, errors.New("type needs text")
-		}
-		var dec typeEscapeDecoder
-		return mk("type", map[string]string{"text": dec.feed(rest) + dec.flush()})
-	case "key", "keys", "press":
-		if rest == "" {
-			return Event{}, errors.New("key needs combo")
-		}
-		return mk("key", map[string]string{"combo": rest})
-	case "move", "drag", "scroll", "launch", "open", "open_url", "goto", "nav", "navigate",
-		"new_window", "omarchy", "shell", "copy", "clipboard", "elements", "bclick", "btype",
-		"bsubmit", "eval", "hold", "monitors", "monitor", "draw":
-		return mk(cmd, map[string]string{"raw": rest})
-	}
-	return Event{}, fmt.Errorf("unknown command %q", cmd)
-}
-
-func parseFastPoint(rest string) (x, y float64, tail string, err error) {
-	t1, rem, _ := strings.Cut(strings.TrimLeft(rest, " \t"), " ")
-	rem = strings.TrimLeft(rem, " \t")
-	var xs, ys string
-	if a, b, ok := strings.Cut(t1, ","); ok && b != "" {
-		xs, ys, tail = a, b, rem
-	} else {
-		xs = strings.TrimSuffix(t1, ",")
-		ys, tail, _ = strings.Cut(rem, " ")
-		tail = strings.TrimSpace(tail)
-	}
-	coord := func(v string) (float64, error) {
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1000 {
-			return 0, errors.New("coord out of 0..1000")
-		}
-		return f, nil
-	}
-	if x, err = coord(xs); err != nil {
-		return 0, 0, "", err
-	}
-	if y, err = coord(ys); err != nil {
-		return 0, 0, "", err
-	}
-	return x, y, tail, nil
 }
 
 func newWarmLiveResponses(ctx context.Context, wsURL, key string) (*liveResponses, context.CancelFunc, error) {
@@ -1631,7 +1518,7 @@ func TestTerraBenchConfigTasksAndPlainRequest(t *testing.T) {
 		}
 		var cmds []Event
 		for _, line := range syntheticPlainLines(a[i]) {
-			ev, err := parseTerraFastLine(line)
+			ev, err := ParseFastCommand(line)
 			if err != nil {
 				t.Fatalf("task %d parse %q: %v", i, line, err)
 			}

@@ -622,7 +622,7 @@ func TestTerraResOfflineConfigScalingScoring(t *testing.T) {
 		out := make([]Event, len(lines))
 		for i, l := range lines {
 			var err error
-			if out[i], err = parseTerraFastLine(l); err != nil {
+			if out[i], err = ParseFastCommand(l); err != nil {
 				t.Fatalf("parse %q: %v", l, err)
 			}
 		}
