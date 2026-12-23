@@ -24,20 +24,20 @@ import (
 // ErrVoiceStop cancels this request. The daemon can immediately resume listening.
 var ErrVoiceStop = fmt.Errorf("spoken stop: %w", context.Canceled)
 
-var errBatchFailed = errors.New("skipped after earlier action failed or was cancelled. Inspect the screen and try another approach")
+var errBatchFailed = errors.New(stream.CutBatchFailed)
 
 var errPreviousWindow = errors.New("previous window is still focused. Switch to the destination before typing")
 
-var errSpeechChanged = errors.New("speech changed or transcription interrupted. Use the latest instruction")
+var errSpeechChanged = errors.New(stream.CutSpeechChanged)
 
 var errRecheck = errors.New("the last target was not confirmed. Inspect the current screen. If unfinished, try a different tab, shortcut or visible control. If already complete or genuinely blocked, report the result")
 
 var (
-	errPaused          = errors.New("paused while the user moved the pointer")
-	errInvalidated     = errors.New("action superseded by a newer update or pause")
-	errMonitorChanged  = errors.New("skipped after switching monitors. Inspect the new display before continuing")
+	errPaused          = errors.New(stream.CutPaused)
+	errInvalidated     = errors.New(stream.CutSuperseded)
+	errMonitorChanged  = errors.New(stream.CutMonitor)
 	errMonitorMoved    = errors.New("screen changed monitors or is not ready")
-	errNoEffect        = errors.New("skipped because the preceding action had no visible effect. Inspect the current screen and try another approach")
+	errNoEffect        = errors.New(stream.CutNoEffect)
 	errUnrequestedWait = errors.New("timed wait or shell sleep is only allowed when the user explicitly requests a duration; do not wait for page readiness, use bare wait to yield")
 )
 
@@ -70,14 +70,6 @@ func parseFastShellSleep(cmd string) (dur time.Duration, plain, hasSleep bool) {
 		return 0, false, true
 	}
 	return 0, false, false
-}
-
-func isNoEffectMessage(result string) bool {
-	lower := strings.ToLower(result)
-	return strings.Contains(lower, "nothing on screen moved") ||
-		strings.Contains(lower, "nothing moved") ||
-		strings.Contains(lower, "no visible change") ||
-		strings.Contains(lower, "no effect")
 }
 
 // AudioChunk contains mono 16 kHz microphone samples. The provider
@@ -166,6 +158,8 @@ type streamBatch struct {
 	visualAt time.Time
 	before   view      // the screen just before the last visual action
 	acted    time.Time // when that action ran
+
+	provisional bool // dispatch only: the response began before the final transcript
 }
 
 func (b *streamBatch) dropError() error {
@@ -204,6 +198,7 @@ type streamJob struct {
 	visual, terminal, complete bool
 	ended                      bool // the action completed the words so far
 	stale                      bool // decided before the newest words
+	provisional                bool // decided after speech, but before its final transcript
 	part                       uint64
 }
 
@@ -1004,11 +999,15 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					// The server may already have used words received while
 					// thinking. Check any later correction against those words.
 					t := r.speech
-					t.sent, t.dirty = e.LiveText, e.LiveText != t.text
-					r.request.moreSpeech.Store(t.dirty)
-					if t.corrected(t.text) {
-						r.invalidateSpeech()
-						invalidatePendingByWords(t.text)
+					if r.fastLoop() && t.stop {
+						t.sent = e.LiveText
+					} else {
+						t.sent, t.dirty = e.LiveText, e.LiveText != t.text
+						r.request.moreSpeech.Store(t.dirty)
+						if t.corrected(t.text) {
+							r.invalidateSpeech()
+							invalidatePendingByWords(t.text)
+						}
 					}
 				}
 			}
@@ -1023,6 +1022,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					if e.Words != "" {
 						latestWords = e.Words
 					}
+					r.request.stopHold.release()
 					r.resumeSpeech(e)
 				} else {
 					reset(false)
@@ -1037,12 +1037,25 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					continue
 				}
 				if r.speech == nil || r.speech.committed != "" {
+					if r.fastLoop() && !inSpeech && IsStop(e.Text) {
+						return ErrVoiceStop
+					}
 					// The caption of a short utterance can follow its end. The
 					// session acts on it by itself. Without these words, the
 					// calls answering them would look outdated.
 					if e.Words != "" {
 						latestWords = e.Words
 					}
+					break
+				}
+				if r.fastLoop() && IsStop(e.Text) {
+					r.speech.partial(e.Text)
+					r.request.heard.Add(1) // a timed wait ends here too
+					r.request.stopHold.hold()
+					r.request.moreSpeech.Store(false)
+					break
+				}
+				if r.fastLoop() && r.speech.stop && strings.TrimSpace(e.Text) == "" {
 					break
 				}
 				words := joinWords(r.speech.before, e.Text)
@@ -1059,15 +1072,23 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					r.request.heard.Add(1) // a stop caption adds no words, but ends a timed wait
 				}
 				r.request.moreSpeech.Store(r.speech.dirty)
+				if r.fastLoop() && !r.speech.stop {
+					r.request.stopHold.release()
+				}
 				if r.speech.dirty && r.observed != nil {
 					r.wakeResponder()
 				}
 			case stream.EventLiveUnavailable:
 				if r.speech != nil && e.ID == r.speech.id {
 					r.speech.unavailable = true
+					r.speech.stop = false
+					r.request.stopHold.release()
 					r.invalidateSpeech()
 				}
 			case stream.EventSpeechEnd:
+				if r.fastLoop() && r.speech != nil && e.ID != "" && r.speech.stop {
+					return ErrVoiceStop
+				}
 				if inSpeech && speechID == e.ID {
 					if e.ID == "" && IsStop(transcript) {
 						return ErrVoiceStop
@@ -1076,6 +1097,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				}
 				if r.speech != nil && e.ID != "" {
 					r.speech.committed = e.ID
+					r.request.stopHold.release()
 					r.request.speechEnded.Store(received.UnixNano())
 					r.request.handoffPending.Store(true)
 				}
@@ -1102,6 +1124,11 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 							if t.correctedFinal(words) {
 								r.invalidateSpeech()
 							}
+						} else if _, ok := stream.WordsAfter(e.Words, latestWords); ok {
+							// Later speech was handed off already. Words that
+							// agree with its beginning are no correction, and
+							// the work decided on all of it stays valid.
+							words = latestWords
 						}
 						if words != "" {
 							latestWords = words
@@ -1152,6 +1179,12 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				}
 				if e.Final {
 					transcript = ""
+					if r.fastLoop() {
+						if r.speech != nil {
+							r.speech.stop = false
+						}
+						r.request.stopHold.release()
+					}
 				}
 			case stream.EventToolCancel:
 				if len(e.IDs) == 0 {
@@ -1244,6 +1277,10 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					j.early, j.timing.Early = true, true
 				}
 				j.batch, j.more = group, e.MoreInBatch && e.Typing == nil
+				if r.fastLoop() && e.Stale && e.Live == 0 && e.Asked != "" {
+					group.provisional = true
+				}
+				j.provisional = group.provisional
 				j.invalidated = e.Invalidated
 				j.pauseGen = r.request.pauseGen.Load()
 				var cancelDelivery, cancelExec context.CancelFunc
@@ -1497,7 +1534,7 @@ func (r *streamRun) execute(ctx context.Context) error {
 						r.OnTiming(j.timing)
 					}
 					j.batch.failed = true
-				} else {
+				} else if r.holdBeforeExec(j) {
 					if j.superseded() && !(j.action.Op == "done" && j.action.Text == "") {
 						j.timing.Err = errSpeechChanged
 						j.terminal = true
@@ -1571,6 +1608,7 @@ func (r *streamRun) perform(j *streamJob) {
 	if d := j.request; d.progressPart != j.part {
 		// Repeating something after a pause is a new wish, not a replay.
 		d.progressPart, d.progress, d.changedSinceSpeech = j.part, nil, false
+		d.provisional, d.provisionalBatch, d.refused = "", nil, nil
 	}
 	// Coordinates only mean something on the frame the model took them from.
 	// The last one sent can already show another display.
@@ -1622,8 +1660,8 @@ func (r *streamRun) perform(j *streamJob) {
 		}
 	} else if t.Err == nil && a.Op == "yield" {
 		j.result = "ok"
-	} else if t.Err == nil && ((j.early && j.request.repeatedLive(a, j.instruction, j.revision)) || (!j.early && j.request.alreadyPerformed(a))) {
-		j.result = "Already performed during this utterance. Continue from the current screen. Do not repeat."
+	} else if t.Err == nil && ((j.early && j.request.repeatedLive(a, j.instruction, j.revision)) || (!j.early && j.request.alreadyPerformed(a) && (navigationAction(a) || !j.request.mayRepeat(j, a)))) {
+		j.result = stream.ResultAlreadyTyped
 		j.replayed = true
 	} else if t.Err == nil {
 		r.emit(Event{Kind: "state", State: "acting", Step: j.step})
@@ -1657,6 +1695,7 @@ func (r *streamRun) perform(j *streamJob) {
 		}
 		// Focus and browser lookups can block while a correction arrives.
 		// Check the revision again at dispatch, after all preflight work.
+		r.waitStopHoldBeforeInput(j)
 		switch {
 		case j.superseded():
 			t.Err = errSpeechChanged
@@ -1671,7 +1710,7 @@ func (r *streamRun) perform(j *streamJob) {
 			j.action, j.result = a, "ok"
 			if errors.Is(t.Err, errAlreadyTyped) {
 				t.Err, j.replayed = nil, true
-				j.result = "Already performed during this utterance. Continue from the current screen. Do not repeat."
+				j.result = stream.ResultAlreadyTyped
 			}
 		case a.Op == "browser_new_window":
 			j.result, t.Err = j.request.execBrowser(j.ctx, r.Hands, a)
@@ -1705,7 +1744,8 @@ func (r *streamRun) perform(j *streamJob) {
 				}
 			}
 		}
-		noEffect := t.Err == nil && (j.timing.Targeting == "unmoved" || isNoEffectMessage(j.result))
+		// What the action printed is data. Only the scroll check says it moved nothing.
+		noEffect := t.Err == nil && j.timing.Targeting == "unmoved"
 		if noEffect {
 			// A subsequent queued call (including done) in the same batch must
 			// not complete prematurely after an action had no visible effect.
@@ -1714,7 +1754,9 @@ func (r *streamRun) perform(j *streamJob) {
 		}
 		j.visual = t.Err == nil && !j.replayed && !noEffect && a.Op != "browser_elements" && a.Op != "browser_eval" && a.Op != "wait" && a.Op != "monitors" && a.Op != "yield"
 		if j.visual {
-			if !j.early {
+			if j.provisional {
+				j.request.provisional, j.request.provisionalBatch = j.instruction, j.batch
+			} else if !j.early {
 				j.request.changedSinceSpeech = true
 			}
 			if r.GroundClicks && a.Op == "click" {
@@ -1734,6 +1776,9 @@ func (r *streamRun) perform(j *streamJob) {
 				j.result += ". " + r.hold(j, *a.wait)
 			}
 		}
+	}
+	if j.replayed && !j.early {
+		j.request.refused = j.batch
 	}
 	if j.early && !j.complete {
 		if errors.Is(t.Err, errSpeechChanged) {

@@ -185,10 +185,204 @@ func TestFastSpeechFollowUpReplayDoesNotDuplicateDesktopAction(t *testing.T) {
 	}
 
 	t.Run("live action", func(t *testing.T) { replay(t, false) })
-	t.Run("provisional action", func(t *testing.T) {
-		t.Skip("known bug: a provisional action sets changedSinceSpeech, which turns off replay suppression, so the text is typed twice")
-		replay(t, true)
-	})
+	t.Run("provisional action", func(t *testing.T) { replay(t, true) })
+}
+
+// startProvisional speaks words and returns the request for the decision that
+// follows the end of speech. The final transcript is still withheld.
+func (h *fastSpeechHarness) startProvisional(t *testing.T, id, words string) *fastSSEReq {
+	t.Helper()
+	live, _ := h.startSpeech(t, id)
+	h.speakPartial(t, live, id, words, words)
+	h.nextReqFor(t, words).sendDeltas("wait\n") // leave it to the provisional decision
+	h.waitDecision(t)
+	h.stopTalking(t, id)
+	return h.nextReqFor(t, words)
+}
+
+func TestFastSpeechRepeatsOfProvisionalActions(t *testing.T) {
+	type lines = []string
+	for _, tc := range []struct {
+		name   string
+		words  string  // live caption
+		before []lines // responses carried out before the final transcript
+		final  string  // same as words if empty
+		after  []lines
+		keys   []string
+		typed  string
+	}{
+		// Replays of what has been done.
+		{name: "whole plan", words: "Press Tab and type copper sky",
+			before: []lines{{"key Tab\n", "type copper sky\n"}},
+			after:  []lines{{"key Tab\n", "type copper sky\n", "done\n"}},
+			keys:   lines{"combo Tab"}, typed: "copper sky"},
+		{name: "submitted message", words: "Type hello and press Enter",
+			before: []lines{{"type hello\n", "key Return\n"}},
+			after:  []lines{{"type hello\n", "key Return\n", "done\n"}},
+			keys:   lines{"combo Return"}, typed: "hello"},
+		{name: "insisting on the same text", words: "Type copper sky",
+			before: []lines{{"type copper sky\n"}},
+			after:  []lines{{"type copper sky\n"}, {"type copper sky\n", "done\n"}},
+			typed:  "copper sky"},
+		{name: "punctuation in the final", words: "Press Tab and type copper sky", final: "Press tab, and type copper sky.",
+			before: []lines{{"key Tab\n", "type copper sky\n"}},
+			after:  []lines{{"key Tab\n", "type copper sky\n", "done\n"}},
+			keys:   lines{"combo Tab"}, typed: "copper sky"},
+
+		// Only an action the words call for again is repeated.
+		{name: "a single key", words: "Press Enter",
+			before: []lines{{"key Return\n"}},
+			after:  []lines{{"key Return\n", "done\n"}},
+			keys:   lines{"combo Return"}},
+		{name: "select all and type", words: "Select all and type copper sky",
+			before: []lines{{"key ctrl+a\n", "type copper sky\n"}},
+			after:  []lines{{"key ctrl+a\n", "type copper sky\n", "done\n"}},
+			keys:   lines{"combo ctrl+a"}, typed: "copper sky"},
+		{name: "twice already done", words: "Type hello twice",
+			before: []lines{{"type hello\n", "type hello\n"}},
+			after:  []lines{{"type hello\n", "done\n"}},
+			typed:  "hellohello"},
+		{name: "twice and then a key", words: "Type hello twice then press Enter",
+			before: []lines{{"type hello\n", "type hello\n", "key Return\n"}},
+			after:  []lines{{"key Return\n", "done\n"}},
+			keys:   lines{"combo Return"}, typed: "hellohello"},
+		{name: "refusal of the text only", words: "Type hello and press Enter",
+			before: []lines{{"type hello\n", "key Return\n"}},
+			after:  []lines{{"type hello\n"}, {"key Return\n", "done\n"}},
+			keys:   lines{"combo Return"}, typed: "hello"},
+
+		{name: "same value in the next field", words: "Type copper sky then press Tab and put the same value into the next field",
+			before: []lines{{"type copper sky\n", "key Tab\n"}},
+			after:  []lines{{"type copper sky\n", "done\n"}},
+			keys:   lines{"combo Tab"}, typed: "copper skycopper sky"},
+		{name: "same value in the next field before the final", words: "Type copper sky then press Tab and put the same value into the next field",
+			before: []lines{{"type copper sky\n", "key Tab\n"}, {"type copper sky\n"}},
+			after:  []lines{{"done\n"}},
+			keys:   lines{"combo Tab"}, typed: "copper skycopper sky"},
+		{name: "not again", words: "Type hello and do not type it again",
+			before: []lines{{"type hello\n"}},
+			after:  []lines{{"type hello\n", "done\n"}},
+			typed:  "hello"},
+		{name: "repeat words as text", words: "Type the words once more",
+			before: []lines{{"type once more\n"}},
+			after:  []lines{{"type once more\n", "done\n"}},
+			typed:  "once more"},
+
+		// A continuation only does what was added.
+		{name: "added words", words: "Press Tab", final: "Press Tab and type copper sky",
+			before: []lines{{"key Tab\n", "done\n"}},
+			after:  []lines{{"key Tab\n", "type copper sky\n", "done\n"}},
+			keys:   lines{"combo Tab"}, typed: "copper sky"},
+
+		// The same action again, because the request needs it.
+		{name: "within one response", words: "Fill in the form",
+			before: []lines{{"key Tab\n", "key Tab\n", "type a\n", "key Tab\n", "type a\n"}},
+			after:  []lines{{"done\n"}},
+			keys:   lines{"combo Tab", "combo Tab", "combo Tab"}, typed: "aa"},
+		{name: "steps before the final", words: "Go to the last field",
+			before: []lines{{"key Tab\n"}, {"key Tab\n"}},
+			after:  []lines{{"done\n"}},
+			keys:   lines{"combo Tab", "combo Tab"}},
+		{name: "steps across the final", words: "Go to the last field",
+			before: []lines{{"key Tab\n"}},
+			after:  []lines{{"key Tab\n"}, {"key Tab\n", "done\n"}},
+			keys:   lines{"combo Tab", "combo Tab", "combo Tab"}},
+		{name: "asked for twice", words: "Type hello twice",
+			before: []lines{{"type hello\n"}},
+			after:  []lines{{"type hello\n", "done\n"}},
+			typed:  "hellohello"},
+		{name: "named twice", words: "Type hello", final: "Type hello, press Tab and type hello",
+			before: []lines{{"type hello\n"}},
+			after:  []lines{{"type hello\n", "done\n"}},
+			typed:  "hellohello"},
+		{name: "named twice and done twice", words: "Type hello press Tab type hello",
+			before: []lines{{"type hello\n", "key Tab\n", "type hello\n"}},
+			after:  []lines{{"type hello\n", "done\n"}},
+			keys:   lines{"combo Tab"}, typed: "hellohello"},
+		{name: "after moving on", words: "Put copper sky into the form",
+			before: []lines{{"type copper sky\n"}},
+			after:  []lines{{"key Tab\n", "type copper sky\n", "done\n"}},
+			keys:   lines{"combo Tab"}, typed: "copper skycopper sky"},
+		{name: "insisting on a key", words: "Fill in the column",
+			before: []lines{{"key Down\n", "type 0\n"}},
+			after:  []lines{{"key Down\n", "type 0\n"}, {"key Down\n", "type 0\n", "done\n"}},
+			keys:   lines{"combo Down", "combo Down"}, typed: "00"},
+
+		// Jane → Jake is another target, so its steps are not replays.
+		{name: "changed target", words: "Press F6 and type Jane", final: "Press F6 and type Jake",
+			before: []lines{{"key F6\n", "type Jane\n"}},
+			after:  []lines{{"key F6\n", "type Jake\n", "done\n"}},
+			keys:   lines{"combo F6", "combo F6"}, typed: "JaneJake"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFastSpeechHarness(t, true)
+			final := tc.final
+			if final == "" {
+				final = tc.words
+			}
+			req := h.startProvisional(t, "u1", tc.words)
+			for i, response := range tc.before {
+				if i > 0 {
+					req = h.nextReqFor(t, tc.words)
+				}
+				req.sendDeltas(response...)
+				h.waitActions(t, len(slices.DeleteFunc(slices.Clone(response), func(l string) bool { return l == "done\n" })))
+			}
+			h.assertNoPhantomDone(t, "before the final transcript")
+			h.sendFinal(t, "u1", final)
+			for _, response := range tc.after {
+				h.nextReqFor(t, final, tc.words).sendDeltas(response...)
+			}
+			h.waitDone(t)
+			h.stop()
+
+			if got := h.keys.snapshot(); !slices.Equal(got, tc.keys) {
+				t.Errorf("pressed %v, want %v", got, tc.keys)
+			}
+			if got := h.typedText(); got != tc.typed {
+				t.Errorf("typed %q, want %q", got, tc.typed)
+			}
+			if got := h.doneCount.Load(); got != 1 {
+				t.Errorf("%d done events, want 1", got)
+			}
+		})
+	}
+}
+
+// A response can begin before the final transcript and end after it. All of it
+// was decided on the caption.
+func TestFastSpeechFinalDuringProvisionalResponse(t *testing.T) {
+	const words = "Press Tab and type copper sky"
+	h := newFastSpeechHarness(t, true)
+	s := h.startProvisional(t, "u1", words).openStream()
+	defer s.release()
+	s.delta("key Tab\n")
+	h.waitActions(t, 1)
+	h.sendFinal(t, "u1", words)
+	s.delta("type copper sky\n")
+	s.complete()
+	h.waitActions(t, 1)
+
+	h.nextReqFor(t, words).sendDeltas("type copper sky\n", "done\n")
+	h.waitDone(t)
+	h.stop()
+	if got := h.typedText(); got != "copper sky" {
+		t.Fatalf("typed %q, want it once", got)
+	}
+}
+
+func TestFastSpeechSameRequestAgain(t *testing.T) {
+	h := newFastSpeechHarness(t, true)
+	for i, id := range []string{"u1", "u2"} {
+		h.startProvisional(t, id, "Type copper sky").sendDeltas("type copper sky\n", "done\n")
+		h.waitActions(t, 1)
+		h.sendFinal(t, id, "Type copper sky.")
+		h.waitDone(t)
+		if got, want := h.typedText(), strings.Repeat("copper sky", i+1); got != want {
+			t.Fatalf("after request %d: typed %q, want %q", i+1, got, want)
+		}
+	}
+	h.stop()
 }
 
 func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
@@ -704,5 +898,94 @@ func TestFastSpeechNoPhantomDoneOnFailedBatch(t *testing.T) {
 	}
 	if got := h.doneCount.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 done event after recovery, got %d", got)
+	}
+}
+
+// The final transcript of an earlier speech item can arrive after the user has
+// resumed. It must not cancel work decided on the words of the later item.
+func TestFastSpeechEarlierFinalAfterResumeKeepsQueuedWork(t *testing.T) {
+	h := newFastSpeechHarness(t, true)
+	h.startProvisional(t, "u1", "Press Tab").sendDeltas("key Tab\n", "done\n")
+	h.waitActions(t, 1)
+	h.waitDecision(t)
+
+	live2, started := h.startSpeech(t, "u2")
+	if !started.Continues {
+		t.Fatal("second speech item did not continue the request")
+	}
+	const more = "then press F6 and F12"
+	h.speakPartial(t, live2, "u2", more, more)
+	h.nextReqFor(t, more).sendDeltas("wait\n")
+	h.waitDecision(t)
+	h.stopTalking(t, "u2")
+
+	entered, release := h.keys.gate("F6")
+	h.nextReqFor(t, more).sendDeltas("key F6\n", "key F12\n", "done\n")
+	streamRead(t, entered)
+	queued := h.waitStreamEvent(t, "queued F12", func(e stream.Event) bool {
+		return e.Kind == stream.EventToolCall && strings.Contains(string(e.Args), "F12")
+	})
+
+	// u1's final arrives late, then the matching final of u2.
+	// The session does not report the final of an earlier item, so the one
+	// of u2 behind it settles that both were handled.
+	h.primary.send(t, map[string]any{
+		"type":       "conversation.item.input_audio_transcription.completed",
+		"item_id":    "u1",
+		"transcript": "Press Tab.",
+	})
+	h.sendFinal(t, "u2", more)
+	select {
+	case <-queued.Invalidated:
+		t.Fatal("matching finals invalidated the queued F12")
+	default:
+	}
+	close(release)
+	h.waitDone(t)
+	h.stop()
+	if got, want := h.keys.snapshot(), []string{"combo Tab", "combo F6", "combo F12"}; !slices.Equal(got, want) {
+		t.Fatalf("pressed %v, want %v", got, want)
+	}
+}
+
+// A late final of an earlier item that changes what was asked still cancels the
+// work decided on the old words.
+func TestFastSpeechEarlierFinalCorrectionAfterResumeCancelsQueuedWork(t *testing.T) {
+	h := newFastSpeechHarness(t, true)
+	h.startProvisional(t, "u1", "Press Tab").sendDeltas("key Tab\n", "done\n")
+	h.waitActions(t, 1)
+	h.waitDecision(t)
+
+	live2, _ := h.startSpeech(t, "u2")
+	const more = "then press F6 and F12"
+	h.speakPartial(t, live2, "u2", more, more)
+	h.nextReqFor(t, more).sendDeltas("wait\n")
+	h.waitDecision(t)
+	h.stopTalking(t, "u2")
+
+	entered, release := h.keys.gate("F6")
+	h.nextReqFor(t, more).sendDeltas("key F6\n", "key F12\n", "done\n")
+	streamRead(t, entered)
+	queued := h.waitStreamEvent(t, "queued F12", func(e stream.Event) bool {
+		return e.Kind == stream.EventToolCall && strings.Contains(string(e.Args), "F12")
+	})
+
+	h.primary.send(t, map[string]any{
+		"type":       "conversation.item.input_audio_transcription.completed",
+		"item_id":    "u1",
+		"transcript": "Press Escape.",
+	})
+	select {
+	case <-queued.Invalidated:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a corrected earlier item did not cancel the queued F12")
+	}
+	close(release)
+	h.waitKey(t, "Tab")
+	h.waitKey(t, "F6")
+	time.Sleep(100 * time.Millisecond)
+	h.stop()
+	if got := h.keys.snapshot(); slices.Contains(got, "combo F12") {
+		t.Fatalf("F12 was pressed after the correction: %v", got)
 	}
 }

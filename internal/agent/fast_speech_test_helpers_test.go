@@ -865,16 +865,54 @@ func (h *fastSpeechHarness) sendFinal(t *testing.T, id, transcript string) {
 }
 
 // sendCorrection sends a final transcript that contradicts stale, a call already
-// queued, and waits for the session to invalidate it. The session publishes the
-// transcript just before invalidating, so seeing the transcript alone does not
-// mean the queued call can no longer start.
+// queued. By the time the transcript is visible, that call must be invalid.
 func (h *fastSpeechHarness) sendCorrection(t *testing.T, id, transcript string, stale stream.Event) {
 	t.Helper()
 	h.sendFinal(t, id, transcript)
 	select {
 	case <-stale.Invalidated:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("final %q did not invalidate queued %s call %s", transcript, stale.Name, stale.Args)
+	default:
+		t.Fatalf("final %q was published while queued %s call %s could still start", transcript, stale.Name, stale.Args)
+	}
+}
+
+// waitActions waits until n key and type calls have been carried out or refused.
+func (h *fastSpeechHarness) waitActions(t *testing.T, n int) {
+	t.Helper()
+	for range n {
+		for {
+			tm := streamRead(t, h.timingsCh)
+			if tm.Name != "key" && tm.Name != "type" {
+				continue
+			}
+			if tm.Err != nil {
+				t.Fatalf("%s failed: %v", tm.Name, tm.Err)
+			}
+			break
+		}
+	}
+}
+
+// nextReqFor returns the next request that asks for words. A look at an older
+// wording may precede it, but only if the session has given up on that one.
+// The fast loop keeps a response in flight when its caption is the same words
+// as the final transcript, so such a caption, passed in same, is accepted as
+// well. Pass it only when stream.SameWords holds. Any other request that does
+// not mention words must be cancelled before the next one is considered.
+func (h *fastSpeechHarness) nextReqFor(t *testing.T, words string, same ...string) *fastSSEReq {
+	t.Helper()
+	for {
+		req := h.nextSSEReq(t)
+		in := req.inputText()
+		if strings.Contains(in, words) {
+			return req
+		}
+		for _, w := range same {
+			if stream.SameWords(w, words) && strings.Contains(in, w) {
+				return req
+			}
+		}
+		streamRead(t, req.cancelled())
 	}
 }
 
