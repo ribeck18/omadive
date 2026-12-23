@@ -100,16 +100,18 @@ func TestOpenAIStory(t *testing.T) {
 	hands.FocusedWindow = func() (*hypr.Window, error) {
 		return &hypr.Window{Class: "chromium", Title: "Documents", Address: "fixture", Size: [2]int{int(ptr.width), int(ptr.height)}}, nil
 	}
-	capture := nativeCapture(t, mon)
+	capture := nativeCaptureFPS(t, mon, 30)
 	if err := capture.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer capture.Close()
-	prompt := stream.DesktopPrompt("SUPER+E — Editor", "theme list — List installed themes", "", false)
+	prompt := stream.FastPrompt("SUPER+E — Editor", "theme list — List installed themes", "")
 	session, err := (stream.OpenAI{}).Connect(ctx, stream.SessionConfig{
 		APIKey: cfg.ResolveProviderKey(), Model: cfg.OpenAIModel, LiveTranscription: true, OpenAIFastMode: cfg.OpenAIFastMode,
-		SystemPrompt: prompt, Tools: stream.DesktopTools("openai", false),
-		OnHeard: func(h stream.Heard) { t.Logf("%s heard continues=%t %q", elapsed(), h.Continues, h.Text) },
+		SystemPrompt: prompt,
+		ParseCommand: agent.ParseFastCommand,
+		LocalCommand: func(text string) (stream.Event, bool) { return agent.LocalFastCommand(text, nil) },
+		OnHeard:      func(h stream.Heard) { t.Logf("%s heard continues=%t %q", elapsed(), h.Continues, h.Text) },
 		OnDecision: func(m stream.DecisionTiming) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -132,16 +134,27 @@ func TestOpenAIStory(t *testing.T) {
 	audio := make(chan agent.AudioChunk, 400)
 	loop := agent.StreamSession{
 		Session: session, Screen: capture, Hands: hands, Audio: audio, GroundClicks: true, MaxSteps: 12,
-		FocusedWindow: hands.FocusedWindow, FrameInterval: time.Second / 5,
+		FocusedWindow: hands.FocusedWindow, FrameInterval: time.Second / 30,
+		CapturePoint: func(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
+			return screen.SnapshotJPEG(ctx, mon, screen.Options{})
+		},
 		CaptureLabel: func(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
 			return screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
 		},
-		Allow: func(a agent.Action) bool { return a.Op != "shell" },
+		Allow: func(a agent.Action) bool {
+			switch a.Op {
+			case "click":
+				return a.Button == input.Left && (a.Count == 0 || a.Count == 1)
+			case "type", "key":
+				return true
+			}
+			return false
+		},
 		OnTiming: func(m agent.StreamTiming) {
 			t.Log(elapsed(), "tool", m.Name, m.Arguments, "early", m.Early, "during speech", m.DuringSpeech, "exec", m.Executed.Sub(m.Received).Round(time.Millisecond), "error", m.Err)
 			mu.Lock()
 			defer mu.Unlock()
-			if strings.HasPrefix(m.Name, "click") && m.Err == nil && opened == 0 {
+			if (strings.HasPrefix(m.Name, "click") || m.Operation == "click") && m.Err == nil && opened == 0 {
 				opened = elapsed()
 			}
 		},

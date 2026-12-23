@@ -15,6 +15,7 @@ import (
 	"github.com/ribeck18/omadive/internal/agent"
 	"github.com/ribeck18/omadive/internal/config"
 	"github.com/ribeck18/omadive/internal/hypr"
+	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
 )
@@ -58,10 +59,14 @@ func TestOpenAIInbox(t *testing.T) {
 	ptr, browser, id := desktopPage(t, mon, "testdata/inbox.html", "")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	var playbackDone, committed, clickRequested, clicked atomic.Bool
+	var playbackDone, committed, clickRequested, clicked, testDone atomic.Bool
+	defer testDone.Store(true)
 	var partials, responses atomic.Int64
-	var start time.Time
-	elapsed := func() time.Duration { return time.Since(start).Round(time.Millisecond) }
+	var start atomic.Int64
+	start.Store(time.Now().UnixNano())
+	elapsed := func() time.Duration {
+		return time.Since(time.Unix(0, start.Load())).Round(time.Millisecond)
+	}
 	fixture := &fixtureBrowser{virtualPointer: ptr, showInbox: func() error {
 		if _, err := browser.Eval(ctx, id, "showInbox(false)"); err != nil {
 			return err
@@ -78,7 +83,7 @@ func TestOpenAIInbox(t *testing.T) {
 		}
 		text <- "Click the Compose button in my email."
 	}
-	capture := nativeCapture(t, mon)
+	capture := nativeCaptureFPS(t, mon, 30)
 	if err := capture.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -98,11 +103,26 @@ func TestOpenAIInbox(t *testing.T) {
 	}
 	// Deliberately offer a competing mail app shortcut. The new-window
 	// instruction must take precedence over the apparent shortcut.
-	prompt := stream.DesktopPrompt("SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor", "theme list — List installed themes", "My usual email service is Gmail.", true)
+	prompt := stream.FastPrompt("SUPER+SHIFT+B — Browser\nSUPER+SHIFT+E — Email app\nSUPER+E — Editor", "theme list — List installed themes", "My usual email service is Gmail.")
 	session, err := (stream.OpenAI{}).Connect(ctx, stream.SessionConfig{
 		APIKey: key, Model: cfg.OpenAIModel, LiveTranscription: voice,
 		OpenAIFastMode: cfg.OpenAIFastMode,
-		SystemPrompt:   prompt, Tools: stream.DesktopTools("openai", true),
+		SystemPrompt:   prompt,
+		ParseCommand:   agent.ParseFastCommand,
+		LocalCommand:   func(text string) (stream.Event, bool) { return agent.LocalFastCommand(text, nil) },
+		OnHeard: func(h stream.Heard) {
+			if !testDone.Load() {
+				t.Logf("%s heard continues=%t typed=%t %q", elapsed(), h.Continues, h.Typed, h.Text)
+			}
+		},
+		OnDecision: func(m stream.DecisionTiming) {
+			if !testDone.Load() {
+				t.Logf("%s decision revision=%d %s %q elapsed=%s first=%s %s tier=%s calls=%v",
+					elapsed(), m.Revision, m.Outcome, m.Reason,
+					m.Elapsed.Round(time.Millisecond), m.First.Round(time.Millisecond),
+					m.Transport, m.ServiceTier, m.Calls)
+			}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -110,9 +130,12 @@ func TestOpenAIInbox(t *testing.T) {
 	defer session.Close()
 	loop := agent.StreamSession{
 		Session: session, Screen: capture, Hands: fixture.hands(), Audio: audio, Text: text, GroundClicks: true,
-		MaxSteps: 3, FocusedWindow: fixture.focus, FrameInterval: time.Second / 5,
+		MaxSteps: 3, FocusedWindow: fixture.focus, FrameInterval: time.Second / 30,
 		OnFrame: func(*screen.Shot) {
 			t.Log(elapsed(), "frame available")
+		},
+		CapturePoint: func(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
+			return screen.SnapshotJPEG(ctx, mon, screen.Options{})
 		},
 		CaptureLabel: func(ctx context.Context, mon hypr.Monitor) (*screen.Shot, error) {
 			return screen.Capture(ctx, mon, screen.Options{MaxWidth: 2560, MaxHeight: 1600, Quality: 94})
@@ -127,7 +150,19 @@ func TestOpenAIInbox(t *testing.T) {
 			case "open_url", "browser_navigate":
 				return voice && (!newWindow || fixture.newWindow.Load()) && gmailURL(a.URL)
 			case "click":
-				return (!newWindow || fixture.newWindow.Load()) && strings.EqualFold(a.Label, "compose") && a.Count == 1 && a.Button == 0 && !clickRequested.Swap(true)
+				if !(!newWindow || fixture.newWindow.Load()) || !fixture.opened.Load() {
+					return false
+				}
+				if a.Button != input.Left || (a.Count != 0 && a.Count != 1) {
+					return false
+				}
+				if a.Label != "" && !strings.EqualFold(a.Label, "compose") {
+					return false
+				}
+				if a.Label == "" && (a.Icon != "" || a.X == nil || a.Y == nil) {
+					return false
+				}
+				return !clickRequested.Swap(true)
 			}
 			return false
 		},
@@ -137,7 +172,7 @@ func TestOpenAIInbox(t *testing.T) {
 				cancel()
 				return
 			}
-			if m.Name != "click" {
+			if m.Name != "click" && m.Operation != "click" {
 				return
 			}
 			defer cancel()
@@ -170,7 +205,7 @@ func TestOpenAIInbox(t *testing.T) {
 				cancel()
 			case stream.EventToolCall:
 				t.Log(elapsed(), "revision", e.Live, "proposed", e.Name, string(e.Args))
-				if voice && e.Live == 0 || !voice && e.Name != "click" {
+				if voice && e.Live == 0 || !voice && e.Name != "click" && e.Name != "done" && e.Name != "yield" {
 					cancel()
 				}
 			case stream.EventTurnEnd:
@@ -185,7 +220,7 @@ func TestOpenAIInbox(t *testing.T) {
 			}
 		},
 	}
-	start = time.Now()
+	start.Store(time.Now().UnixNano())
 	go play()
 	err = loop.Run(ctx)
 	cancel()
