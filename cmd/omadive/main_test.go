@@ -70,7 +70,7 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Error("unbounded handshake")
 				}
-				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || sc.VoiceReply || len(sc.Tools) == 0 || sc.SystemPrompt == "" {
+				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || sc.VoiceReply || sc.OpenAIFastMode || sc.ParseCommand != nil || len(sc.Tools) != 0 || sc.SystemPrompt != "" || sc.Memory != nil || sc.LiveTranscription {
 					t.Error("unexpected direct session parameters")
 				}
 				return nil
@@ -91,6 +91,22 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 				t.Fatal("direct listening required local models")
 			}
 		})
+	}
+}
+
+func TestSetupValidatesConfiguredOpenAITier(t *testing.T) {
+	isolateCLI(t)
+	for _, fast := range []bool{false, true} {
+		cfg := config.Default()
+		cfg.Provider, cfg.OpenAIFastMode, cfg.OpenAIModel = "openai", fast, "gpt-custom"
+		var got stream.SessionConfig
+		err := checkKey(cfg, "k", func(_ context.Context, provider string, sc stream.SessionConfig) error {
+			got = sc
+			return nil
+		})
+		if err != nil || got.OpenAIFastMode != fast || got.Model != "gpt-custom" || got.APIKey != "k" {
+			t.Fatalf("fast=%v: err=%v config=%+v", fast, err, got)
+		}
 	}
 }
 

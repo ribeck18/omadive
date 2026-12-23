@@ -42,7 +42,7 @@ Usage:
   omadive ask <text>          run a typed request
   omadive stop                stop the current task and pause listening
   omadive config              bring the settings file up to date and print its path
-  omadive config-reload       apply desktop preferences, window workspace, pill and cursor settings
+  omadive config-reload       apply desktop preferences, openai_fast_mode, window workspace, pill and cursor settings
   omadive status [--json]     show the daemon state
   omadive watch               print the live event stream
   omadive models [download]   check or download speech models for OpenRouter

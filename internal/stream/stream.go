@@ -222,21 +222,19 @@ func NewProvider(name string) (Provider, error) {
 }
 
 // Validate checks both authentication and model setup without sending media.
+// OpenAI is checked by OpenAI.Validate.
 func Validate(ctx context.Context, name string, cfg SessionConfig) error {
 	p, err := NewProvider(name)
 	if err != nil {
 		return err
 	}
-	if name == "openai" {
-		cfg.LiveTranscription = true
+	if o, ok := p.(OpenAI); ok {
+		return o.Validate(ctx, cfg)
 	}
 	s, err := p.Connect(ctx, cfg)
 	if err != nil {
 		return redactKey(err, cfg.APIKey)
 	}
 	defer s.Close()
-	if a, ok := s.(*openAISession); ok {
-		return a.client.validate(ctx, cfg.Tools)
-	}
 	return nil
 }

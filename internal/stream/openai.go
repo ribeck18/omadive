@@ -29,27 +29,12 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	responsesEndpoint := p.ResponsesURL
-	if strings.HasPrefix(responsesEndpoint, "ws") {
-		responsesEndpoint = "http" + strings.TrimPrefix(responsesEndpoint, "ws")
-	}
-	client := newResponsesClient(responsesEndpoint, cfg)
+	client := p.responsesClient(cfg)
 	var asr *socket
 	var endpoint string
 	if cfg.LiveTranscription {
-		if p.URL == "" {
-			p.URL = "wss://api.openai.com/v1/realtime"
-		}
-		u, err := url.Parse(p.URL)
-		if err != nil {
-			return nil, errors.New("invalid OpenAI transcription endpoint")
-		}
-		q := u.Query()
-		q.Set("intent", "transcription")
-		u.RawQuery = q.Encode()
-		endpoint = u.String()
-		asr, err = dial(ctx, endpoint, http.Header{"Authorization": {"Bearer " + cfg.APIKey}})
-		if err != nil {
+		var err error
+		if asr, endpoint, err = p.dialTranscription(ctx, cfg.APIKey); err != nil {
 			return nil, err
 		}
 	}
@@ -91,6 +76,35 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	}
 	go s.run()
 	return s, nil
+}
+
+// responsesClient is the Responses client for cfg. A ws(s) ResponsesURL still
+// POSTs over http(s); the live socket is derived from the client endpoint.
+func (p OpenAI) responsesClient(cfg SessionConfig) responsesClient {
+	endpoint := p.ResponsesURL
+	if strings.HasPrefix(endpoint, "ws") {
+		endpoint = "http" + strings.TrimPrefix(endpoint, "ws")
+	}
+	return newResponsesClient(endpoint, cfg)
+}
+
+// dialTranscription opens the transcription socket and returns its endpoint.
+func (p OpenAI) dialTranscription(ctx context.Context, key string) (*socket, string, error) {
+	if p.URL == "" {
+		p.URL = "wss://api.openai.com/v1/realtime"
+	}
+	u, err := url.Parse(p.URL)
+	if err != nil {
+		return nil, "", errors.New("invalid OpenAI transcription endpoint")
+	}
+	q := u.Query()
+	q.Set("intent", "transcription")
+	u.RawQuery = q.Encode()
+	asr, err := dial(ctx, u.String(), http.Header{"Authorization": {"Bearer " + key}})
+	if err != nil {
+		return nil, "", err
+	}
+	return asr, u.String(), nil
 }
 
 type openAISession struct {
