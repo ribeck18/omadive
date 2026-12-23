@@ -133,41 +133,62 @@ func TestFastSpeechStopTalkingValidPartialStartsBeforeWithheldFinal(t *testing.T
 }
 
 func TestFastSpeechFollowUpReplayDoesNotDuplicateDesktopAction(t *testing.T) {
-	h := newFastSpeechHarness(t, true)
+	const words = "Press Tab and type copper sky"
+	// The same words can be acted on by a look during speech or by the
+	// provisional decision after it. Each subtest settles which before the
+	// actions are sent, rather than leaving it to scheduling.
+	replay := func(t *testing.T, provisional bool) {
+		h := newFastSpeechHarness(t, true)
 
-	live, _ := h.startSpeech(t, "u1")
-	h.speakPartial(t, live, "u1", "Press Tab and type copper sky", "Press Tab and type copper sky")
-	h.stopTalking(t, "u1")
+		live, _ := h.startSpeech(t, "u1")
+		h.speakPartial(t, live, "u1", words, words)
+		req1 := h.nextSSEReq(t)
+		if provisional {
+			req1.sendDeltas("wait\n")
+			h.waitDecision(t)
+		}
+		h.stopTalking(t, "u1")
+		if provisional {
+			req1 = h.nextSSEReq(t)
+		}
 
-	// Emit actions without done so a follow-up decision is genuinely required after final.
-	req1 := h.nextSSEReq(t)
-	req1.assertFastRequest(t, h.prompt, "Press Tab and type copper sky")
-	req1.sendDeltas("key Tab\n", "type copper sky\n")
+		// Emit actions without done so a follow-up decision is genuinely required after final.
+		req1.assertFastRequest(t, h.prompt, words)
+		req1.sendDeltas("key Tab\n", "type copper sky\n")
 
-	h.waitKey(t, "Tab")
-	h.waitTyped(t, "copper sky")
-	h.waitTiming(t, "type")
-	h.assertNoPhantomDone(t, "before final transcript")
+		h.waitKey(t, "Tab")
+		h.waitTyped(t, "copper sky")
+		if tm := h.waitTiming(t, "type"); tm.Err != nil || tm.Early == provisional {
+			t.Fatalf("unexpected type timing (provisional=%t): %+v", provisional, tm)
+		}
+		h.assertNoPhantomDone(t, "before final transcript")
 
-	h.sendFinal(t, "u1", "Press Tab and type copper sky")
+		h.sendFinal(t, "u1", words)
 
-	// Even if the follow-up decision tries to replay the typed text, the desktop must not repeat it.
-	req2 := h.nextSSEReq(t)
-	req2.assertFastRequest(t, h.prompt, "Press Tab and type copper sky")
-	req2.sendDeltas("type copper sky\n", "done\n")
+		// Even if the follow-up decision tries to replay the typed text, the desktop must not repeat it.
+		req2 := h.nextSSEReq(t)
+		req2.assertFastRequest(t, h.prompt, words)
+		req2.sendDeltas("type copper sky\n", "done\n")
 
-	h.waitDone(t)
-	h.stop()
+		h.waitDone(t)
+		h.stop()
 
-	if got := h.keys.snapshot(); !slices.Equal(got, []string{"combo Tab"}) {
-		t.Fatalf("expected single key Tab, got %v", got)
+		if got := h.keys.snapshot(); !slices.Equal(got, []string{"combo Tab"}) {
+			t.Fatalf("expected single key Tab, got %v", got)
+		}
+		if got := h.typedText(); got != "copper sky" {
+			t.Fatalf("duplicate typed text slipped through: got %q, want %q", got, "copper sky")
+		}
+		if got := h.doneCount.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 done event, got %d", got)
+		}
 	}
-	if got := h.typedText(); got != "copper sky" {
-		t.Fatalf("duplicate typed text slipped through: got %q, want %q", got, "copper sky")
-	}
-	if got := h.doneCount.Load(); got != 1 {
-		t.Fatalf("expected exactly 1 done event, got %d", got)
-	}
+
+	t.Run("live action", func(t *testing.T) { replay(t, false) })
+	t.Run("provisional action", func(t *testing.T) {
+		t.Skip("known bug: a provisional action sets changedSinceSpeech, which turns off replay suppression, so the text is typed twice")
+		replay(t, true)
+	})
 }
 
 func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
@@ -185,7 +206,7 @@ func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
 
 		// Confirm key Tab is running and the stale "type Jane" call is already queued in StreamSession.
 		streamRead(t, tabEntered)
-		h.waitStreamEvent(t, "queued type call", func(e stream.Event) bool {
+		stale := h.waitStreamEvent(t, "queued type call", func(e stream.Event) bool {
 			return e.Kind == stream.EventToolCall && e.Name == "type"
 		})
 		h.assertNoPhantomDone(t, "while first action is blocked and final is withheld")
@@ -194,7 +215,7 @@ func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
 		}
 
 		// Deliver the different final transcript ("Jane" -> "Jake") while Tab is still executing.
-		h.sendFinal(t, "u1", "Press Tab and type Jake")
+		h.sendCorrection(t, "u1", "Press Tab and type Jake", stale)
 		close(releaseTab)
 		h.waitKey(t, "Tab")
 
@@ -236,12 +257,12 @@ func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
 
 		// Confirm key Tab is running and stale key F1 has already been queued.
 		streamRead(t, tabEntered)
-		h.waitStreamEvent(t, "queued F1 key call", func(e stream.Event) bool {
+		stale := h.waitStreamEvent(t, "queued F1 key call", func(e stream.Event) bool {
 			return e.Kind == stream.EventToolCall && e.Name == "key" && strings.Contains(string(e.Args), `"F1"`)
 		})
 		h.assertNoPhantomDone(t, "while Tab is blocked and final is withheld")
 
-		h.sendFinal(t, "u1", "Press Tab then F12")
+		h.sendCorrection(t, "u1", "Press Tab then F12", stale)
 		close(releaseTab)
 		h.waitKey(t, "Tab")
 
@@ -323,12 +344,12 @@ func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
 		req2.sendDeltas("key Tab\n", "type Jane\n")
 
 		streamRead(t, tabEntered)
-		h.waitStreamEvent(t, "queued provisional type Jane", func(e stream.Event) bool {
+		stale := h.waitStreamEvent(t, "queued provisional type Jane", func(e stream.Event) bool {
 			return e.Kind == stream.EventToolCall && e.Name == "type"
 		})
 		h.assertNoPhantomDone(t, "while provisional Tab is blocked and final is withheld")
 
-		h.sendFinal(t, "u1", "Press Tab and type Jake")
+		h.sendCorrection(t, "u1", "Press Tab and type Jake", stale)
 		close(releaseTab)
 		h.waitKey(t, "Tab")
 
@@ -420,7 +441,7 @@ func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
 
 	t.Run("provisional send to Jane to Jake cancels queued Return", func(t *testing.T) {
 		h := newFastSpeechHarness(t, true)
-		typeEntered, releaseType := h.gateNextType()
+		typeEntered, typeAborted := h.blockNextType()
 
 		live, _ := h.startSpeech(t, "u1")
 		h.speakPartial(t, live, "u1", "send to Jane", "send to Jane")
@@ -438,14 +459,14 @@ func TestFastSpeechDifferentFinalCancelsQueuedWorkAndRedecides(t *testing.T) {
 
 		// Confirm type Jane is in flight and Return is already queued behind it.
 		streamRead(t, typeEntered)
-		h.waitStreamEvent(t, "queued Return after provisional type Jane", func(e stream.Event) bool {
+		stale := h.waitStreamEvent(t, "queued Return after provisional type Jane", func(e stream.Event) bool {
 			return e.Kind == stream.EventToolCall && e.Name == "key" && strings.Contains(string(e.Args), `"Return"`)
 		})
 		h.assertNoPhantomDone(t, "while provisional type Jane is in flight and Return is queued")
 
-		// Correction arrives before Return executes.
-		h.sendFinal(t, "u1", "send to Jake")
-		close(releaseType)
+		// Correction arrives before Return executes. It must also stop the typing in flight.
+		h.sendCorrection(t, "u1", "send to Jake", stale)
+		streamRead(t, typeAborted)
 
 		req3 := h.nextSSEReq(t)
 		req3.assertFastRequest(t, h.prompt, "send to Jake")

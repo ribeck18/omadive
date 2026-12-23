@@ -112,17 +112,46 @@ type fastResponsesPayload struct {
 	Stream       bool              `json:"stream"`
 }
 
+// fastSSEReq is one model request held open by its HTTP handler. The test scripts
+// the reply, but only the handler goroutine may touch the ResponseWriter: net/http
+// reclaims it as soon as the handler returns, which a client cancel can cause at
+// any moment. Tests therefore hand over encoded frames for serve to write.
 type fastSSEReq struct {
 	seq     int
 	payload fastResponsesPayload
 	rawBody string
 	reqCtx  context.Context
-	w       http.ResponseWriter
-	flusher http.Flusher
-	done    chan struct{}
+	frames  chan []byte   // unbuffered; closed by the test to end the response
+	gone    chan struct{} // closed once serve stops accepting frames
 }
 
 func (r *fastSSEReq) cancelled() <-chan struct{} { return r.reqCtx.Done() }
+
+// serve writes frames until the test ends the response, the client cancels, or
+// the harness shuts down. It must run on the handler goroutine.
+func (r *fastSSEReq) serve(ctx context.Context, w http.ResponseWriter) {
+	defer close(r.gone)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	rc := http.NewResponseController(w)
+	for {
+		select {
+		case frame, ok := <-r.frames:
+			if !ok {
+				return
+			}
+			if _, err := w.Write(frame); err != nil {
+				return
+			}
+			if err := rc.Flush(); err != nil {
+				return
+			}
+		case <-r.reqCtx.Done():
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
 
 func (r *fastSSEReq) inputText() string {
 	var parts []string
@@ -184,8 +213,6 @@ type fastSSEStream struct {
 }
 
 func (r *fastSSEReq) openStream() *fastSSEStream {
-	r.w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	r.w.WriteHeader(http.StatusOK)
 	s := &fastSSEStream{
 		req:    r,
 		respID: fmt.Sprintf("resp_fast_%d", r.seq),
@@ -222,24 +249,22 @@ func (r *fastSSEReq) openStream() *fastSSEStream {
 	return s
 }
 
-func (s *fastSSEStream) emit(event string, payload any) bool {
-	if s.req.reqCtx.Err() != nil {
-		return false
-	}
+// emit hands one frame to the handler, or drops it if the handler has already
+// returned, as a real server's late output would be after a client cancel.
+func (s *fastSSEStream) emit(event string, payload any) {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		panic(err)
 	}
-	if _, err := fmt.Fprintf(s.req.w, "event: %s\ndata: %s\n\n", event, b); err != nil {
-		return false
+	select {
+	case s.req.frames <- fmt.Appendf(nil, "event: %s\ndata: %s\n\n", event, b):
+	case <-s.req.gone:
 	}
-	s.req.flusher.Flush()
-	return true
 }
 
-func (s *fastSSEStream) delta(chunk string) bool {
+func (s *fastSSEStream) delta(chunk string) {
 	s.buf.WriteString(chunk)
-	return s.emit("response.output_text.delta", map[string]any{
+	s.emit("response.output_text.delta", map[string]any{
 		"type":          "response.output_text.delta",
 		"item_id":       s.msgID,
 		"output_index":  0,
@@ -249,10 +274,6 @@ func (s *fastSSEStream) delta(chunk string) bool {
 }
 
 func (s *fastSSEStream) complete() {
-	if s.closed {
-		return
-	}
-	s.closed = true
 	full := s.buf.String()
 	s.emit("response.output_text.done", map[string]any{
 		"type":          "response.output_text.done",
@@ -295,15 +316,16 @@ func (s *fastSSEStream) complete() {
 			"output":       []any{msgItem},
 		},
 	})
-	close(s.req.done)
+	s.release()
 }
 
+// release ends the response without completing it; it is a no-op after complete.
 func (s *fastSSEStream) release() {
 	if s.closed {
 		return
 	}
 	s.closed = true
-	close(s.req.done)
+	close(s.req.frames)
 }
 
 func (r *fastSSEReq) sendDeltas(deltas ...string) {
@@ -441,6 +463,8 @@ func (k *fastKeys) snapshot() []string {
 	return slices.Clone(k.fakeKeys.log)
 }
 
+type typeGate struct{ entered, aborted chan struct{} }
+
 type fastSpeechHarness struct {
 	t      *testing.T
 	ctx    context.Context
@@ -468,7 +492,7 @@ type fastSpeechHarness struct {
 	typeMu      sync.Mutex
 	typedPieces []string
 	typedCh     chan string
-	typeGate    *comboGate
+	typeGate    *typeGate
 
 	runnerMu sync.Mutex
 	starts   []string
@@ -537,25 +561,20 @@ func newFastSpeechHarness(t *testing.T, liveTranscription bool) *fastSpeechHarne
 				return
 			}
 			seq := int(h.reqCount.Add(1))
-			fl, ok := w.(http.Flusher)
-			if !ok {
-				t.Error("ResponseWriter does not support Flush")
-				return
-			}
 			req := &fastSSEReq{
 				seq:     seq,
 				payload: payload,
 				rawBody: string(body),
 				reqCtx:  r.Context(),
-				w:       w,
-				flusher: fl,
-				done:    make(chan struct{}),
+				frames:  make(chan []byte),
+				gone:    make(chan struct{}),
 			}
 			if h.autoAnswer.Load() {
 				h.extraMu.Lock()
 				h.extraReqs = append(h.extraReqs, req.inputText())
 				h.extraMu.Unlock()
-				req.sendDeltas("done\n")
+				go req.sendDeltas("done\n")
+				req.serve(ctx, w)
 				return
 			}
 			select {
@@ -565,11 +584,7 @@ func newFastSpeechHarness(t *testing.T, liveTranscription bool) *fastSpeechHarne
 			case <-ctx.Done():
 				return
 			}
-			select {
-			case <-req.done:
-			case <-r.Context().Done():
-			case <-ctx.Done():
-			}
+			req.serve(ctx, w)
 			return
 		}
 
@@ -672,17 +687,10 @@ func newFastSpeechHarness(t *testing.T, liveTranscription bool) *fastSpeechHarne
 			}
 			h.typeMu.Unlock()
 			if g != nil {
-				g.once.Do(func() { close(g.entered) })
-				select {
-				case <-g.release:
-				case <-tctx.Done():
-					return context.Cause(tctx)
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-				if err := context.Cause(tctx); err != nil {
-					return err
-				}
+				close(g.entered)
+				<-tctx.Done() // also ends with the harness
+				close(g.aborted)
+				return context.Cause(tctx)
 			}
 			h.typeMu.Lock()
 			h.typedPieces = append(h.typedPieces, s)
@@ -856,6 +864,20 @@ func (h *fastSpeechHarness) sendFinal(t *testing.T, id, transcript string) {
 	})
 }
 
+// sendCorrection sends a final transcript that contradicts stale, a call already
+// queued, and waits for the session to invalidate it. The session publishes the
+// transcript just before invalidating, so seeing the transcript alone does not
+// mean the queued call can no longer start.
+func (h *fastSpeechHarness) sendCorrection(t *testing.T, id, transcript string, stale stream.Event) {
+	t.Helper()
+	h.sendFinal(t, id, transcript)
+	select {
+	case <-stale.Invalidated:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("final %q did not invalidate queued %s call %s", transcript, stale.Name, stale.Args)
+	}
+}
+
 func (h *fastSpeechHarness) nextSSEReq(t *testing.T) *fastSSEReq {
 	t.Helper()
 	select {
@@ -956,12 +978,13 @@ func (h *fastSpeechHarness) assertNoPhantomDone(t *testing.T, stage string) {
 	}
 }
 
-func (h *fastSpeechHarness) gateNextType() (entered <-chan struct{}, release chan struct{}) {
-	g := &comboGate{entered: make(chan struct{}), release: make(chan struct{})}
+// blockNextType holds the next TypeText call in flight until it is cancelled.
+func (h *fastSpeechHarness) blockNextType() (entered, aborted <-chan struct{}) {
+	g := &typeGate{entered: make(chan struct{}), aborted: make(chan struct{})}
 	h.typeMu.Lock()
 	h.typeGate = g
 	h.typeMu.Unlock()
-	return g.entered, g.release
+	return g.entered, g.aborted
 }
 
 func (h *fastSpeechHarness) typedText() string {
