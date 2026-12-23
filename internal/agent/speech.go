@@ -45,6 +45,9 @@ type desktopRequest struct {
 	origin             *hypr.Window
 	browserWindow      *hypr.Window
 	browserTab         tabSelection
+	paused             atomic.Bool   // paused while the user is moving the physical pointer
+	pauseGen           atomic.Uint64 // incremented on every physical-pointer pause
+	doneEmitted        atomic.Uint64 // part+1 once Event{Kind:"done"} has been emitted
 }
 
 func newDesktopRequest(parent context.Context) *desktopRequest {
@@ -67,6 +70,7 @@ type speechTurn struct {
 	stopActions                []context.CancelFunc
 	called                     bool // the current revision has produced an action
 	typing                     bool // and is writing text
+	localSettled               bool // a local fast-loop shortcut settled the words so far
 }
 
 // Interrupt preflight and any cancellable input already in progress. The
@@ -105,6 +109,30 @@ func (t *speechTurn) corrected(text string) bool {
 	// 15 → 150. Don't let a proposal for the shorter token through.
 	_, same := stream.WordsAfter(t.sent, text)
 	return !same || stream.Retracts(t.sent, text)
+}
+
+// correctedFinal reports whether a final transcript contradicts work started
+// from provisional live words. Harmless formatting or minor transcriber
+// disagreements are tolerated by StillAsks, while changed targets or
+// retractions invalidate pending actions even after speech commit.
+func (t *speechTurn) correctedFinal(text string) bool {
+	if t.sent == "" || strings.TrimSpace(text) == "" {
+		return false
+	}
+	if t.typing {
+		return stream.Retracts(t.sent, text)
+	}
+	return !stream.StillAsks(t.sent, text)
+}
+
+func correctedInstruction(instruction, text string, typing bool) bool {
+	if instruction == "" || strings.TrimSpace(text) == "" {
+		return false
+	}
+	if typing {
+		return stream.Retracts(instruction, text)
+	}
+	return !stream.StillAsks(instruction, text)
 }
 
 // resumeSpeech continues an unfinished request after a pause. The decision
@@ -205,11 +233,14 @@ type planFailure struct {
 // Updates are advisory. Unlike an authorized revision, an update may be
 // replaced while a window lookup, model decision or action is still busy.
 func (r *streamRun) updateSpeech(t *speechTurn, frame *sentFrame, changed bool) {
-	if r.observed == nil || t.sent == "" || frame == nil || t.committed != "" {
+	if r.liveUpdater == nil || t.sent == "" || frame == nil || t.committed != "" {
 		return
 	}
 	invalid := r.revision <= r.request.invalidLive.Load()
-	if !invalid && !t.dirty && !changed {
+	// Fast sessions receive frames directly via SendFrame and send their own
+	// overlapping looks during the same revision.
+	frameUpdate := changed && !r.fastLoop()
+	if !invalid && !t.dirty && !frameUpdate {
 		return
 	}
 	req := stream.LiveRequest{ID: t.id, Revision: r.revision, Text: t.text, JPEG: frame.shot.JPEG, Superseded: invalid}
@@ -225,10 +256,14 @@ func (r *streamRun) updateSpeech(t *speechTurn, frame *sentFrame, changed bool) 
 }
 
 // A live yield can wake on a changed page as well as new words. Ignore
-// heartbeat frames and cap retries so animation cannot keep a task alive.
+// heartbeat frames and cap retries on non-fast sessions so animation cannot
+// keep a task alive.
 func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 	t := r.speech
 	if t == nil {
+		return nil
+	}
+	if r.request.paused.Load() {
 		return nil
 	}
 	frame := r.last.Load()
@@ -248,6 +283,7 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		r.speech = nil
 		return nil
 	}
+	fast := r.fastLoop()
 	look := r.observed != nil && changed && t.looks > 0
 	if t.unavailable || t.text == "" || (!t.dirty && !t.follow && !look) || frame == nil || (r.MaxSteps > 0 && r.steps >= r.MaxSteps) {
 		return nil
@@ -259,11 +295,11 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		// A first step can depend on an independently loading page. A
 		// silent yield must be able to see it arrive before any action.
 		t.looks = 2
-	} else if !t.follow {
+	} else if !t.follow && !fast {
 		t.looks--
 	}
 	r.revision++
-	t.stopActions, t.called, t.typing = nil, false, false
+	t.stopActions, t.called, t.typing, t.localSettled = nil, false, false, false
 	t.revision, t.frame, t.sent, t.updated = r.revision, frame, t.text, nil
 	t.dirty, t.follow = false, false
 	r.request.moreSpeech.Store(false)
@@ -273,8 +309,10 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 	case <-r.plans:
 	default:
 	}
-	if r.observed != nil {
+	if r.liveUpdater != nil {
 		t.updates = make(chan stream.LiveRequest, 1)
+	} else {
+		t.updates = nil
 	}
 	r.plans <- planRequest{r.request.ctx, req, t.updates}
 	return nil
@@ -307,7 +345,9 @@ func (r *streamRun) plan(ctx context.Context) error {
 			}
 		}
 		if update {
-			r.Session.(stream.LiveUpdater).UpdateLive(p.ctx, req)
+			if r.liveUpdater != nil {
+				r.liveUpdater.UpdateLive(p.ctx, req)
+			}
 			continue
 		}
 		if err := r.Session.(stream.LiveResponder).RespondLive(p.ctx, req); err != nil {
