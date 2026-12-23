@@ -75,7 +75,7 @@ example, a still desktop can produce this status.
 
 - `state` describes activity (`idle`, `listening`, `transcribing`, `thinking`,
   `acting` or `error`). `since` is the start of that state in Unix milliseconds.
-- Check `always_live` for Gemini and OpenAI or `always_on` for OpenRouter
+- Check `always_live` for OpenAI or `always_on` for OpenRouter
   to display the listening switch. The optional `stt` field identifies
   speech recognition. `hearing` indicates speech in progress on OpenRouter.
 - `stream_connected` and `stream_fps` describe the direct connection and

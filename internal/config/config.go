@@ -18,16 +18,13 @@ import (
 type Config struct {
 	// Direct providers share audio and screen updates while listening.
 	Provider       string  `toml:"provider"`
-	GeminiAPIKey   string  `toml:"gemini_api_key"`
 	OpenAIAPIKey   string  `toml:"openai_api_key"`
-	GeminiModel    string  `toml:"gemini_model"`
 	OpenAIModel    string  `toml:"openai_model"`
 	OpenAIFastMode bool    `toml:"openai_fast_mode"`
 	AlwaysLive     bool    `toml:"always_live"`
 	StreamFPSMax   float64 `toml:"stream_fps_max"`
 	StreamFPSIdle  float64 `toml:"stream_fps_idle"`
 	FastCursor     bool    `toml:"fast_cursor"`
-	VoiceReply     bool    `toml:"voice_reply"`
 	DesktopContext string  `toml:"desktop_context"`
 
 	// OpenRouter
@@ -87,16 +84,19 @@ type Config struct {
 }
 
 // Providers are the supported agent backends. The first is the fresh-install default.
-var Providers = []string{"gemini", "openai", "openrouter"}
+var Providers = []string{"openai", "openrouter"}
+
+// ErrGemini reports a config from a build that offered Gemini. Load still
+// returns the other settings with it, so setup can offer another provider.
+// Never pick one silently, because that would send audio to a new service.
+var ErrGemini = errors.New("Gemini isn't supported yet. Choose another provider with `omadive setup` or `omadive provider openai`")
 
 // Direct reports whether the selected provider accepts audio and images directly.
-func (c Config) Direct() bool { return c.Provider == "gemini" || c.Provider == "openai" }
+func (c Config) Direct() bool { return c.Provider == "openai" }
 
 // ProviderModel returns the model ID for the selected provider.
 func (c Config) ProviderModel() string {
 	switch c.Provider {
-	case "gemini":
-		return c.GeminiModel
 	case "openai":
 		return c.OpenAIModel
 	case "openrouter":
@@ -142,7 +142,6 @@ func Default() Config {
 	home, _ := os.UserHomeDir()
 	return Config{
 		Provider:         Providers[0],
-		GeminiModel:      "gemini-4-live",
 		OpenAIModel:      "gpt-6.1-terra",
 		AlwaysLive:       true,
 		StreamFPSMax:     5,
@@ -234,13 +233,14 @@ func decode(text string) (Config, error) {
 		return Config{}, err
 	}
 	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
-	c.GeminiModel = strings.TrimSpace(c.GeminiModel)
 	c.OpenAIModel = strings.TrimSpace(c.OpenAIModel)
 	// Previous versions wrote a conversational model into generated configs.
 	if strings.HasPrefix(c.OpenAIModel, "gpt-realtime") {
 		c.OpenAIModel = Default().OpenAIModel
 	}
-	if err := c.validate(); err != nil {
+	if err := c.validate(); errors.Is(err, ErrGemini) {
+		return c, err
+	} else if err != nil {
 		return Config{}, err
 	}
 	return c, nil
@@ -248,6 +248,8 @@ func decode(text string) (Config, error) {
 
 func (c Config) validate() error {
 	switch {
+	case c.Provider == "gemini":
+		return ErrGemini
 	case !slices.Contains(Providers, c.Provider):
 		return fmt.Errorf("provider must be one of %s", strings.Join(Providers, ", "))
 	case c.Direct() && strings.TrimSpace(c.ProviderModel()) == "":
@@ -273,8 +275,6 @@ func Save(c Config) error {
 // ResolveProviderKey looks up only the selected provider's credentials.
 func (c Config) ResolveProviderKey() string {
 	switch c.Provider {
-	case "gemini":
-		return resolveKey("gemini", c.GeminiAPIKey)
 	case "openai":
 		return resolveKey("openai", c.OpenAIAPIKey)
 	case "openrouter":
@@ -318,8 +318,6 @@ func keyringLookup(key string) string {
 // StoreProviderKey stores an agent provider's API key under its own service key.
 func StoreProviderKey(provider, key string) error {
 	switch provider {
-	case "gemini":
-		return storeKeyringKey("Omadive Gemini API key", provider, key)
 	case "openai":
 		return storeKeyringKey("Omadive OpenAI API key", provider, key)
 	case "openrouter":

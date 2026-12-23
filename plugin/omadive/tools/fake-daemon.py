@@ -8,7 +8,7 @@ then an error. Before each task, always-on "hearing" is shown. `ask`, `stop`,
 `always_on` and `live` commands are honoured.
 
     python3 fake-daemon.py                       # socket in a temp dir, path printed
-    python3 fake-daemon.py --provider gemini --no-loop  # test the listening toggle
+    python3 fake-daemon.py --provider openai --no-loop  # test the listening toggle
     OMADIVE_SOCKET=/tmp/omadive-fake.sock python3 fake-daemon.py
     OMADIVE_SOCKET=/tmp/omadive-fake.sock quickshell ... # start the shell with the same variable
 
@@ -24,7 +24,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--socket", default=os.environ.get("OMADIVE_SOCKET", ""))
 parser.add_argument("--state", default="", help="hold this state instead of looping")
 parser.add_argument("--no-loop", action="store_true")
-parser.add_argument("--provider", default="openrouter", choices=("openrouter", "gemini", "openai"))
+parser.add_argument("--provider", default="openrouter", choices=("openrouter", "openai"))
 parser.add_argument("--screen", default="2560x1440+0+0")
 parser.add_argument("--character", default="pill")
 parser.add_argument("--palette", default="aurora")
@@ -42,7 +42,7 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 
 lock = threading.Lock()
 subscribers = []
-models = {"openrouter": "anthropic/claude-haiku-5.5", "gemini": "gemini-4-live", "openai": "gpt-6.1-terra"}
+models = {"openrouter": "anthropic/claude-haiku-5.5", "openai": "gpt-6.1-terra"}
 direct = args.provider != "openrouter"
 switch = "always_live" if direct else "always_on"
 status = {"state": "idle", "ready": True, "model": models[args.provider],

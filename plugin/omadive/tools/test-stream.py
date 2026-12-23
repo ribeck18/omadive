@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
                WIDGET_URL=(plugin / "BarWidget.qml").as_uri(),
                QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                QT_QPA_PLATFORMTHEME="", QT_STYLE_OVERRIDE="", XDG_RUNTIME_DIR=tmp)
-    for provider in ("openai", "gemini", "openrouter"):
+    for provider in ("openai", "openrouter"):
         env["TEST_PROVIDER"] = provider
         with subprocess.Popen([sys.executable, plugin / "tools/fake-daemon.py",
                                "--provider", provider, "--no-loop"], env=env) as daemon:

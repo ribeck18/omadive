@@ -66,11 +66,11 @@ printf '{ path=%s ; argv[]=%s daemon ; ... }\n' "$UNIT_EXE" "$UNIT_EXE"
 	if !useUserUnit(exe, cfg) {
 		t.Fatal("matching unit was skipped")
 	}
-	t.Setenv("GEMINI_API_KEY", "shell-only")
+	t.Setenv("OPENAI_API_KEY", "shell-only")
 	if useUserUnit(exe, cfg) {
 		t.Fatal("unit would lose shell credential")
 	}
-	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("OMADIVE_SOCKET", filepath.Join(dir, "custom.sock"))
 	if useUserUnit(exe, cfg) {
 		t.Fatal("unit would lose socket override")

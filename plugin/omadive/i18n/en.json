@@ -25,7 +25,7 @@
   "popup.nothingYet": "Nothing yet",
   "popup.notReady": "Loading speech models",
   "popup.directNotReady": "Not ready",
-  "popup.offline.description": "Omadive starts listening by default. If you use OpenAI or Gemini, your provider receives your microphone and screen while listening.",
+  "popup.offline.description": "Omadive starts listening by default. If you use OpenAI, it receives your microphone while listening and screenshots with requests.",
   "bar.placeholder": "Tell Omadive what to do",
   "bar.hint": "Enter to send, Esc to close",
   "bar.offline": "Omadive isn't running",

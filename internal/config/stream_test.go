@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,9 +15,9 @@ func TestDirectDefaultsAndMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.Direct() || c.Provider != "gemini" || c.ProviderModel() != "gemini-4-live" ||
+	if !c.Direct() || c.Provider != "openai" || c.ProviderModel() != "gpt-6.1-terra" ||
 		c.StreamFPSMax != 5 || c.StreamFPSIdle != 0 || c.MaxSteps != 0 || c.StopOnMouseMove ||
-		!c.AlwaysLive || c.VoiceReply || !c.FastCursor {
+		!c.AlwaysLive || !c.FastCursor {
 		t.Fatal("unexpected fresh-install defaults")
 	}
 	if _, err := Sync(); err != nil {
@@ -25,7 +26,7 @@ func TestDirectDefaultsAndMigration(t *testing.T) {
 	if got, err := Load(); err != nil || !reflect.DeepEqual(got, c) {
 		t.Fatalf("fresh Sync didn't retain defaults: %v", err)
 	}
-	for _, initial := range []string{"", legacyHeader + "\n", "always_on = true\n", "# provider = \"gemini\"\n"} {
+	for _, initial := range []string{"", legacyHeader + "\n", "always_on = true\n", "# provider = \"openai\"\n"} {
 		if err := os.WriteFile(p, []byte(initial), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +86,6 @@ func TestStreamingSettings(t *testing.T) {
 stream_fps_max = 8
 stream_fps_idle = 0.5
 always_live = true
-voice_reply = true
 desktop_context = "Use the office profile for mail."
 fast_cursor = false
 `)
@@ -94,13 +94,12 @@ fast_cursor = false
 	}
 	if !c.Direct() || c.Provider != "openai" || c.ProviderModel() != "gpt-6.1-terra" ||
 		c.StreamFPSMax != 8 || c.StreamFPSIdle != 0.5 ||
-		!c.AlwaysLive || !c.VoiceReply || c.FastCursor || c.DesktopContext != "Use the office profile for mail." {
+		!c.AlwaysLive || c.FastCursor || c.DesktopContext != "Use the office profile for mail." {
 		t.Fatal("streaming settings were not applied")
 	}
 	for _, invalid := range []string{
 		`provider = "typo"`, `provider = ""`,
 		"provider = \"openai\"\nopenai_model = \" \"",
-		"provider = \"gemini\"\ngemini_model = \"\"",
 		"stream_fps_max = 0", "stream_fps_max = -1", "stream_fps_max = 31",
 		"stream_fps_max = nan", "stream_fps_idle = nan", "stream_fps_idle = inf",
 		"stream_fps_idle = -0.1", "stream_fps_idle = 5.1",
@@ -134,8 +133,7 @@ esac
 		t.Fatal(err)
 	}
 	c := Default()
-	c.GeminiAPIKey = "  gemini-file"
-	c.OpenAIAPIKey = "openai-file\n"
+	c.OpenAIAPIKey = "  openai-file\n"
 	c.APIKey = "openrouter-file"
 	for _, name := range Providers {
 		c.Provider = name
@@ -162,7 +160,7 @@ esac
 }
 
 func TestMalformedKeyErrorHidesSecret(t *testing.T) {
-	for _, setting := range []string{"gemini_api_key", "openai_api_key", "api_key", "deepgram_api_key"} {
+	for _, setting := range []string{"openai_api_key", "api_key", "deepgram_api_key"} {
 		_, err := decode(setting + " = unquotedsecret")
 		if err == nil || strings.Contains(err.Error(), "unquotedsecret") {
 			t.Errorf("expected a redacted error for %s", setting)
@@ -178,6 +176,8 @@ func TestUpdatePreservesCustomConfig(t *testing.T) {
 	before := `# my settings
 # provider = "openrouter"
 provider = "gemini"   # primary account
+gemini_api_key = "unused"
+voice_reply = true
 openai_api_key = 'old#key'  # fallback
 unknown = [1, 2, 3]
 always_on = true
@@ -185,9 +185,10 @@ always_on = true
 	if err := os.WriteFile(p, []byte(before), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// A config that still names Gemini must fail with advice and stay fixable.
 	c, err := Load()
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrGemini) || !c.AlwaysOn {
+		t.Fatalf("expected the Gemini notice with other settings intact, got %v", err)
 	}
 	c.Provider = "openai"
 	c.OpenAIAPIKey = "new#\"key"
@@ -208,7 +209,7 @@ always_on = true
 	}
 	for _, want := range []string{
 		"# my settings", `# provider = "openrouter"`, `provider = "openai"   # primary account`,
-		"  # fallback", "unknown = [1, 2, 3]", "always_on = true", "\nalways_live = false\n",
+		"  # fallback", "unknown = [1, 2, 3]", `gemini_api_key = "unused"`, "voice_reply = true", "always_on = true", "\nalways_live = false\n",
 	} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("updated file missing %q", want)
@@ -241,7 +242,7 @@ func TestUpdateRespectsTOMLScopeAndRefusesInvalidFiles(t *testing.T) {
 	if err != nil || !strings.Contains(string(text), custom) {
 		t.Fatal("custom table changed")
 	}
-	const malformed = "provider = \"gemini"
+	const malformed = "provider = \"openai"
 	if err := os.WriteFile(p, []byte(malformed), 0600); err != nil {
 		t.Fatal(err)
 	}

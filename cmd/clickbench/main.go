@@ -31,7 +31,7 @@ func main() {
 }
 
 func run() error {
-	providers := flag.String("provider", "local", "comma-separated local, local-openai, gemini or openai (remote modes send grid JPEGs and incur API usage)")
+	providers := flag.String("provider", "local", "comma-separated local, local-openai or openai (openai sends grid JPEGs and incurs API usage)")
 	delay := flag.Duration("local-delay", 0, "extra decision latency for local controls only, e.g. 300ms")
 	duration := flag.Duration("duration", time.Minute, "measurement window per provider")
 	fps := flag.Float64("fps", 5, "maximum screenshots per second, subject to provider limits")
@@ -46,12 +46,12 @@ func run() error {
 	names := strings.Split(*providers, ",")
 	seen := map[string]bool{}
 	for _, name := range names {
-		if seen[name] || (name != "local" && name != "local-openai" && name != "gemini" && name != "openai") {
+		if seen[name] || (name != "local" && name != "local-openai" && name != "openai") {
 			return fmt.Errorf("invalid or duplicate provider %q", name)
 		}
 		seen[name] = true
 	}
-	if *delay < 0 || *delay > time.Second || (*delay != 0 && (seen["openai"] || seen["gemini"])) {
+	if *delay < 0 || *delay > time.Second || (*delay != 0 && seen["openai"]) {
 		return errors.New("-local-delay accepts 0..1s for local controls only")
 	}
 	if *csv != "" {

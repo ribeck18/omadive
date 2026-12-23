@@ -30,14 +30,14 @@ import (
 const usage = `omadive — a voice agent for Omarchy
 
 Omadive listens continuously by default and can act during speech.
-OpenAI and Gemini receive microphone audio and screen updates while listening.
+OpenAI receives microphone audio while listening and screenshots with requests.
 OpenRouter receives transcripts and screenshots. Deepgram receives audio if selected.
 
 Usage:
   omadive start               start Omadive (runs setup first if needed)
   omadive quit                stop the Omadive daemon
   omadive setup               pick a provider, check access and install the bar plugin
-  omadive provider [name]     show or set gemini, openai or openrouter for the next start
+  omadive provider [name]     show or set openai or openrouter for the next start
   omadive live [on|off]       toggle, resume or pause continuous listening for this run
   omadive ask <text>          run a typed request
   omadive stop                stop the current task and pause listening
@@ -182,7 +182,7 @@ func printStatus(w io.Writer, s *ipc.Status, asJSON bool) error {
 	field("ready", s.Ready)
 	field("provider", s.Provider)
 	field("model", s.Model)
-	if s.Provider == "gemini" || s.Provider == "openai" {
+	if s.Provider == "openai" {
 		field("always-live", s.AlwaysLive)
 		field("connected", s.StreamConnected)
 		field("stream fps", fmt.Sprintf("%.1f", s.StreamFPS))
@@ -266,7 +266,7 @@ func start() error {
 		return nil
 	}
 	cfg, err := config.Load()
-	if err != nil {
+	if err != nil && !errors.Is(err, config.ErrGemini) { // setup below replaces Gemini
 		return err
 	}
 	exe, err := os.Executable()
@@ -371,7 +371,7 @@ func listeningHint(cfg config.Config) string {
 	}
 	sharing := "OpenRouter receives transcripts and screenshots."
 	if cfg.Direct() {
-		sharing = fmt.Sprintf("%s receives microphone audio and screen updates while listening.", cfg.Provider)
+		sharing = fmt.Sprintf("%s receives microphone audio while listening and screenshots with requests.", cfg.Provider)
 	} else if cfg.STTProviderName() == "deepgram" {
 		sharing += " Deepgram receives microphone audio."
 	}
@@ -380,7 +380,7 @@ func listeningHint(cfg config.Config) string {
 
 func setup() error {
 	thenStart := len(os.Args) > 2 && os.Args[2] == "--then-start"
-	cfg, err := config.Load()
+	cfg, err := loadForProvider()
 	if err != nil {
 		return err
 	}

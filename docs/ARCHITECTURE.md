@@ -7,12 +7,12 @@ requests. OpenRouter can resolve simple instructions locally through
 `agent.MatchLocal`.
 
 The `provider` setting selects the control loop. New installations use
-`gemini`. Existing files without a provider retain `openrouter`.
-The [setup guide](../README.md#setup) explains how to switch.
+`openai`. Existing files without a provider retain `openrouter`.
+The [setup guide](../README.md#choose-a-provider) explains how to switch.
 
 ## Direct streaming
 
-Gemini Live uses a bidirectional WebSocket. OpenAI uses transcription-only
+OpenAI uses transcription-only
 WebSockets for speech and the Responses API for desktop actions. Screen
 capture, transcription, tool execution and result delivery run independently.
 
@@ -39,7 +39,7 @@ for the old executor to finish before taking control.
 
 | Runtime state | What the direct provider receives |
 |---|---|
-| Listening enabled | Both providers receive microphone audio. Gemini receives screen changes even while idle. OpenAI receives screenshots during active requests, including updates during inference and execution. Typed requests share the session. |
+| Listening enabled | OpenAI receives microphone audio, and screenshots during active requests, including updates during inference and execution. Typed requests share the session. |
 | Listening paused | No continuous stream. A typed request can open a session with text and screen images, leaving the microphone local. |
 | Daemon stopped | No capture or sharing. |
 
@@ -52,8 +52,7 @@ local PipeWire microphone stream.
 
 `stream_connected` reports a connected direct session independently of
 whether work is in progress. `stream_fps` can fall to zero when the screen
-is still. Continuous sessions retry lost connections. When Google rotates
-the connection, the daemon can resume Gemini with the latest valid handle.
+is still. Continuous sessions retry lost connections.
 A fresh connection requires new user input before acting. An interrupted
 utterance may need to be repeated.
 
@@ -183,8 +182,11 @@ can use [Chromium DevTools](../internal/cdp/label.go) in the focused tab,
 [AT-SPI](../internal/accessibility/click.go) in the active process or
 [local text recognition](../internal/grounding/locate.go). Local lookup
 uses a high-resolution frame of the focused monitor, restricted to the
-active window when available. For unlabeled controls a separate OpenAI
-request checks a 384 × 224 crop with the candidate marked. The executor
+active window when available. It searches around the model's estimate first,
+then the whole window. If the label can't be read, the executor falls back to
+that estimate. For unlabeled controls and [risky labels](../internal/agent/risk.go)
+a separate OpenAI request first checks a 384 × 224 crop with the candidate
+marked. Other labels skip that check. For checked and located targets, the executor
 checks for movement after hover and reads back the cursor position before
 pressing. A rejected point never produces a click animation. The agent can also use keyboard shortcuts and DevTools actions.
 
@@ -194,6 +196,9 @@ model is told to check before repeating it. A failure does not disable
 later shortcuts, typing or other clicks. The model can inspect the new
 screen and choose a different tab, target or action.
 
+[Scrolling](../internal/agent/scroll.go) without a position aims at the middle
+of the focused window. The result tells the model when nothing moved.
+
 The [direct timing log](../README.md#diagnosing-a-task) records the action, sanitized argument information,
 targeting method, timing, duplicate suppression and failure category.
 `early=true` identifies a live transcript response. The local IPC event
@@ -202,20 +207,14 @@ so it can contain more sensitive data than the timing log.
 
 ### Provider protocols
 
-Both drivers in `internal/stream` use `github.com/coder/websocket`.
+The drivers in `internal/stream` use `github.com/coder/websocket`.
 Audio connections wait for setup acknowledgement. OpenAI typed requests
 while paused use HTTP alone. Setup checks exclude mic data and screen images. The runtime maps tool
 cancellations, transcripts, text, optional spoken output and connection
 events into a common event channel.
 
-**Gemini Live** uses the v1beta `BidiGenerateContent` endpoint, minimal
-thinking, non-blocking tools, proactive video and sliding-window context
-compression. The driver sends `realtimeInput.audio` at 16 kHz and
-`realtimeInput.video` as JPEG. [Google's video limit](https://aistudio.google.com/docs/live-api/capabilities#send-video)
-caps the sampler at 1 FPS. Routine visual results can use `SILENT`
-scheduling. [Gemini 4 Live supports audio responses with transcripts](https://discuss.ai.google.dev/t/title-gemini-3-8-live-gemini-4-live-docs-say-output-text-and-audio-but-the-live-api-rejects-text-is-a-text-only-response-possible/212432).
-When `voice_reply = false`, Omadive requests concise tool replies and
-discards returned audio. The API may still generate audio.
+**Gemini Live** has an unfinished driver that users cannot select. The local
+benchmarks and reconnect tests use its message format over loopback.
 
 **OpenAI** opens `/v1/realtime?intent=transcription` only for voice input.
 Spoken decisions use [Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
@@ -492,7 +491,6 @@ Key lookup prefers the environment, then Secret Service with service
 
 | Use | Environment | Keyring key | TOML |
 |---|---|---|---|
-| Gemini | `GEMINI_API_KEY` | `gemini` | `gemini_api_key` |
 | OpenAI | `OPENAI_API_KEY` | `openai` | `openai_api_key` |
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter` | `api_key` |
 | Deepgram | `DEEPGRAM_API_KEY` | `deepgram` | `deepgram_api_key` |

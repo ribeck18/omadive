@@ -22,8 +22,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func provider(args []string) error {
+// loadForProvider lets a config that still names Gemini choose another provider.
+func loadForProvider() (config.Config, error) {
 	cfg, err := config.Load()
+	if errors.Is(err, config.ErrGemini) {
+		fmt.Println("Your settings use Gemini, which isn't supported yet. Choose another provider.")
+		cfg.Provider = config.Providers[0]
+		err = nil
+	}
+	return cfg, err
+}
+
+func provider(args []string) error {
+	load := loadForProvider
+	if len(args) == 0 {
+		load = config.Load
+	}
+	cfg, err := load()
 	if err != nil {
 		return err
 	}
@@ -32,7 +47,7 @@ func provider(args []string) error {
 		return nil
 	}
 	if len(args) != 1 {
-		return errors.New("usage: omadive provider [gemini|openai|openrouter]")
+		return errors.New("usage: omadive provider [openai|openrouter]")
 	}
 	if err := selectProvider(&cfg, args[0]); err != nil {
 		return err
@@ -128,14 +143,9 @@ func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSessio
 	fmt.Println(listeningHint(*cfg))
 	fmt.Println("Actions including typing, submissions and commands can run while you speak.")
 	if cfg.Direct() {
-		if cfg.Provider == "openai" {
-			fmt.Println("OpenAI transcribes speech on live and final transcription connections. The desktop model receives text, screenshots, focused window titles and action results. No voice replies.")
-			fmt.Println("Unlabeled controls send a 384 × 224 close-up to OpenAI to check the click location.")
-			fmt.Println("The setup check sends synthetic text. Setup, transcription and desktop requests can incur API charges.")
-		}
-		if fps := stream.FrameRate(cfg.Provider, cfg.StreamFPSMax); fps < cfg.StreamFPSMax {
-			fmt.Printf("%s limits live video to %g FPS.\n", cfg.Provider, fps)
-		}
+		fmt.Println("OpenAI transcribes speech on live and final transcription connections. The desktop model receives text, screenshots, focused window titles and action results. No voice replies.")
+		fmt.Println("Some clicks send a 384 × 224 close-up of the control to OpenAI to check the location.")
+		fmt.Println("The setup check sends synthetic text. Setup, transcription and desktop requests can incur API charges.")
 	}
 	if err := setupKey(in, cfg, validate); err != nil {
 		return err
@@ -172,7 +182,6 @@ func setupKey(in *bufio.Reader, cfg *config.Config, validate validateSession) er
 		fmt.Println("Enter a replacement key or leave it blank to cancel.")
 	}
 	url := map[string]string{
-		"gemini":     "https://aistudio.google.com/apikey",
 		"openai":     "https://platform.openai.com/api-keys",
 		"openrouter": "https://openrouter.ai/keys",
 	}[cfg.Provider]
@@ -189,8 +198,6 @@ func setupKey(in *bufio.Reader, cfg *config.Config, validate validateSession) er
 		return nil
 	}
 	switch cfg.Provider {
-	case "gemini":
-		cfg.GeminiAPIKey = key
 	case "openai":
 		cfg.OpenAIAPIKey = key
 	case "openrouter":
@@ -211,7 +218,7 @@ func checkKey(cfg config.Config, key string, validate validateSession) error {
 	var err error
 	if cfg.Direct() {
 		err = validate(ctx, cfg.Provider, stream.SessionConfig{
-			APIKey: key, Model: cfg.ProviderModel(), VoiceReply: cfg.Provider == "gemini" && cfg.VoiceReply,
+			APIKey: key, Model: cfg.ProviderModel(),
 			SystemPrompt: stream.SystemPrompt("", ""), Tools: stream.DesktopTools(cfg.Provider),
 		})
 	} else {

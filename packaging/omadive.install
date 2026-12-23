@@ -15,8 +15,8 @@ post_install() {
     omadive setup    # provider, API key, optional speech models and bar plugin
     omadive start
 
-    Omadive listens continuously by default. OpenAI and Gemini receive
-    microphone audio and screen updates while listening. Use Super+Ctrl+Escape
+    Omadive listens continuously by default. OpenAI receives
+    microphone audio while listening and screenshots with requests. Use Super+Ctrl+Escape
     or omadive stop to pause and omadive live on to resume.
     Omadive does not start at login unless you run:
       systemctl --user enable omadive.service
@@ -28,7 +28,7 @@ EOF
 post_upgrade() {
   udevadm control --reload 2>/dev/null || true
   _trigger_pointers
-  echo "==> Omadive now listens continuously by default. OpenAI and Gemini receive mic audio and screen updates while listening."
+  echo "==> Omadive now listens continuously by default. OpenAI receives mic audio while listening and screenshots with requests."
   echo "==> Use omadive stop to pause or set always_live = false (always_on = false for OpenRouter) to start paused."
   echo "==> Restart Omadive to use the new version: omadive quit && omadive start"
 }

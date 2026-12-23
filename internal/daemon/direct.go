@@ -15,7 +15,6 @@ import (
 	"github.com/ribeck18/omadive/internal/ipc"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
-	"github.com/ribeck18/omadive/internal/voice"
 )
 
 // directController serializes listening, typed requests and mic handoff. The owner
@@ -391,7 +390,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	cfg := &r.d.cfg
 	s, err := r.provider.Connect(ctx, stream.SessionConfig{
 		APIKey: r.key, Model: r.model, SystemPrompt: prompt, Tools: stream.DesktopTools(cfg.Provider),
-		VoiceReply: cfg.Provider == "gemini" && cfg.VoiceReply, ResumeHandle: *resume,
+		ResumeHandle:      *resume,
 		LiveTranscription: cfg.Provider == "openai" && r.continuous,
 		OpenAIFastMode:    cfg.Provider == "openai" && cfg.OpenAIFastMode,
 	})
@@ -436,11 +435,6 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		})
 	}
 	defer disarm()
-	var player *voice.Playback
-	if cfg.Provider == "gemini" && cfg.VoiceReply {
-		player = voice.NewPlayback(r.ctx)
-		defer player.Close()
-	}
 	var transcript, captionID string
 	loop := &r.loop
 	if *resume == "" {
@@ -472,18 +466,11 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		case stream.EventGoAway, stream.EventResume:
 			*resume = e.ResumeHandle
 			rotated = e.Kind == stream.EventGoAway
-		case stream.EventAudioOut:
-			if player != nil {
-				player.WritePCM(e.Audio)
-			}
 		case stream.EventSpeechStart, stream.EventToolCancel:
 			if len(e.IDs) > 0 {
 				return
 			}
 			disarm()
-			if player != nil {
-				player.Interrupt()
-			}
 			r.d.settleDrive()
 			r.d.setState("idle", nil)
 			transcript = ""
@@ -574,14 +561,6 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	}
 	err = loop.Run(ctx)
 	if completed.Load() {
-		if player == nil {
-			return false, nil
-		}
-		drain, stop := context.WithTimeout(r.ctx, 12*time.Second)
-		defer stop()
-		if err := player.Drain(drain); err != nil && r.ctx.Err() == nil {
-			log.Printf("playback: %v", err)
-		}
 		return false, nil
 	}
 	return rotated, err

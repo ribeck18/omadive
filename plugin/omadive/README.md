@@ -25,8 +25,8 @@ When the plugin is linked to a checkout, **Start** uses the newer executable
 from `bin/omadive` or `omadive` in that checkout. Packaged plugins and
 checkouts without a build use `omadive` from the shell's PATH.
 
-Continuous listening shares microphone audio with Gemini or OpenAI. Gemini
-receives screen changes. OpenAI receives screenshots with action requests. A dot marks a connected provider session,
+Continuous listening shares microphone audio with OpenAI, which also
+receives screenshots with action requests. A dot marks a connected provider session,
 including a typed request while listening is paused. The tooltip and popup
 show its recent frame rate. A still screen can drop to 0 FPS while the
 session is connected. If a command fails, the popup shows the daemon's
@@ -134,7 +134,7 @@ behind until the next `omadive plugin install`.
 python3 tools/test-stream.py                  # offscreen live controls and status checks
 python3 tools/fake-daemon.py                 # prints OMADIVE_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
-python3 tools/fake-daemon.py --provider gemini --no-loop  # test Listen continuously and Stop
+python3 tools/fake-daemon.py --provider openai --no-loop  # test Listen continuously and Stop
 python3 tools/fake-daemon.py --hearing --character raindrop --palette ember --pill-position top-left
 python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout
 omarchy plugin validate .

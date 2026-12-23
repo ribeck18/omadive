@@ -57,13 +57,12 @@ func isolateCLI(t *testing.T) {
 
 func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 	isolateCLI(t)
-	for _, name := range []string{"gemini", "openai"} {
+	for _, name := range []string{"openai"} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Default()
 			cfg.Provider = "openrouter"
 			cfg.APIKey = "old-router-key"
 			cfg.STTProvider = "deepgram"
-			cfg.VoiceReply = true
 			in := bufio.NewReader(strings.NewReader(name + "\nnew-key\n"))
 			checked := false
 			err := setupProvider(in, &cfg, func(ctx context.Context, provider string, sc stream.SessionConfig) error {
@@ -71,7 +70,7 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Error("unbounded handshake")
 				}
-				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || sc.VoiceReply != (name == "gemini") || len(sc.Tools) == 0 || sc.SystemPrompt == "" {
+				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || sc.VoiceReply || len(sc.Tools) == 0 || sc.SystemPrompt == "" {
 					t.Error("unexpected direct session parameters")
 				}
 				return nil
@@ -153,12 +152,39 @@ func TestProviderSwitchKeepsListeningSettings(t *testing.T) {
 	if err != nil || !before.AlwaysLive {
 		t.Fatalf("same provider lost listening setting: %v", err)
 	}
-	if err := provider([]string{"Gemini"}); err != nil {
+	if err := provider([]string{"gemini"}); err == nil {
+		t.Fatal("Gemini is still selectable")
+	}
+	if err := provider([]string{"OpenRouter"}); err != nil {
 		t.Fatal(err)
 	}
 	after, err := config.Load()
-	if err != nil || after.Provider != "gemini" || !after.AlwaysLive || after.Palette != "ember" {
+	if err != nil || after.Provider != "openrouter" || !after.AlwaysLive || after.Palette != "ember" {
 		t.Fatalf("unexpected provider change: %v", err)
+	}
+}
+
+func TestGeminiConfigCanSwitch(t *testing.T) {
+	isolateCLI(t)
+	if err := config.Save(config.Default()); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(config.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(string(b), `provider = "openai"`, `provider = "gemini"`, 1)
+	if err := os.WriteFile(config.Path(), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider(nil); !errors.Is(err, config.ErrGemini) {
+		t.Fatalf("expected the Gemini notice, got %v", err)
+	}
+	if err := provider([]string{"openai"}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := config.Load(); err != nil || cfg.Provider != "openai" {
+		t.Fatalf("could not leave Gemini: %v", err)
 	}
 }
 
@@ -171,7 +197,7 @@ func TestListeningHint(t *testing.T) {
 			t.Fatalf("missing listening notice for %s: %s", provider, mode)
 		}
 		if c.Direct() {
-			if !strings.Contains(mode, "microphone audio and screen") {
+			if !strings.Contains(mode, "microphone audio") {
 				t.Fatal(mode)
 			}
 			c.AlwaysLive = false

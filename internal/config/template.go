@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,19 +39,16 @@ type setting struct {
 // settings lists every config key in file order. TestSettingsCoverConfig
 // keeps it in step with the Config struct.
 var settings = []setting{
-	{"provider", "Agent", `"gemini" or "openai" for direct audio and screen streaming, "openrouter" for separate speech recognition and screenshot turns.`},
+	{"provider", "Agent", `"openai" for direct audio and screen streaming, "openrouter" for separate speech recognition and screenshot turns.`},
 	{"max_steps", "Agent", "Maximum actions per direct request or turns per OpenRouter request. 0 allows unlimited steps."},
-	{"gemini_api_key", "Direct streaming", "Prefer GEMINI_API_KEY or the keyring via omadive setup."},
 	{"openai_api_key", "Direct streaming", "Prefer OPENAI_API_KEY or the keyring via omadive setup."},
-	{"gemini_model", "Direct streaming", "Gemini Live model ID."},
 	{"openai_model", "Direct streaming", "OpenAI Responses model for desktop actions. Audio goes to transcription only."},
 	{"openai_fast_mode", "Direct streaming", "Set true to request OpenAI Fast processing for desktop decisions at higher rates.\nFalse keeps the OpenAI project's default tier."},
-	{"always_live", "Direct streaming", "Start listening at startup. Gemini streams screen changes. OpenAI sends the latest frame with decisions.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
-	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30). Gemini Live caps video at 1 FPS."},
+	{"always_live", "Direct streaming", "Start listening at startup. OpenAI receives microphone audio while listening and the latest frame with decisions.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
+	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30)."},
 	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},
 	{"fast_cursor", "Direct streaming", "Move the real pointer in one step while the companion glides to it. Named clicks wait for it to arrive."},
 	{"desktop_context", "Direct streaming", "Optional preferences sent to the model, such as your usual webmail service or editor. Omit credentials."},
-	{"voice_reply", "Direct streaming", "Gemini only. Play spoken responses instead of showing just the transcript."},
 
 	{"api_key", "OpenRouter", "OpenRouter API key. Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
 	{"base_url", "OpenRouter", "API endpoint."},
@@ -178,6 +176,9 @@ func Update(c Config) error {
 	}
 	text := string(b)
 	old, err := decode(text)
+	if errors.Is(err, ErrGemini) {
+		err = nil // being replaced below
+	}
 	if err != nil || reflect.DeepEqual(old, c) {
 		return err
 	}
@@ -258,7 +259,7 @@ func Sync() (string, error) {
 	}
 	text := string(b)
 	c, err := decode(text)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrGemini) {
 		return "", fmt.Errorf("%s: %w", p, err)
 	}
 	if strings.HasPrefix(text, legacyHeader) {

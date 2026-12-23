@@ -82,13 +82,12 @@ BarWidget {
   // Never put arbitrary IPC strings in the shared tooltip.
   readonly property string providerName: {
     switch (omadive.provider) {
-    case "gemini": return "Gemini"
     case "openai": return "OpenAI"
     case "openrouter": return "OpenRouter"
     default: return ""
     }
   }
-  readonly property bool direct: omadive.provider === "gemini" || omadive.provider === "openai"
+  readonly property bool direct: omadive.provider === "openai"
   readonly property string streamLabel: {
     if (!direct) return providerName
     if (omadive.streamConnected)

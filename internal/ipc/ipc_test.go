@@ -12,7 +12,7 @@ import (
 func TestStreamStatusWireFormat(t *testing.T) {
 	for _, s := range []Status{
 		{Provider: "openai", AlwaysLive: true, StreamConnected: true, StreamFPS: 4.5},
-		{Provider: "gemini", StreamConnected: true},
+		{Provider: "openai", StreamConnected: true},
 		{Provider: "openrouter"},
 	} {
 		data, err := json.Marshal(s)
