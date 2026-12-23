@@ -10,6 +10,11 @@ import (
 // Locate connected runs of high-contrast edges. Close small horizontal gaps
 // between letters and neighboring words but leave surrounding borders alone.
 func candidates(img *image.Gray, n int) []image.Rectangle {
+	return labelSized(textLines(img, 1536), n)
+}
+
+// textLines returns nothing if there are more than limit separate shapes.
+func textLines(img *image.Gray, limit int) []image.Rectangle {
 	w, h := img.Rect.Dx(), img.Rect.Dy()
 	mask := make([]byte, w*h)
 	for y := 1; y < h-1; y++ {
@@ -64,15 +69,15 @@ func candidates(img *image.Gray, n int) []image.Rectangle {
 			continue
 		}
 		boxes = append(boxes, b)
-		if len(boxes) > 1536 {
+		if len(boxes) > limit {
 			// Never silently truncate the search and miss duplicate labels.
 			return nil
 		}
 	}
-	return joinWords(boxes, n)
+	return joinWords(boxes)
 }
 
-func joinWords(boxes []image.Rectangle, n int) []image.Rectangle {
+func joinWords(boxes []image.Rectangle) []image.Rectangle {
 	// At larger font sizes a space can exceed the fixed six-pixel gap
 	// above. Join words on the same baseline before filtering by length,
 	// so "Send later" cannot turn into an isolated "Send".
@@ -91,6 +96,10 @@ next:
 		}
 		rows = append(rows, b)
 	}
+	return rows
+}
+
+func labelSized(rows []image.Rectangle, n int) []image.Rectangle {
 	out := rows[:0]
 	for _, b := range rows {
 		// Allow narrow glyphs and up to one extra character of padding.

@@ -26,7 +26,7 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 // arguments of each tool to its own strict decoder.
 func takeLast(name string, args json.RawMessage) (json.RawMessage, bool, error) {
 	switch name {
-	case "shell", "reply", "done":
+	case "shell", "wait", "reply", "done":
 		return args, false, nil
 	}
 	var fields map[string]json.RawMessage
@@ -69,6 +69,9 @@ func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 			Label, Target *string
 			Button        string
 			Count         *int
+			ThenWait      string   `json:"then_wait"`
+			WaitText      string   `json:"wait_text"`
+			MaxSeconds    *float64 `json:"max_seconds"`
 		}
 		if err := decode(&p); err != nil {
 			return Action{}, err
@@ -116,6 +119,27 @@ func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 			}
 			a.Count = *p.Count
 		}
+		// A time limit alone still asks for a wait.
+		if p.ThenWait != "" || p.WaitText != "" || p.MaxSeconds != nil {
+			w, err := parseWait(name, p.ThenWait, p.WaitText, p.MaxSeconds)
+			if err != nil {
+				return Action{}, err
+			}
+			a.wait = w
+		}
+	case "wait":
+		var p struct {
+			Mode, Text string
+			MaxSeconds *float64 `json:"max_seconds"`
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		w, err := parseWait(name, p.Mode, p.Text, p.MaxSeconds)
+		if err != nil {
+			return Action{}, err
+		}
+		a.wait = w
 	case "drag":
 		var p struct{ X1, Y1, X2, Y2 *float64 }
 		if err := decode(&p); err != nil {

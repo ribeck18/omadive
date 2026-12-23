@@ -339,6 +339,7 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 		if err := current(); err != nil {
 			return err
 		}
+		j.pressed = time.Now()
 		j.pressPossible = true
 		return nil
 	}

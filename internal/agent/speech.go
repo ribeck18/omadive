@@ -31,6 +31,7 @@ type desktopRequest struct {
 	handoffPending     atomic.Bool
 	moreSpeech         atomic.Bool   // extra words arrived since the active decision
 	invalidLive        atomic.Uint64 // superseded through this revision
+	heard              atomic.Uint64 // counts anything new the user said
 	speechEnded        atomic.Int64  // Unix nanoseconds, zero while speaking
 	changedSinceSpeech bool
 	part               atomic.Uint64 // speech items so far, counting on after a pause
@@ -111,6 +112,7 @@ func (t *speechTurn) corrected(text string) bool {
 func (r *streamRun) resumeSpeech(e stream.Event) {
 	d := r.request
 	d.part.Add(1)
+	d.heard.Add(1)
 	d.handoffPending.Store(false)
 	d.speechEnded.Store(0)
 	r.steps = 0

@@ -99,6 +99,19 @@ Scrolling aims at the middle of the active window unless the model picks another
 
 With OpenRouter, the model clicks positions it reads from the screenshot, without these checks.
 
+### How waiting works
+
+With OpenAI, Omadive watches the screen instead of sleeping for a fixed time, so it goes on as soon as a page is ready. The model picks what to wait for and a limit of up to 5 seconds. After that it looks at the screen and can wait again:
+
+| Mode | Ends when |
+|---|---|
+| `settled` | The screen changed, then stayed still for about 0.4 seconds |
+| `change` | Anything visible changes, such as the next move in a game |
+| `text` | Certain words can be read on screen, using text recognition on your computer |
+| `time` | The time is up, for requests like “wait ten seconds, then click” |
+
+A click can carry its own wait, so clicking and waiting take one decision. Saying something new ends any wait. A video or looping animation keeps `settled` going until its limit, and a very small change can go unnoticed.
+
 For the most precise browser control, run Chromium with a dedicated profile and `--remote-debugging-port=9222`. Omadive works without it. With OpenAI or Gemini, the model is only offered the tools for reading and controlling a page through DevTools while that port is open. OpenAI sessions notice within a few seconds when it opens or closes, Gemini sessions when they connect.
 
 ## What leaves your computer
@@ -186,6 +199,7 @@ These are the fields worth knowing.
 | `speech-to-action` and `during-speech` | Time from speech detection to starting an action and whether execution began before the speech-end event. |
 | `after-speech` | Time from the speech-end event to starting an action. |
 | `method` | For clicks: DevTools (`cdp`), accessibility (`atspi`), text recognition (`ocr`), the model's estimate for an unreadable label (`point`, or `point-check` with a close-up) or an unlabeled control (`icon`). For scrolling: whether the screen `moved` or stayed `unmoved`. |
+| `wait`, `max`, `waited`, `ended` | For a wait, or a click with one: the mode, its limit, how long it took and how it ended. `settled`, `changed`, `found` and `elapsed` (a set time passed) are what was asked for. Otherwise the screen stayed `unchanged` or kept `moving`, the words were `missing`, text recognition was `unavailable`, or it was cut short by `speech` or `cancelled`. `exec` includes this time. `tool="shell"` with `op=wait` is a plain `sleep` that Omadive replaced. |
 | `failure` | A failure category such as `target-not-found`, `browser-focus` or `dependency-failed`. |
 | `duplicate=true` | Omadive recognized an earlier action and skipped repeating it. |
 

@@ -502,6 +502,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	if loop.GroundClicks && r.d.hypr != nil {
 		loop.FocusedWindow = r.d.hypr.ActiveWindow
 		loop.CaptureLabel = r.captureLabel
+		loop.OwnAreas = r.d.companionOn
 		loop.IgnoreTarget = func(shot *screen.Shot, x, y float64) bool {
 			for _, box := range r.d.companionOn(shot.Monitor) {
 				if image.Pt(int(x), int(y)).In(box) {
@@ -613,9 +614,9 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 				speech += fmt.Sprintf(" after-speech=%s", t.AfterSpeech.Round(time.Millisecond))
 			}
 		}
-		log.Printf("stream %s tool=%q op=%s args=%q capture-to-send=%s frame-to-call=%s exec=%s success=%t early=%t method=%s failure=%s duplicate=%t%s",
+		log.Printf("stream %s tool=%q op=%s args=%q capture-to-send=%s frame-to-call=%s exec=%s success=%t early=%t method=%s failure=%s duplicate=%t%s%s",
 			cfg.Provider, t.Name, t.Operation, t.Arguments, capture.Round(time.Millisecond), inference.Round(time.Millisecond),
-			t.Executed.Sub(t.Received).Round(time.Microsecond), t.Err == nil, t.Early, t.Targeting, t.Failure, t.Replayed, speech)
+			t.Executed.Sub(t.Received).Round(time.Microsecond), t.Err == nil, t.Early, t.Targeting, t.Failure, t.Replayed, speech, waitFields(t.Wait))
 	}
 	err = loop.Run(ctx)
 	heard()

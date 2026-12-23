@@ -82,7 +82,7 @@ func locate(ctx context.Context, shot *screen.Shot, label string, whole, area im
 		return 0, 0, ErrNotFound
 	}
 	boxes, duplicates := distinct(gray, boxes)
-	rows, err := recognize(ctx, gray, boxes)
+	rows, err := recognize(ctx, gray, boxes, 32)
 	if err != nil {
 		return 0, 0, err
 	}

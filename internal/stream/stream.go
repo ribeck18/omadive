@@ -67,6 +67,7 @@ type Event struct {
 	Words        string          // speech events: the whole request so far, across pauses
 	Asked        string          // wording this call answers, for decisions outside live speech
 	Stale        bool            // newer words arrived, so this call cannot end the request
+	Frame        []byte          // the image the model saw when it decided on this call, if known
 	IDs          []string        // cancelled calls, empty cancels all pending calls
 	Text         string          // transcript or reply text delta
 	Final        bool            // Text contains the complete transcript

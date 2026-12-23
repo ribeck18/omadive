@@ -137,3 +137,13 @@ func TestGeminiTranscriptPiecesAreLoggedOnce(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestWaitFields(t *testing.T) {
+	if waitFields(nil) != "" {
+		t.Fatal("logged a wait that never happened")
+	}
+	got := waitFields(&agent.WaitTiming{Mode: "settled", Max: 5 * time.Second, Took: 1834567 * time.Microsecond, Ended: "settled"})
+	if want := " wait=settled max=5s waited=1.835s ended=settled"; got != want {
+		t.Fatal(got)
+	}
+}

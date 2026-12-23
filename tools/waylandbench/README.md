@@ -49,6 +49,14 @@ All four speech cases require exactly one trusted click and a visible result bef
 
 The typed case supplies a labeled tool call. Two adversarial cases require an error with zero clicks. One shows two identical Compose controls and the other covers Compose with a Delete button after capture. These tests measure local execution and exclude speech recognition, cloud inference and Gmail network latency.
 
+## Waiting
+
+`TestWaylandWait` needs the same programs as the inbox test. It clicks a button on a [page](testdata/loading.html) that loads in visible steps for 1.5 seconds. A `settled` and a `text` wait must not end before the page is ready, and must end within 0.9 and 1.8 seconds after it. It also checks that a blinking text cursor doesn't count as a change, and that a plain `sleep` command on a page that keeps moving stops at its own limit.
+
+```sh
+OMADIVE_WAYLAND_BENCH=1s go test -v -count=1 -run '^TestWaylandWait$' ./tools/waylandbench
+```
+
 ## Optional live OpenAI inbox trial
 
 `TestOpenAIInbox` is a **billable** test. It skips unless `OMADIVE_OPENAI_INBOX` explicitly selects one mode. It uses the configured OpenAI key and Responses model, a fresh private display and the synthetic inbox above. Voice modes need FFmpeg to decode the [Gmail recording](testdata/command.opus) or the [new browser recording](testdata/browser.opus). Both use AI-generated speech with OpenAI's Marin voice. The normal offline benchmark flag alone never enables this test.

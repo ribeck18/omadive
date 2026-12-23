@@ -94,6 +94,7 @@ type Action struct {
 	browserWindow  *hypr.Window       // previously confirmed browser for this request
 	typing         *stream.TextStream // text of a type call the model is still writing
 	last           bool               // the model expects this to finish the request
+	wait           *screenWait        // what to wait for, after the action if it is a click
 	privateBrowser bool               // explicitly requested through Omarchy's --private flag
 	Button         input.Button       `json:"-"`
 	Count          int                `json:"-"`
@@ -128,6 +129,11 @@ func (a Action) Summary() string {
 		}
 		return "scroll " + a.Direction
 	case "wait":
+		if w := a.wait; w != nil {
+			// The words themselves could be read back off the screen.
+			return "wait for " + map[string]string{"settled": "the screen to settle", "change": "a change", "text": "text"}[w.mode] +
+				map[bool]string{true: seconds(w.max)}[w.mode == "time"]
+		}
 		return fmt.Sprintf("wait %d ms", a.Ms)
 	case "browser_click", "browser_type":
 		if a.Element != nil {

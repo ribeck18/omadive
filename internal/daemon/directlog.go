@@ -78,6 +78,13 @@ func lastWords(s string) string {
 	return s
 }
 
+func waitFields(w *agent.WaitTiming) string {
+	if w == nil {
+		return ""
+	}
+	return fmt.Sprintf(" wait=%s max=%s waited=%s ended=%s", w.Mode, w.Max, w.Took.Round(time.Millisecond), w.Ended)
+}
+
 func logHeard(provider string) func(stream.Heard) {
 	return func(h stream.Heard) { log.Print(heardLine(provider, h)) }
 }

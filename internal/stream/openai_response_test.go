@@ -355,3 +355,27 @@ func TestOpenAIValidationSendsOnlySyntheticText(t *testing.T) {
 	r.respond <- emptyResponse
 	p.must(<-done)
 }
+
+// The screen can change while the model decides. A wait has to compare with
+// the image the model was given.
+func TestCallsCarryTheImageTheyWereDecidedOn(t *testing.T) {
+	p := newOpenAIPeer(t, SessionConfig{Tools: DesktopTools("openai", true)})
+	p.must(p.SendFrame(p.ctx, []byte("loading")))
+	p.must(p.SendText(p.ctx, "open the report"))
+	r := p.next()
+	p.must(p.SendFrame(p.ctx, []byte("loaded")))
+	r.respond <- completedCall("w", "wait", `{"mode":"settled","max_seconds":5}`)
+	if e := p.event(EventToolCall); string(e.Frame) != "loading" {
+		t.Fatalf("%q", e.Frame)
+	}
+	p.event(EventTurnEnd)
+	p.must(p.SendToolResult(p.ctx, "w", "wait", "The screen settled after 0 s.", false))
+	r = p.next()
+	if !strings.Contains(r.body, imageURL([]byte("loaded"))) {
+		t.Fatal(r.body)
+	}
+	r.respond <- completedCall("d", "done", `{}`)
+	if e := p.event(EventToolCall); string(e.Frame) != "loaded" {
+		t.Fatalf("%q", e.Frame)
+	}
+}

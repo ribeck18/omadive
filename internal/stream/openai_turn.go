@@ -44,6 +44,7 @@ type desktopTurn struct {
 
 	inflight     context.CancelCauseFunc
 	asked        string // wording of the active or last decision
+	saw          []byte // image that decision was based on
 	active       *turnSink
 	revision     uint64
 	pending      map[string]bool
@@ -534,12 +535,12 @@ func (s *openAISession) start(t *desktopTurn, revision uint64) error {
 	t.sent, t.open, t.broken, t.stale = nil, "", false, false
 	t.asked, t.finished, t.due, t.settled = t.instruction, false, false, ""
 	k := &turnSink{s: s, t: t, ctx: ctx, revision: revision, asked: t.instruction}
-	d.sink, t.active = k, k
-	d.applied = func(words string) {
+	d.sink, t.active, t.saw = k, k, d.jpeg
+	d.applied = func(words string, jpeg []byte) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if ctx.Err() == nil && s.turn == t {
-			t.asked, k.asked = words, words
+			t.asked, k.asked, t.saw = words, words, jpeg
 		}
 	}
 	if revision != 0 {
@@ -687,7 +688,7 @@ func (k *turnSink) begin(e Event) bool {
 }
 
 func (s *openAISession) postCall(t *desktopTurn, revision uint64, e Event) {
-	e.Live, e.Stale = revision, t.stale
+	e.Live, e.Stale, e.Frame = revision, t.stale, t.saw
 	if revision == 0 {
 		e.Asked = t.asked
 	} else if t.asked != t.instruction && !t.committed {
@@ -843,7 +844,7 @@ func (s *openAISession) deliver(t *desktopTurn, revision uint64, out responseOut
 				continue
 			}
 			call.MoreInBatch = i < len(out.calls)-1
-			call.Asked, call.Stale = t.asked, t.stale
+			call.Asked, call.Stale, call.Frame = t.asked, t.stale, t.saw
 			if revision != 0 {
 				call.Asked = ""
 			}

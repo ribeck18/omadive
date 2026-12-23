@@ -122,3 +122,26 @@ func TestToolsWithoutDevTools(t *testing.T) {
 		t.Error("DevTools guidance missing")
 	}
 }
+
+func TestWaitIsOnlyOfferedToOpenAI(t *testing.T) {
+	for _, p := range []string{"openai", "gemini"} {
+		set := map[string]map[string]any{}
+		for _, d := range DesktopTools(p, true) {
+			set[d.Name] = d.Parameters["properties"].(map[string]any)
+		}
+		wait := set["wait"]
+		if (wait != nil) != (p == "openai") || wait["last"] != nil {
+			t.Fatal(p, wait)
+		}
+		for _, name := range []string{"click", "click_icon"} {
+			for _, field := range []string{"then_wait", "wait_text", "max_seconds"} {
+				if (set[name][field] != nil) != (p == "openai") {
+					t.Error(p, name, field)
+				}
+			}
+		}
+	}
+	if s := DesktopPrompt("", "", "", false); !strings.Contains(s, "then_wait") || !strings.Contains(s, "never sleep in the shell") {
+		t.Error("no guidance on waiting")
+	}
+}

@@ -92,7 +92,8 @@ them to resolve references, never to resume them unasked.
    New speech or cancellation can interrupt pending work and playback.
 
 The shared tools cover `click`, `drag`, `scroll`, `type`, `key`, `launch`,
-`open_url`, `omarchy`, `shell`, `browser`, `reply` and `done`. The prompt
+`open_url`, `omarchy`, `shell`, `browser`, `reply` and `done`. OpenAI also
+gets `click_icon` and [`wait`](#waiting-for-the-screen). The prompt
 includes the user's live shortcut cheat sheet, allowed Omarchy routes and
 optional `desktop_context` preferences. Configuration reload refreshes them
 on an active connection. The catalog filters the `omarchy` tool. Shell
@@ -170,8 +171,8 @@ The driver waits for the final transcript and all dispatched tool results
 before asking Terra to finish the task. Terra can mark an action as the `last`
 one. If it succeeds, the request ends without another decision. During speech
 this only applies if the final words match the ones the action was chosen for.
-A click at an unchecked estimate or a scroll that moved nothing always goes
-back to Terra. The executor checks
+A click at an unchecked estimate, a scroll that moved nothing or a click whose
+wait came to nothing always goes back to Terra. The executor checks
 for repeated actions at this transition. A new request cancels the previous
 inference and invalidates its queued events. Only a typed request or speech
 after a finished one counts as new. An ordered typed-request
@@ -229,6 +230,45 @@ screen and choose a different tab, target or action.
 
 [Scrolling](../internal/agent/scroll.go) without a position aims at the middle
 of the focused window. The result tells the model when nothing moved.
+
+### Waiting for the screen
+
+OpenAI gets a [`wait` tool](../internal/agent/wait.go), and `click` and
+`click_icon` accept the same wait through `then_wait`, `wait_text` and
+`max_seconds`. A shell command that is only `sleep N` runs as a `settled` wait
+of at most N seconds. No wait lasts longer than 5 seconds (`stream.MaxWait`),
+whatever the model asks for. It then gets a new screen and can wait again.
+
+The wait compares capture thumbnails every 25 ms. The starting point matters,
+because a decision takes over a second and the page can finish loading
+meanwhile:
+
+- A wait on its own compares with the image that decision was based on. The
+  provider attaches it to each call.
+- After an action in the same response, or as part of a click, it compares with
+  the screen just before that action. Frames from before the press don't count.
+
+The companion, the area around the pointer and the outermost ring of cells, where
+the glow is, are ignored. Fewer than four changed cells count as nothing, so
+a blinking text cursor doesn't keep a page from settling. A frame rate below about
+four per second lengthens the 0.4 seconds of stillness, since a change could
+otherwise fall between two frames.
+
+`text` reads the whole monitor at high resolution. Lines it has already read are
+skipped, so only the first look at a full page is slow. It looks again when the
+screen changes and at least about once a second, which also catches changes too
+small for the thumbnail. After an action, the first look waits for the screen to
+react, for up to 0.4 seconds, so words left on the old page don't count. A page
+that stays up longer than that can still match, so the prompt asks for words that
+only appear once the new one is ready.
+
+New words, resumed speech or a correction end a wait within one 25 ms step, even
+during text recognition. A wait never reports an error, since the click before
+it has already happened. Later calls in the same response are skipped if speech
+ended the wait, or if `change` or `text` never came true. After `settled` runs
+out they still go ahead, as they would after a sleep. A click marked `last`
+only ends the request if its wait got what it asked for. No next step is planned
+while a wait is running.
 
 The [direct timing log](../README.md#diagnosing-a-task) records the action, sanitized argument information,
 targeting method, timing, duplicate suppression and failure category.

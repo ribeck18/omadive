@@ -188,7 +188,7 @@ type decision struct {
 	focus, window string
 	jpeg          []byte
 	memory        uint64
-	applied       func(words string) // the server restarted with newer words
+	applied       func(words string, jpeg []byte) // the server restarted with newer input
 	prefill       bool
 	final         bool
 	sink          callSink // nil waits for the complete response
@@ -218,6 +218,7 @@ func (s *openAISession) infer(ctx context.Context, t *desktopTurn, revision uint
 			sink := d.sink
 			d = s.decision(t, revision, u.Text, u.Focus, u.JPEG)
 			d.sink = sink
+			t.saw = d.jpeg
 			applied = u.Text
 		}
 		s.mu.Unlock()
@@ -384,7 +385,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				id, accepted, sent, d.updates = "", false, false, nil
 				depth++
 				if d.applied != nil {
-					d.applied(submitted.Text)
+					d.applied(submitted.Text, submitted.JPEG)
 				}
 			case "response.completed":
 				if e.Response.ID == "" || id != "" && id != e.Response.ID {
@@ -429,7 +430,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				id, finished, accepted, sent, d.updates = "", false, false, false, nil
 				depth++
 				if d.applied != nil {
-					d.applied(submitted.Text)
+					d.applied(submitted.Text, submitted.JPEG)
 				}
 			}
 		}

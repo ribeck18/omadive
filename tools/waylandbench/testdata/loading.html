@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Report</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; background: #f8fcff; color: #0f2040 }
+  button { margin: 40px; padding: 10px 18px; border: 0; border-radius: 8px; background: #c2e7ff; font: inherit }
+  button:hover { background: #a8d8f8 }
+  #page { margin: 0 40px }
+  .bar { height: 24px; margin: 12px 0; background: #cbd5e1 }
+</style>
+<button id="load">Load report</button><input id="caret">
+<div id="page"></div>
+<script>
+  // The page loads in visible steps and is ready 1.5 seconds after a click.
+  let readyAt = 0
+  const page = document.getElementById('page')
+  document.getElementById('load').addEventListener('click', e => {
+    if (!e.isTrusted) return
+    readyAt = 0
+    page.innerHTML = ''
+    const bars = setInterval(() => { page.innerHTML += '<div class="bar"></div>' }, 250)
+    setTimeout(() => {
+      clearInterval(bars)
+      page.innerHTML = '<h2>Quarterly report</h2><p>Showing 240 results for this year</p>'
+      requestAnimationFrame(() => { readyAt = Date.now() })
+    }, 1500)
+  })
+</script>

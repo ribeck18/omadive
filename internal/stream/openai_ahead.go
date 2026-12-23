@@ -70,8 +70,8 @@ func (s *openAISession) UpdateLive(ctx context.Context, req LiveRequest) {
 		return
 	}
 	switch t.actions[len(t.actions)-1].Name {
-	case "done", "reply":
-		return
+	case "done", "reply", "wait":
+		return // nothing useful can be predicted from a screen still to come
 	}
 	if t.ahead != nil {
 		if !t.ahead.started {

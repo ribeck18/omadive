@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"slices"
 	"strings"
@@ -46,6 +47,7 @@ type StreamTiming struct {
 	AfterSpeech                   time.Duration // from the speech-end event, zero during speech
 	FrameStarted, FrameSent       time.Time
 	Received, Executed            time.Time
+	Wait                          *WaitTiming // the wait itself, or the one after a click
 	Err                           error
 }
 
@@ -67,6 +69,7 @@ type StreamSession struct {
 	CaptureLabel  func(context.Context, hypr.Monitor) (*screen.Shot, error)
 	FocusedWindow func() (*hypr.Window, error)
 	IgnoreTarget  func(*screen.Shot, float64, float64) bool
+	OwnAreas      func(hypr.Monitor) []image.Rectangle // where Omadive draws itself
 	OnStream      func(stream.Event)
 	OnEvent       func(Event)
 	OnFrame       func(*screen.Shot)
@@ -76,6 +79,8 @@ type StreamSession struct {
 	recent      [256]string
 	next, steps int
 	seenVAD     bool
+
+	readText func(string) func(context.Context, *screen.Shot) (bool, error) // replaces text recognition in tests
 }
 
 type sentFrame struct {
@@ -88,6 +93,8 @@ type sentFrame struct {
 type streamBatch struct {
 	failed   bool
 	visualAt time.Time
+	before   view      // the screen just before the last visual action
+	acted    time.Time // when that action ran
 }
 
 type streamJob struct {
@@ -96,12 +103,16 @@ type streamJob struct {
 	early, replayed            bool
 	revision                   uint64
 	pressPossible              bool
+	pressed                    time.Time // when a located click went out, after its lookup
 	finalize, instruction      string
 	ctx                        context.Context
 	execution                  context.Context // can be cancelled independently of reporting
 	timing                     StreamTiming
 	action                     Action
 	shot                       *screen.Shot
+	saw                        *screen.Shot // what the model was looking at, without its image
+	heard                      uint64       // what the user had said when the call arrived
+	unheard                    bool         // and that already went beyond this decision
 	step                       int
 	result                     string
 	visualAt                   time.Time
@@ -115,6 +126,7 @@ type streamJob struct {
 type streamRun struct {
 	*StreamSession
 	last          atomic.Pointer[sentFrame]
+	shown         shownFrames
 	first         chan struct{}
 	resultWake    chan struct{} // new frame or speech while waiting for pixels
 	observed      chan struct{} // planner and result writer need independent wakeups
@@ -205,6 +217,7 @@ func (r *streamRun) frames(ctx context.Context) error {
 		if err := r.Session.SendFrame(ctx, shot.JPEG); err != nil {
 			return err
 		}
+		r.shown.add(shot)
 		r.last.Store(&sentFrame{shot, time.Now()})
 		if prev == nil {
 			close(r.first)
@@ -405,7 +418,11 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				if r.speech.corrected(words) {
 					r.invalidateSpeech()
 				}
+				before := r.speech.text
 				r.speech.partial(e.Text)
+				if !stream.SameWords(before, r.speech.text) {
+					r.request.heard.Add(1)
+				}
 				r.request.moreSpeech.Store(r.speech.dirty)
 				if r.speech.dirty && r.observed != nil {
 					r.wakeResponder()
@@ -454,6 +471,9 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 				}
 				if t := r.speech; e.Final && t != nil && (t.revision == 0 || t.called) && t.corrected(words) {
 					r.invalidateSpeech()
+				}
+				if t := r.speech; e.Final && t != nil && !stream.SameWords(t.sent, words) {
+					r.request.heard.Add(1) // the live words missed some of it
 				}
 				// OpenAI deltas such as "stop" may grow into "stop the music".
 				// Gemini can send untagged transcripts without a final event.
@@ -567,8 +587,13 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time, active bool) *streamJob {
 	j := &streamJob{request: r.request, early: e.Live != 0, stale: e.Stale, instruction: e.Asked, part: r.request.part.Load(),
 		timing: StreamTiming{ID: e.ID, Name: e.Name, Received: received, Early: e.Live != 0}}
+	j.heard = r.request.heard.Load()
+	j.unheard = e.Stale || r.speech != nil && r.speech.dirty && !stream.SameWords(r.speech.sent, r.speech.text)
 	if frame != nil {
-		j.shot = frame.shot
+		j.shot, j.saw = frame.shot, frame.shot
+		if s := r.shown.find(e.Frame); s != nil {
+			j.saw = s
+		}
 		j.timing.FrameStarted, j.timing.FrameSent = frame.shot.StartedAt, frame.at
 	}
 	if !active {
@@ -589,6 +614,9 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 		j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
 		j.complete = j.terminal
 		return j
+	}
+	if r.GroundClicks {
+		j.action, _ = sleepWait(j.action)
 	}
 	j.action.focusedOnly = r.GroundClicks || r.Hands.FocusedWindow != nil
 	switch {
@@ -626,6 +654,9 @@ func (j *streamJob) ends() bool {
 	switch j.timing.Targeting {
 	case "point", "unmoved":
 		return false // an unchecked estimate, or a scroll that did nothing
+	}
+	if w := j.timing.Wait; w != nil && !w.met() {
+		return false // the click didn't lead where the model expected
 	}
 	return !j.early || !literalAction(j.action)
 }
@@ -788,6 +819,9 @@ func (r *streamRun) perform(j *streamJob) {
 				a.browserWindow = origin
 			}
 		}
+		if r.GroundClicks && a.Op != "wait" {
+			j.batch.before, j.batch.acted = r.look(), time.Now()
+		}
 		// Focus and browser lookups can block while a correction arrives.
 		// Check the revision again at dispatch, after all preflight work.
 		switch {
@@ -808,6 +842,8 @@ func (r *streamRun) perform(j *streamJob) {
 			j.result, t.Err = r.groundedClick(j)
 		case a.Op == "scroll" && r.GroundClicks:
 			j.result, t.Err = r.checkedScroll(j, a)
+		case a.Op == "wait" && a.wait != nil:
+			j.result = r.hold(j, *a.wait)
 		default:
 			j.result, t.Err = r.Hands.Exec(j.ctx, a, j.shot)
 		}
@@ -819,7 +855,7 @@ func (r *streamRun) perform(j *streamJob) {
 			}
 			r.emit(ev)
 		}
-		j.visual = t.Err == nil && !j.replayed && a.Op != "browser_elements" && a.Op != "browser_eval"
+		j.visual = t.Err == nil && !j.replayed && a.Op != "browser_elements" && a.Op != "browser_eval" && a.Op != "wait"
 		if j.visual {
 			if !j.early {
 				j.request.changedSinceSpeech = true
@@ -834,6 +870,12 @@ func (r *streamRun) perform(j *streamJob) {
 			}
 			j.request.afterAction(j.ctx, r.Hands, a, origin)
 			j.batch.visualAt = started
+			if !j.pressed.IsZero() {
+				j.batch.acted = j.pressed // only later frames can show its effect
+			}
+			if a.Op == "click" && a.wait != nil {
+				j.result += ". " + r.hold(j, *a.wait)
+			}
 		}
 	}
 	if j.early && !j.complete {

@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"image"
 	"time"
 
 	"github.com/ribeck18/omadive/internal/screen"
@@ -42,25 +41,16 @@ const (
 // another position instead of assuming success. Reaching the end of a page
 // looks the same, so this is a result and not an error.
 func (r *streamRun) checkedScroll(j *streamJob, a Action) (string, error) {
-	before := r.Screen.Latest()
-	var ignore []image.Rectangle
-	around := func(x, y float64) {
-		p := image.Pt(int(x), int(y))
-		ignore = append(ignore, image.Rect(-48, -48, 48, 48).Add(p))
-	}
-	if r.Hands.Pointer != nil {
-		if x, y, err := r.Hands.Pointer.CursorPos(); err == nil {
-			around(x, y)
-		}
-	}
+	from := r.look()
+	before, ignore := from.shot, from.own
 	if x, y, ok := PointerTarget(a, j.shot); ok {
-		around(x, y)
+		ignore = append(ignore, around(x, y))
 	}
 	out, err := r.Hands.Exec(j.ctx, a, j.shot)
 	if err != nil || before == nil {
 		return out, err
 	}
-	for start := time.Now(); time.Since(start) < scrollWait && j.ctx.Err() == nil; sleepCtx(j.ctx, 25*time.Millisecond) {
+	for start := time.Now(); time.Since(start) < scrollWait && j.ctx.Err() == nil; sleepCtx(j.ctx, waitPoll) {
 		r.Screen.Kick()
 		now := r.Screen.Latest()
 		if now != nil && now != before && now.Monitor == before.Monitor && screen.ChangedCells(before, now, ignore...) >= scrollCells {
