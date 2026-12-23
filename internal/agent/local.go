@@ -2,8 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/ribeck18/omadive/internal/stream"
 )
 
 // Local fast paths: simple requests handled without a model call ($0, ~instant).
@@ -64,6 +67,57 @@ func MatchLocal(text string, apps []App) (LocalKind, Action) {
 		}
 	}
 	return LocalNone, Action{}
+}
+
+// LocalFastCommand turns exact local open matches ("open Spotify",
+// "go to github.com") into a final validated stream tool call event.
+func LocalFastCommand(text string, apps []App) (stream.Event, bool) {
+	kind, act := MatchLocal(text, apps)
+	if kind != LocalAction {
+		return stream.Event{}, false
+	}
+	var name string
+	var payload any
+	switch act.Op {
+	case "launch":
+		name = "launch"
+		payload = struct {
+			App  string `json:"app"`
+			Last bool   `json:"last"`
+		}{App: act.App, Last: true}
+	case "open_url":
+		name = "open_url"
+		payload = struct {
+			URL  string `json:"url"`
+			Last bool   `json:"last"`
+		}{URL: localURLWithOriginalCase(text, act.URL), Last: true}
+	default:
+		return stream.Event{}, false
+	}
+	args, err := json.Marshal(payload)
+	if err != nil {
+		return stream.Event{}, false
+	}
+	if _, err := ParseStreamTool(name, args); err != nil {
+		return stream.Event{}, false
+	}
+	return stream.Event{Kind: stream.EventToolCall, Name: name, Args: args}, true
+}
+
+// localURLWithOriginalCase lowercases only the matched host while keeping any
+// case-sensitive path, query, or fragment suffix intact.
+func localURLWithOriginalCase(text, matched string) string {
+	t := strings.Trim(strings.TrimSpace(text), " ,")
+	spoken := reSpoken.ReplaceAllString(t, ".")
+	m := reGoTo.FindStringSubmatch(spoken)
+	if m == nil {
+		return matched
+	}
+	raw := m[1]
+	if i := strings.IndexAny(raw, "/?#"); i >= 0 {
+		return strings.ToLower(raw[:i]) + raw[i:]
+	}
+	return strings.ToLower(raw)
 }
 
 // RunLocal executes a local action. It needs no screenshot.

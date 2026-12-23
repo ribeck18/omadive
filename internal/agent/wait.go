@@ -2,10 +2,11 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"image"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -82,6 +83,8 @@ func (w *WaitTiming) blocks() bool {
 	return false
 }
 
+const maxTimeWait = time.Hour
+
 func parseWait(tool, mode, text string, seconds *float64) (*screenWait, error) {
 	w := &screenWait{mode: mode, text: strings.TrimSpace(text), max: stream.MaxWait}
 	if w.mode == "" {
@@ -96,16 +99,37 @@ func parseWait(tool, mode, text string, seconds *float64) (*screenWait, error) {
 	if w.mode == "text" && (!validTarget(w.text) || !grounding.Readable(w.text)) {
 		return nil, fmt.Errorf("%s needs the words to wait for", tool)
 	}
+	if w.mode == "time" && w.text != "" {
+		return nil, fmt.Errorf("%s time mode does not accept text", tool)
+	}
 	if seconds == nil {
 		if w.mode == "time" {
 			return nil, fmt.Errorf("%s needs max_seconds to wait for a time", tool)
 		}
 		return w, nil
 	}
-	if !(*seconds > 0) {
+	if math.IsNaN(*seconds) || math.IsInf(*seconds, 0) || !(*seconds > 0) {
 		return nil, fmt.Errorf("%s max_seconds must be positive", tool)
 	}
-	w.max = time.Duration(min(*seconds, stream.MaxWait.Seconds()) * float64(time.Second))
+	if w.mode == "time" {
+		if *seconds > maxTimeWait.Seconds() {
+			return nil, fmt.Errorf("%s time wait must be at most %s", tool, maxTimeWait)
+		}
+		d := time.Duration(math.Round(*seconds * float64(time.Second)))
+		if d <= 0 {
+			return nil, fmt.Errorf("%s max_seconds must be positive", tool)
+		}
+		if d > maxTimeWait {
+			return nil, fmt.Errorf("%s time wait must be at most %s", tool, maxTimeWait)
+		}
+		w.max = d
+		return w, nil
+	}
+	d := time.Duration(math.Round(min(*seconds, stream.MaxWait.Seconds()) * float64(time.Second)))
+	if d <= 0 {
+		return nil, fmt.Errorf("%s max_seconds must be positive", tool)
+	}
+	w.max = d
 	return w, nil
 }
 
@@ -164,45 +188,84 @@ func takenAt(s *screen.Shot) time.Time {
 	return s.TakenAt
 }
 
-// shownFrames remembers what recent frames looked like, so a wait can compare
-// against the one a decision was based on. It keeps no images.
+// shownFrames remembers recent frame metadata without retaining image bytes,
+// so a wait or coordinate check can compare against the exact frame a decision
+// was based on.
 type shownFrames struct {
 	mu    sync.Mutex
 	next  int
 	shots [256]struct {
-		key  uint64
+		key  [sha256.Size]byte
+		size int
 		shot *screen.Shot
 	}
 }
 
-var frameSeed = maphash.MakeSeed()
-
 func (f *shownFrames) add(s *screen.Shot) {
-	small := &screen.Shot{Thumb: s.Thumb, Hash: s.Hash, Monitor: s.Monitor, StartedAt: s.StartedAt, TakenAt: s.TakenAt}
-	key := maphash.Bytes(frameSeed, s.JPEG)
+	if s == nil || len(s.JPEG) == 0 {
+		return
+	}
+	small := &screen.Shot{
+		Width:     s.Width,
+		Height:    s.Height,
+		Thumb:     slices.Clone(s.Thumb),
+		Hash:      s.Hash,
+		Monitor:   s.Monitor,
+		StartedAt: s.StartedAt,
+		TakenAt:   s.TakenAt,
+	}
+	key := sha256.Sum256(s.JPEG)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.shots[f.next].key, f.shots[f.next].shot = key, small
+	f.shots[f.next].key = key
+	f.shots[f.next].size = len(s.JPEG)
+	f.shots[f.next].shot = small
 	f.next = (f.next + 1) % len(f.shots)
+}
+
+func sameFrameOutput(a, b *screen.Shot) bool {
+	return a.Width == b.Width && a.Height == b.Height &&
+		a.Monitor.ID == b.Monitor.ID &&
+		a.Monitor.Name == b.Monitor.Name &&
+		a.Monitor.Width == b.Monitor.Width &&
+		a.Monitor.Height == b.Monitor.Height &&
+		a.Monitor.Scale == b.Monitor.Scale &&
+		a.Monitor.X == b.Monitor.X &&
+		a.Monitor.Y == b.Monitor.Y &&
+		a.Monitor.Transform == b.Monitor.Transform
 }
 
 func (f *shownFrames) find(jpeg []byte) *screen.Shot {
 	if len(jpeg) == 0 {
 		return nil
 	}
-	key := maphash.Bytes(frameSeed, jpeg)
+	key := sha256.Sum256(jpeg)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	var match *screen.Shot
 	for i := range f.shots {
 		x := f.shots[(f.next-1-i+2*len(f.shots))%len(f.shots)]
 		if x.shot == nil {
 			break
 		}
-		if x.key == key {
-			return x.shot
+		if x.key != key || x.size != len(jpeg) {
+			continue
+		}
+		if match == nil {
+			match = x.shot
+			continue
+		}
+		if !sameFrameOutput(match, x.shot) {
+			return nil
 		}
 	}
-	return nil
+	if match == nil {
+		return nil
+	}
+	out := *match
+	out.JPEG = slices.Clone(jpeg)
+	out.Thumb = slices.Clone(match.Thumb)
+	return &out
 }
 
 // spoken reports whether the user said something this job doesn't know about.

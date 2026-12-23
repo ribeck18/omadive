@@ -26,7 +26,8 @@ func TestParseWait(t *testing.T) {
 		{"wait", `{}`, "settled", "", 5 * time.Second},
 		{"wait", `{"mode":"text","text":" Results ","max_seconds":4}`, "text", "Results", 4 * time.Second},
 		{"wait", `{"text":"Results"}`, "text", "Results", 5 * time.Second},
-		{"wait", `{"mode":"time","max_seconds":600}`, "time", "", 5 * time.Second},
+		{"wait", `{"mode":"time","max_seconds":600}`, "time", "", 600 * time.Second},
+		{"wait", `{"mode":"time","max_seconds":3600}`, "time", "", time.Hour},
 		{"click", `{"label":"Submit","then_wait":"settled","max_seconds":15}`, "settled", "", 5 * time.Second},
 		{"click", `{"label":"Submit","then_wait":"settled","max_seconds":5}`, "settled", "", 5 * time.Second},
 		{"click", `{"label":"Submit","max_seconds":3}`, "settled", "", 3 * time.Second},
@@ -52,7 +53,9 @@ func TestParseWait(t *testing.T) {
 	}
 	for _, c := range [][2]string{
 		{"wait", `{"mode":"forever"}`}, {"wait", `{"mode":"text"}`}, {"wait", `{"mode":"text","text":" … "}`},
-		{"wait", `{"mode":"time"}`}, {"wait", `{"max_seconds":0}`}, {"wait", `{"max_seconds":-1}`}, {"wait", `{"last":true}`},
+		{"wait", `{"mode":"time"}`}, {"wait", `{"mode":"time","max_seconds":3601}`},
+		{"wait", `{"mode":"time","text":"Done","max_seconds":5}`},
+		{"wait", `{"max_seconds":0}`}, {"wait", `{"max_seconds":-1}`}, {"wait", `{"last":true}`},
 		{"click", `{"label":"Submit","then_wait":"text"}`}, {"click", `{"label":"Submit","then_wait":"later"}`},
 	} {
 		if a, err := ParseStreamTool(c[0], []byte(c[1])); err == nil {
@@ -422,5 +425,168 @@ func TestTextWaitSkipsTheOldPage(t *testing.T) {
 				t.Fatalf("reacts=%t: %+v, first look after %s", reacts, j.timing.Wait, first)
 			}
 		})
+	}
+}
+
+func TestLongTimeWaitIsNotCappedAndInterruptible(t *testing.T) {
+	t.Run("full duration past 5s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ev, err := ParseFastCommand("wait 12000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newStreamRig()
+			newScriptedScreen(r, animation(0, 10*time.Second, 500*ms, image.Rectangle{})...)
+			j := waitJob(t, r, string(ev.Args))
+			run := streamRun{StreamSession: &r.s}
+			run.perform(j)
+			w := j.timing.Wait
+			if w == nil || w.Mode != "time" || w.Ended != waitElapsed || w.Max != 12*time.Second || w.Took < 12*time.Second || w.Took > 12*time.Second+waitPoll {
+				t.Fatalf("got %+v", w)
+			}
+		})
+	})
+
+	t.Run("interruptible by speech", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ev, err := ParseFastCommand("wait 3600000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newSpeechRig()
+			r.run(t, false)
+			r.start("voice")
+			r.partial("wait an hour")
+			r.respond(r.expectRequest(t, "wait an hour"), call("w", ev.Name, string(ev.Args)))
+			time.Sleep(30 * time.Second)
+			synctest.Wait()
+			if len(r.writes) != 0 {
+				t.Fatalf("wait ended early after 30s: %v", r.writes)
+			}
+			r.partial("wait an hour actually open terminal")
+			before := time.Now()
+			r.expect(t, "w true The wait stopped after 30 s because the user said more.")
+			if late := time.Since(before); late > waitPoll {
+				t.Fatalf("speech interruption took %v", late)
+			}
+		})
+	})
+
+	t.Run("interruptible by cancel", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ev, err := ParseFastCommand("wait 600000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newStreamRig()
+			newScriptedScreen(r)
+			j := waitJob(t, r, string(ev.Args))
+			ctx, cancel := context.WithCancel(j.ctx)
+			j.ctx = ctx
+			go func() {
+				time.Sleep(15 * time.Second)
+				cancel()
+			}()
+			run := streamRun{StreamSession: &r.s}
+			run.perform(j)
+			w := j.timing.Wait
+			if w == nil || w.Ended != waitCancelled || w.Took < 15*time.Second || w.Took > 15*time.Second+waitPoll {
+				t.Fatalf("got %+v", w)
+			}
+		})
+	})
+}
+
+func TestShownFramesMetadataAndAmbiguity(t *testing.T) {
+	var f shownFrames
+	dp1 := hypr.Monitor{ID: 0, Name: "DP-1", Width: 2560, Height: 1440, Scale: 1, X: 0, Y: 0, Focused: true}
+	dp2 := hypr.Monitor{ID: 1, Name: "DP-2", Width: 2560, Height: 1440, Scale: 1, X: 2560, Y: 0, Focused: true}
+	t1 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Second)
+
+	origThumb := []byte{1, 2, 3, 4}
+	origJPEG := []byte("frame-alpha")
+	src := &screen.Shot{
+		JPEG:      slices.Clone(origJPEG),
+		Width:     1280,
+		Height:    720,
+		Monitor:   dp1,
+		Hash:      0xdeadbeef,
+		Thumb:     slices.Clone(origThumb),
+		StartedAt: t1,
+		TakenAt:   t1.Add(5 * time.Millisecond),
+	}
+	f.add(src)
+	// Mutating the source shot must not affect cached metadata.
+	src.Width, src.Height = 1, 1
+	src.Monitor.Name = "mutated"
+	src.Thumb[0] = 99
+	src.JPEG[0] = 'X'
+
+	supplied := slices.Clone(origJPEG)
+	got := f.find(supplied)
+	if got == nil {
+		t.Fatal("expected match")
+	}
+	if got.Width != 1280 || got.Height != 720 || got.Monitor != dp1 || got.Hash != 0xdeadbeef ||
+		!got.StartedAt.Equal(t1) || !got.TakenAt.Equal(t1.Add(5*time.Millisecond)) ||
+		!slices.Equal(got.Thumb, origThumb) || !slices.Equal(got.JPEG, origJPEG) {
+		t.Fatalf("unexpected reconstructed shot: %+v", got)
+	}
+	// Mutating supplied frame or returned shot must not affect cached state or each other.
+	supplied[0] = 'Z'
+	if !slices.Equal(got.JPEG, origJPEG) {
+		t.Fatal("returned JPEG aliased caller slice")
+	}
+	got.Width, got.Thumb[0], got.JPEG[0] = 0, 77, 'Y'
+	got2 := f.find(origJPEG)
+	if got2 == nil || got2.Width != 1280 || !slices.Equal(got2.Thumb, origThumb) || !slices.Equal(got2.JPEG, origJPEG) {
+		t.Fatalf("cached metadata was mutated: %+v", got2)
+	}
+
+	// Same JPEG repeated on the same output stays unambiguous and picks the newest timestamp.
+	f.add(&screen.Shot{
+		JPEG:      slices.Clone(origJPEG),
+		Width:     1280,
+		Height:    720,
+		Monitor:   dp1,
+		Hash:      0xdeadbeef,
+		Thumb:     slices.Clone(origThumb),
+		StartedAt: t2,
+		TakenAt:   t2.Add(5 * time.Millisecond),
+	})
+	if got3 := f.find(origJPEG); got3 == nil || !got3.StartedAt.Equal(t2) || got3.Width != 1280 {
+		t.Fatalf("same-output duplicate failed: %+v", got3)
+	}
+
+	// Intervening frame, then the same JPEG on a different output -> ambiguous, must reject.
+	f.add(&screen.Shot{JPEG: []byte("other"), Width: 1280, Height: 720, Monitor: dp1, StartedAt: t2.Add(time.Second)})
+	f.add(&screen.Shot{JPEG: slices.Clone(origJPEG), Width: 1280, Height: 720, Monitor: dp2, StartedAt: t2.Add(2 * time.Second)})
+	if gotAmb := f.find(origJPEG); gotAmb != nil {
+		t.Fatalf("expected ambiguity rejection across outputs, got %+v", gotAmb)
+	}
+
+	// Same output with different dimensions for the same JPEG bytes -> also ambiguous.
+	dimJPEG := []byte("same-bytes-diff-dim")
+	f.add(&screen.Shot{JPEG: dimJPEG, Width: 1280, Height: 720, Monitor: dp1})
+	f.add(&screen.Shot{JPEG: dimJPEG, Width: 640, Height: 360, Monitor: dp1})
+	if gotDim := f.find(dimJPEG); gotDim != nil {
+		t.Fatalf("expected ambiguity rejection across dimensions, got %+v", gotDim)
+	}
+
+	// Nil / empty inputs are ignored safely.
+	f.add(nil)
+	f.add(&screen.Shot{Width: 100, Height: 100, Monitor: dp1})
+	if f.find(nil) != nil || f.find([]byte("unseen")) != nil {
+		t.Fatal("unexpected match for nil/unseen frame")
+	}
+
+	// Evicting the older conflicting output from the ring resolves ambiguity.
+	for i := range len(f.shots) {
+		f.add(&screen.Shot{JPEG: fmt.Appendf(nil, "fill-%d", i), Width: 1280, Height: 720, Monitor: dp2})
+	}
+	f.add(&screen.Shot{JPEG: slices.Clone(origJPEG), Width: 1280, Height: 720, Monitor: dp2, StartedAt: t2.Add(3 * time.Second)})
+	if gotAfter := f.find(origJPEG); gotAfter == nil || gotAfter.Monitor != dp2 || gotAfter.Width != 1280 {
+		t.Fatalf("expected unambiguous match after eviction, got %+v", gotAfter)
 	}
 }
