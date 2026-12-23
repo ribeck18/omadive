@@ -152,6 +152,7 @@ func Run(ctx context.Context) error {
 		FocusedWindow: d.hypr.ActiveWindow,
 		Windows:       d.hypr.Clients,
 		FastMode:      cfg.Direct() && cfg.FastCursor,
+		FastPacing:    d.fastPacing,
 		Keys:          deviceOrNil(d.dev),
 		TypeText:      input.TypeText,
 		Browser:       d.cdp,
@@ -238,6 +239,13 @@ func startDetached(name string, args ...string) error {
 }
 
 func nowMS() int64 { return time.Now().UnixMilli() }
+
+// fastPacing reports whether direct fast cursor and virtual input pacing is enabled.
+func (d *Daemon) fastPacing() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.Direct() && d.cfg.FastCursor
+}
 
 // ---- state ----
 

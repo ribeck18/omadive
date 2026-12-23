@@ -313,3 +313,26 @@ func TestPointerSpeedConfig(t *testing.T) {
 		t.Fatalf("existing config values altered: %+v", c)
 	}
 }
+
+func TestTemplateClarifiedSettingComments(t *testing.T) {
+	text := Template(Default())
+	for _, want := range []string{
+		"# Paid tier only: set true to request OpenAI Fast processing for desktop decisions (off by default).",
+		"# Reloadable with omadive config-reload.",
+		"# openai_fast_mode = false",
+		"# Maximum local JPEG capture rate when the desktop changes (0.001 to 30; default 30 fps).",
+		"# Frames stay local until needed; inference samples screen changes about every 300 ms.",
+		"# stream_fps_max = 30",
+		"# Optional stop for legacy OpenRouter tasks when you move, click or scroll your mouse or touchpad.",
+		"# OpenAI pauses automatically on mouse motion, clicks or scrolls and resumes with a fresh view after 2 seconds of stillness.",
+		"# stop_on_mouse_move = false",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("template missing clarified comment/line %q", want)
+		}
+	}
+	got, err := decode(text)
+	if err != nil || !reflect.DeepEqual(got, Default()) {
+		t.Fatalf("template failed default round-trip: err=%v got=%+v", err, got)
+	}
+}

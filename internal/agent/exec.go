@@ -34,12 +34,21 @@ type Keyboard interface {
 	Combo(combo string) error
 }
 
+// pacedKeyboard is an optional Keyboard extension (matching *input.Device) that
+// scopes cancellation and fast-mode pacing to a single action.
+type pacedKeyboard interface {
+	Commands(ctx context.Context, fast bool) Keyboard
+}
+
 // Runner starts external programs; swapped out in tests.
 type Runner func(ctx context.Context, name string, args ...string) (string, error)
 
 // Hands executes actions on the desktop.
 type Hands struct {
-	FastMode      bool // direct stream: skip pointer and virtual input delays
+	FastMode bool // direct stream: skip pointer and virtual input delays
+	// FastPacing, when non-nil, reads whether pointer and virtual input delays
+	// should be skipped (e.g. across config reloads). When nil, FastMode is used.
+	FastPacing    func() bool
 	Pointer       Pointer
 	Keys          Keyboard
 	TypeText      func(ctx context.Context, text string) error
@@ -206,15 +215,26 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 	return h.exec(ctx, a, shot, nil)
 }
 
+func (h *Hands) fastMode() bool {
+	if h.FastPacing != nil {
+		return h.FastPacing()
+	}
+	return h.FastMode
+}
+
 func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) (string, error) {
 	ctx, stop := h.actionContext(ctx)
 	defer stop()
 	if err := context.Cause(ctx); err != nil {
 		return "", err
 	}
+	fast := h.fastMode()
 	keys := h.Keys
-	if dev, ok := keys.(*input.Device); ok {
-		keys = dev.Commands(ctx, h.FastMode)
+	switch dev := keys.(type) {
+	case *input.Device:
+		keys = dev.Commands(ctx, fast)
+	case pacedKeyboard:
+		keys = dev.Commands(ctx, fast)
 	}
 	switch a.Op {
 	case "click", "double_click", "right_click", "middle_click", "move":
@@ -233,7 +253,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 		case "middle_click":
 			btn = input.Middle
 		}
-		if !h.FastMode {
+		if !fast {
 			sleepCtx(ctx, 12*time.Millisecond) // let the pointer-enter reach the app
 			if err := context.Cause(ctx); err != nil {
 				return "", err
@@ -242,7 +262,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 		return "ok", keys.Click(btn, n)
 
 	case "drag":
-		return "ok", h.drag(ctx, keys, a, shot)
+		return "ok", h.drag(ctx, keys, a, shot, fast)
 
 	case "scroll":
 		if a.X != nil && a.Y != nil {
@@ -368,7 +388,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 	return "", fmt.Errorf("unknown op %q", a.Op)
 }
 
-func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.Shot) (err error) {
+func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.Shot, fast bool) (err error) {
 	if a.EndX == nil || a.EndY == nil {
 		return fmt.Errorf("drag needs end_x and end_y")
 	}
@@ -385,7 +405,7 @@ func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.
 	}()
 	sx, sy := a.global(shot, *a.X, *a.Y)
 	ex, ey := a.global(shot, *a.EndX, *a.EndY)
-	if h.FastMode {
+	if fast {
 		// uinput and Hyprland use different queues. Let the press
 		// arrive before the first warp, then send all motion directly.
 		sleepCtx(ctx, time.Millisecond)
@@ -399,7 +419,7 @@ func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.
 		if err := h.setCursorCtx(ctx, sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
 			return err
 		}
-		if !h.FastMode {
+		if !fast {
 			sleepCtx(ctx, 12*time.Millisecond)
 		}
 	}
