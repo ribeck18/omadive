@@ -1,9 +1,9 @@
 # Maintainer: Riley Beck
 pkgname=omadive
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Continuous voice control for the Omarchy desktop (Hyprland)'
-arch=(x86_64)
+arch=(x86_64 aarch64)
 url='https://github.com/ribeck18/omadive'
 license=(Apache-2.0)
 # pipewire-audio: pw-record. gcc-libs: libstdc++ / libgcc_s for the bundled sherpa-onnx and onnxruntime.
@@ -77,7 +77,7 @@ package() {
   install -Dm755 omadive "$pkgdir/usr/bin/omadive"
 
   local lib
-  lib="$(go list -m -f '{{.Dir}}' "$_sherpa")/lib/x86_64-unknown-linux-gnu"
+  lib="$(go list -m -f '{{.Dir}}' "$_sherpa")/lib/${CARCH}-unknown-linux-gnu"
   install -Dm755 -t "$pkgdir/usr/lib/omadive" \
     "$lib/libsherpa-onnx-c-api.so" \
     "$lib/libonnxruntime.so"
