@@ -210,7 +210,7 @@ Item {
       required property var modelData
       screen: modelData
 
-      readonly property var screenItems: root.itemsForScreen(win.screen)
+      readonly property var screenItems: root.itemsForScreen(win.modelData)
       readonly property bool active: root.online && screenItems.length > 0
 
       visible: active
@@ -266,12 +266,13 @@ Item {
         onPaint: {
           const ctx = getContext("2d")
           ctx.clearRect(0, 0, width, height)
-          if (!win.active || !win.screen) return
+          const scr = win.modelData
+          if (!win.active || !scr) return
 
           const list = win.screenItems
           const now = Date.now()
-          const sx = win.screen.x
-          const sy = win.screen.y
+          const sx = scr.x
+          const sy = scr.y
           const strokeCss = root.rgbaCss(root.accentColor, 1.0)
           const fillCss = root.rgbaCss(root.accentColor, 0.14)
           const brightCss = root.rgbaCss(root.brightColor, 1.0)
