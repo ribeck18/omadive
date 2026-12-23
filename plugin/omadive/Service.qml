@@ -14,6 +14,7 @@ Item {
 
   OmadiveClient {
     id: omadive
+    supportsAnnotations: true
     onReplyReceived: function(text) { card.show(text) }
   }
 

@@ -3,6 +3,8 @@ package ipc
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -87,7 +89,7 @@ func TestSubscriberDisconnectHookAndServerClose(t *testing.T) {
 	sub2Done := make(chan error, 1)
 	go func() {
 		once := false
-		sub2Done <- Subscribe(t.Context(), func(Event) {
+		sub2Done <- SubscribeAnnotations(t.Context(), func(Event) {
 			if !once {
 				once = true
 				close(sub2Ready)
@@ -98,6 +100,9 @@ func TestSubscriberDisconnectHookAndServerClose(t *testing.T) {
 
 	if got := srv.Subscribers(); got != 2 {
 		t.Fatalf("subscribers = %d, want 2", got)
+	}
+	if got := srv.AnnotationSubscribers(); got != 1 {
+		t.Fatalf("annotation subscribers = %d, want 1", got)
 	}
 
 	// Disconnect first subscriber: 1 remains.
@@ -128,5 +133,42 @@ func TestSubscriberDisconnectHookAndServerClose(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for final disconnect hook")
+	}
+}
+
+func TestLateSubscribeAfterCloseRejected(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "c.sock")
+	srv, err := Listen(sock, func(Request) Reply { return Reply{OK: true} }, func() Status { return Status{State: "idle"} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("unix", sock, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Send subscribe JSON without terminating newline so serve() is mid-read.
+	if _, err := io.WriteString(conn, `{"v":1,"cmd":"subscribe","annotations":true}`); err != nil {
+		t.Fatal(err)
+	}
+	// Close the server while the accepted connection is still reading its line.
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Now finish the line; server must reject registration and close conn.
+	_, _ = io.WriteString(conn, "\n")
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	reply, _ := io.ReadAll(conn)
+	if len(reply) != 0 {
+		t.Fatalf("late subscriber after Close received reply %q", reply)
+	}
+	if got := srv.Subscribers(); got != 0 {
+		t.Fatalf("subscribers = %d after Close, want 0", got)
+	}
+	if got := srv.AnnotationSubscribers(); got != 0 {
+		t.Fatalf("annotation subscribers = %d after Close, want 0", got)
 	}
 }

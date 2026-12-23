@@ -19,10 +19,11 @@ const Version = 1
 
 // Request is one client command.
 type Request struct {
-	V       int    `json:"v"`
-	Cmd     string `json:"cmd"`
-	Text    string `json:"text,omitempty"`
-	Enabled *bool  `json:"enabled,omitempty"`
+	V           int    `json:"v"`
+	Cmd         string `json:"cmd"`
+	Text        string `json:"text,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	Annotations bool   `json:"annotations,omitempty"`
 }
 
 // Reply answers a Request.
@@ -107,6 +108,11 @@ func SocketPath() string {
 // Handler answers one request. It must be fast; long work runs asynchronously.
 type Handler func(req Request) Reply
 
+type subscriber struct {
+	conn        net.Conn
+	annotations bool
+}
+
 // Server accepts control connections and fans events out to subscribers.
 type Server struct {
 	handler  Handler
@@ -114,7 +120,8 @@ type Server struct {
 	ln       net.Listener
 
 	mu           sync.Mutex
-	subs         map[chan []byte]net.Conn
+	closed       bool
+	subs         map[chan []byte]subscriber
 	onDisconnect []func(remaining int)
 }
 
@@ -123,6 +130,20 @@ func (s *Server) Subscribers() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.subs)
+}
+
+// AnnotationSubscribers is the number of connected subscribers that advertised
+// support for rendering temporary screen annotations.
+func (s *Server) AnnotationSubscribers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, sub := range s.subs {
+		if sub.annotations {
+			n++
+		}
+	}
+	return n
 }
 
 // OnDisconnect registers a callback invoked whenever an event subscriber
@@ -151,27 +172,29 @@ func Listen(path string, h Handler, snapshot func() Status) (*Server, error) {
 		return nil, err
 	}
 	_ = os.Chmod(path, 0o600)
-	s := &Server{handler: h, snapshot: snapshot, ln: ln, subs: map[chan []byte]net.Conn{}}
+	s := &Server{handler: h, snapshot: snapshot, ln: ln, subs: map[chan []byte]subscriber{}}
 	go s.accept()
 	return s, nil
 }
 
 func (s *Server) Close() error {
+	var err error
+	if s.ln != nil {
+		err = s.ln.Close()
+	}
 	s.mu.Lock()
+	s.closed = true
 	conns := make([]net.Conn, 0, len(s.subs))
-	for _, c := range s.subs {
-		if c != nil {
-			conns = append(conns, c)
+	for _, sub := range s.subs {
+		if sub.conn != nil {
+			conns = append(conns, sub.conn)
 		}
 	}
 	s.mu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
 	}
-	if s.ln == nil {
-		return nil
-	}
-	return s.ln.Close()
+	return err
 }
 
 // Publish sends an event to every subscriber without blocking; slow
@@ -217,19 +240,23 @@ func (s *Server) serve(c net.Conn) {
 		return
 	}
 	if req.Cmd == "subscribe" {
-		s.subscribe(c, r)
+		s.subscribe(c, r, req.Annotations)
 		return
 	}
 	writeJSON(c, s.handler(req))
 }
 
-func (s *Server) subscribe(c net.Conn, r *bufio.Reader) {
+func (s *Server) subscribe(c net.Conn, r *bufio.Reader, annotations bool) {
 	ch := make(chan []byte, 256)
 	s.mu.Lock()
-	if s.subs == nil {
-		s.subs = map[chan []byte]net.Conn{}
+	if s.closed {
+		s.mu.Unlock()
+		return
 	}
-	s.subs[ch] = c
+	if s.subs == nil {
+		s.subs = map[chan []byte]subscriber{}
+	}
+	s.subs[ch] = subscriber{conn: c, annotations: annotations}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -308,6 +335,15 @@ func Call(ctx context.Context, req Request) (Reply, error) {
 
 // Subscribe streams events until ctx ends or the connection drops.
 func Subscribe(ctx context.Context, fn func(Event)) error {
+	return subscribe(ctx, Request{V: Version, Cmd: "subscribe"}, fn)
+}
+
+// SubscribeAnnotations streams events and advertises annotation rendering support.
+func SubscribeAnnotations(ctx context.Context, fn func(Event)) error {
+	return subscribe(ctx, Request{V: Version, Cmd: "subscribe", Annotations: true}, fn)
+}
+
+func subscribe(ctx context.Context, req Request, fn func(Event)) error {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", SocketPath())
 	if err != nil {
@@ -315,7 +351,7 @@ func Subscribe(ctx context.Context, fn func(Event)) error {
 	}
 	defer c.Close()
 	go func() { <-ctx.Done(); c.Close() }()
-	b, _ := json.Marshal(Request{V: Version, Cmd: "subscribe"})
+	b, _ := json.Marshal(req)
 	if _, err := c.Write(append(b, '\n')); err != nil {
 		return err
 	}

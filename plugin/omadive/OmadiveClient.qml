@@ -65,6 +65,8 @@ Item {
 
   // Off while another client (the plugin's service) owns the connection.
   property bool autoConnect: true
+  // Set only on the service instance that hosts Annotations.qml.
+  property bool supportsAnnotations: false
   property int _backoff: 500
 
   onAutoConnectChanged: {
@@ -194,7 +196,9 @@ Item {
     onConnectedChanged: {
       if (connected) {
         root._backoff = 500
-        write(JSON.stringify({ v: 1, cmd: "subscribe" }) + "\n")
+        var req = { v: 1, cmd: "subscribe" }
+        if (root.supportsAnnotations) req.annotations = true
+        write(JSON.stringify(req) + "\n")
         flush()
         root.connected = true
       } else {
