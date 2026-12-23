@@ -134,6 +134,15 @@ func (s *openAISession) beginSpeech(id string, prefix []byte) {
 	}
 }
 
+// The microphone can already have recorded speech while the session is still
+// connecting. Don't wait for it to connect the first transcriber. If this
+// fails, the first packet of audio tries again.
+func (s *openAISession) warmTranscriber() {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	s.speech.standby = s.newTranscriber()
+}
+
 // Under audioMu. Only the assigned turn may publish events. An idle
 // connection that times out will be replaced at the next speech boundary.
 func (s *openAISession) newTranscriber() *openAILiveTurn {
@@ -145,14 +154,16 @@ func (s *openAISession) newTranscriber() *openAILiveTurn {
 	t := &openAILiveTurn{ctx: ctx, cancel: cancel, pcm: make(chan []byte, 250)}
 	l.workers.Go(func() {
 		defer cancel()
-		err := t.run(l.endpoint, s.client.key, func(text string) {
+		err := t.run(l.endpoint, s.client.key, func(text string, complete bool) bool {
 			s.audioMu.Lock()
-			defer s.audioMu.Unlock()
-			if l.turn == t {
+			speaking := l.turn == t
+			if speaking && !complete {
 				s.heardLive(t.id, text)
 				s.publishLive(Event{Kind: EventLiveTranscript, ID: t.id, Text: text})
 			}
-		}, func(text string) { s.lateCaption(t, text) })
+			s.audioMu.Unlock()
+			return !speaking && s.lateCaption(t, text, complete)
+		})
 		s.audioMu.Lock()
 		defer s.audioMu.Unlock()
 		if l.standby == t {
@@ -258,26 +269,47 @@ func (s *openAISession) awaitCaption(t *desktopTurn, live *openAILiveTurn) {
 }
 
 // lateCaption stands in for the final transcript until that arrives, exactly
-// like a caption from before the end of speech. More speech, another request
-// or the final transcript itself stop the wait under mu, so none of them can
-// be overridden here.
-func (s *openAISession) lateCaption(live *openAILiveTurn, text string) {
+// like a caption from before the end of speech. It reports whether the
+// transcriber is no longer needed. More speech, another request or the final
+// transcript itself stop the wait under mu, so none of them can be overridden.
+//
+// The words still arrive one by one. A local command is enough to act on, as
+// it is during speech. Anything else could be a fragment that the model would
+// take for the whole request, so it is only shown until the caption is complete.
+func (s *openAISession) lateCaption(live *openAILiveTurn, text string, complete bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.turn
 	if s.ctx.Err() != nil || t == nil || t.awaiting != live {
-		return
+		return true
+	}
+	text = strings.TrimSpace(text)
+	words := strings.TrimSpace(t.before() + " " + text)
+	e := Event{Kind: EventLiveTranscript, ID: live.id, Text: text, Words: words, Obsolete: t.ctx.Done()}
+	if !complete {
+		local := false
+		if s.localCommand != nil {
+			_, local = s.localCommand(words)
+		}
+		if !local {
+			s.queue.offer(s.pipe(), e)
+			return false
+		}
 	}
 	t.awaiting = nil
 	if part := t.segment(live.id); part != nil {
 		part.text = text
 	}
+	if text != "" {
+		s.emit(e) // the executor has to know these words before the calls for them
+	}
 	_ = s.finishSpeechFast(t)
+	return true
 }
 
-// run calls publish for each partial. After pcm is closed it calls finish at
-// most once, with the whole utterance.
-func (t *openAILiveTurn) run(endpoint, key string, publish, finish func(string)) error {
+// run passes on each cumulative partial, and the complete caption once pcm is
+// closed, until heard reports that it needs no more.
+func (t *openAILiveTurn) run(endpoint, key string, heard func(text string, complete bool) bool) error {
 	conn, err := dial(t.ctx, endpoint, http.Header{"Authorization": {"Bearer " + key}})
 	if err != nil {
 		return err
@@ -333,15 +365,14 @@ func (t *openAILiveTurn) run(endpoint, key string, publish, finish func(string))
 			if event.Err != nil {
 				return event.Err
 			}
-			if event.Final {
-				if audio != nil {
-					continue // not the end of this utterance
-				}
-				finish(strings.TrimSpace(event.Text))
+			words := event.Text
+			if !event.Final {
+				text.WriteString(words)
+				words = text.String()
+			}
+			if heard(words, event.Final) {
 				return nil
 			}
-			text.WriteString(event.Text)
-			publish(text.String())
 		}
 	}
 }

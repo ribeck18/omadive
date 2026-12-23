@@ -115,12 +115,14 @@ func connectOpenAITransport(t *testing.T, cfg SessionConfig, ack string, upgrade
 		if !cfg.LiveTranscription || r.URL.Query().Get("intent") != "transcription" || r.URL.Query().Has("model") {
 			t.Error("unexpected audio connection")
 		}
+		// Decide before replying. The next connection can follow immediately.
+		later := connected.Swap(true)
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
 		peer := &openAIPeer{t: t, ctx: ctx, conn: conn, live: live, requests: requests}
-		if connected.Swap(true) {
+		if later {
 			live <- peer
 			return
 		}

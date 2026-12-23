@@ -2,12 +2,17 @@ package stream
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // Deltas from gpt-live-transcribe for the synthetic recording "Open my Gmail".
@@ -115,6 +120,14 @@ func (p *fastPeer) quiet() {
 	}
 }
 
+// caption expects words to be shown, before anything acts on them.
+func (p *fastPeer) caption(text string) {
+	p.t.Helper()
+	if e := p.event(EventLiveTranscript); e.ID != "a" || strings.TrimSpace(e.Text) != text || e.Words != text {
+		p.t.Fatalf("expected caption %q, got %+v", text, e)
+	}
+}
+
 // opened expects one local launch, and acknowledges it.
 func (p *fastPeer) opened(site, asked string) Event {
 	p.t.Helper()
@@ -160,11 +173,11 @@ func TestShortSpeechActsBeforeFinalTranscript(t *testing.T) {
 			} else {
 				side.read("input_audio_buffer.commit")
 				p.microphone(2) // the microphone goes on, but not to this transcriber
-				for _, d := range shortSpeechDeltas[n:] {
-					side.delta(d) // none of these may be taken for the whole request
+				for i := n; i < 3; i++ {
+					side.delta(shortSpeechDeltas[i])
+					p.caption(strings.TrimSpace(strings.Join(shortSpeechDeltas[:i+1], "")))
 				}
-				side.captioned("Open my Gmail.")
-				if e := p.opened("gmail", "Open my Gmail."); !e.Stale {
+				if e := p.opened("gmail", "Open my Gmail"); !e.Stale {
 					t.Fatal("provisional call can end the request")
 				}
 				side.disconnected()
@@ -193,14 +206,36 @@ func TestShortSpeechDuringTranscriberSetup(t *testing.T) {
 	}
 	side.read("input_audio_buffer.commit")
 	side.captioned("Open my Gmail.")
+	p.caption("Open my Gmail.")
 	p.opened("gmail", "Open my Gmail.")
 	side.disconnected()
+}
+
+// Without a local command there is no telling how much is still to come.
+func TestLateFragmentIsNotTheRequest(t *testing.T) {
+	p := newFastPeer(t)
+	side, _ := p.committedWithoutCaption()
+	side.delta(" Delete the")
+	p.caption("Delete the")
+	p.finalize("a")
+	side.delta(" old")
+	p.caption("Delete the old")
+	p.quiet()
+	side.captioned("Delete the old draft.")
+	p.caption("Delete the old draft.")
+	if r := p.next(); !strings.Contains(r.body, "Delete the old draft.") {
+		t.Fatalf("wrong request %s", r.body)
+	}
+	side.disconnected()
+	p.final("a", "Delete the old draft.")
+	p.quiet()
 }
 
 func TestLateCaptionWaitsForHandoff(t *testing.T) {
 	p := newFastPeer(t)
 	side, live := p.committedWithoutCaption()
 	side.captioned("Open my Gmail.")
+	p.caption("Open my Gmail.")
 	<-live.ctx.Done()
 	p.quiet()
 	p.finalize("a")
@@ -212,6 +247,7 @@ func TestLateCaptionCorrectedByFinalTranscript(t *testing.T) {
 	side, _ := p.committedWithoutCaption()
 	p.finalize("a")
 	side.captioned("Open my Hotmail.")
+	p.caption("Open my Hotmail.")
 	first := p.event(EventToolCall)
 	p.event(EventTurnEnd)
 	p.final("a", "Open my Gmail.")
@@ -259,7 +295,11 @@ func TestLateCaptionSuperseded(t *testing.T) {
 			tc.by(p)
 			side.disconnected()
 			// It can also have been read just before the socket closed.
-			p.Session.(*openAISession).lateCaption(live, "Open my Gmail.")
+			for _, complete := range []bool{false, true} {
+				if !p.Session.(*openAISession).lateCaption(live, "Open my Gmail.", complete) {
+					t.Fatal("still waiting for a caption")
+				}
+			}
 			p.quiet()
 		})
 	}
@@ -269,7 +309,7 @@ func TestLateCaptionSuperseded(t *testing.T) {
 		p.finalize("a")
 		p.must(p.Close())
 		side.disconnected()
-		p.Session.(*openAISession).lateCaption(live, "Open my Gmail.")
+		p.Session.(*openAISession).lateCaption(live, "Open my Gmail.", true)
 		if e, ok := <-p.Events(); ok {
 			t.Fatalf("event after close %+v", e)
 		}
@@ -281,24 +321,28 @@ func TestLateCaptionFallsBackToFinalTranscript(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		do   func(side *openAIPeer)
+		want string // caption
 	}{
 		{"error", func(side *openAIPeer) {
 			side.send(`{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"too short"}}`)
-		}},
-		{"disconnect", func(side *openAIPeer) { side.conn.CloseNow() }},
-		{"timeout", func(side *openAIPeer) {}},
-		{"no words", func(side *openAIPeer) { side.captioned(" ") }},
-		{"lead-in", func(side *openAIPeer) { side.captioned("Open my") }},
-		{"stop", func(side *openAIPeer) { side.captioned("Stop.") }},
+		}, ""},
+		{"disconnect", func(side *openAIPeer) { side.conn.CloseNow() }, ""},
+		{"timeout", func(side *openAIPeer) { side.delta(" Delete") }, "Delete"},
+		{"no words", func(side *openAIPeer) { side.captioned(" ") }, ""},
+		{"lead-in", func(side *openAIPeer) { side.captioned("Open my") }, "Open my"},
+		{"stop", func(side *openAIPeer) { side.captioned("Stop.") }, "Stop."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "timeout" {
-				shorten(t, &liveCaptionWait, 20*time.Millisecond)
+				shorten(t, &liveCaptionWait, 100*time.Millisecond)
 			}
 			p := newFastPeer(t)
 			side, live := p.committedWithoutCaption()
 			p.finalize("a")
 			tc.do(side)
+			if tc.want != "" {
+				p.caption(tc.want)
+			}
 			<-live.ctx.Done()
 			p.quiet()
 			p.final("a", "Open my Gmail.")
@@ -316,6 +360,7 @@ func TestLateCaptionWhilePaused(t *testing.T) {
 	p.finalize("a")
 	s.SetPaused(true)
 	side.captioned("Scroll down.")
+	p.caption("Scroll down.")
 	<-live.ctx.Done()
 	p.quiet()
 	s.SetPaused(false)
@@ -336,7 +381,11 @@ func TestLateCaptionRacesFinalTranscript(t *testing.T) {
 		}
 		live := s.turn.awaiting
 		var both sync.WaitGroup
-		both.Go(func() { s.lateCaption(live, "Open my Gmail") })
+		both.Go(func() {
+			s.lateCaption(live, "Open my", false)
+			s.lateCaption(live, "Open my Gmail", false)
+			s.lateCaption(live, "Open my Gmail.", true)
+		})
 		both.Go(func() { fastSpeakFinal(t, s, "a", "Open my Gmail.") })
 		both.Wait()
 		calls := 0
@@ -394,4 +443,79 @@ func TestSettledCaptionNeedsNoDecision(t *testing.T) {
 	if r := p.next(); !strings.Contains(r.body, "Then scroll down") {
 		t.Fatalf("addition is missing from %s", r.body)
 	}
+}
+
+// The microphone can be on before the session is connected. The transcriber
+// must not start connecting only after the primary has been set up.
+func TestFastTranscriberConnectsDuringPrimarySetup(t *testing.T) {
+	for _, tc := range []struct{ name, ack string }{
+		{"accepted", liveAck},
+		{"rejected", `{"type":"error","error":{"code":"invalid_request_error","message":"no"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			warm, gone := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				_, setup, err := conn.Read(ctx)
+				if err != nil {
+					t.Error(err)
+				}
+				if bytes.Contains(setup, []byte("gpt-live-transcribe")) {
+					close(warm)
+					conn.Read(ctx) // until the session hangs up
+					close(gone)
+					return
+				}
+				select {
+				case <-warm:
+				case <-ctx.Done():
+					t.Error("transcriber waited for the primary")
+				}
+				conn.Write(ctx, websocket.MessageText, []byte(tc.ack))
+				conn.Read(ctx)
+			}))
+			defer server.Close()
+			s, err := (OpenAI{URL: server.URL, ResponsesURL: server.URL}).Connect(ctx, SessionConfig{
+				APIKey: "test-key", LiveTranscription: true, ParseCommand: testFastParser,
+			})
+			if (err == nil) != (tc.ack == liveAck) {
+				t.Fatal(err)
+			}
+			if s != nil {
+				s.Close()
+			}
+			select {
+			case <-gone:
+			case <-ctx.Done():
+				t.Fatal("transcriber outlived its session")
+			}
+		})
+	}
+}
+
+func TestFastTranscriberRetriesAfterFailedWarmup(t *testing.T) {
+	p := newFastPeer(t)
+	s := p.Session.(*openAISession)
+	s.audioMu.Lock()
+	first := s.speech.standby
+	s.audioMu.Unlock()
+	p.transcription(`{"type":"error","error":{"code":"server_error","message":"cold"}}`)
+	<-first.ctx.Done()
+	for {
+		s.audioMu.Lock()
+		released := s.speech.standby == nil
+		s.audioMu.Unlock()
+		if released {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p.microphone(1)
+	p.transcription(liveAck)
 }

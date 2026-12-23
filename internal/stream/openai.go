@@ -52,12 +52,6 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 		if err != nil {
 			return nil, err
 		}
-		setup, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		if err := configureOpenAI(setup, asr, transcriptionConfig(false)); err != nil {
-			asr.Close()
-			return nil, redactKey(err, cfg.APIKey)
-		}
 	}
 	lifetime, cancel := context.WithCancel(ctx)
 	s := &openAISession{
@@ -66,6 +60,19 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 		client: client, prompt: cfg.SystemPrompt, tools: cfg.Tools, memory: cfg.Memory,
 		parseCommand: cfg.ParseCommand, localCommand: cfg.LocalCommand,
 		onDecision: cfg.OnDecision, onHeard: cfg.OnHeard,
+	}
+	if asr != nil {
+		if s.FastLoop() {
+			s.warmTranscriber()
+		}
+		setup, done := context.WithTimeout(ctx, 10*time.Second)
+		defer done()
+		if err := configureOpenAI(setup, asr, transcriptionConfig(false)); err != nil {
+			asr.Close()
+			cancel()
+			s.closeSpeech()
+			return nil, redactKey(err, cfg.APIKey)
+		}
 	}
 	s.fastMode.Store(cfg.OpenAIFastMode)
 	if s.memory == nil {
