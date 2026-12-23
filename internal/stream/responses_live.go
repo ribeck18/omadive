@@ -294,6 +294,7 @@ func isDefinitiveProviderError(code, errType string) bool {
 		if strings.Contains(s, "quota") ||
 			strings.Contains(s, "credit") ||
 			strings.Contains(s, "billing") ||
+			strings.Contains(s, "spend_limit") ||
 			strings.Contains(s, "auth") ||
 			strings.Contains(s, "api_key") ||
 			strings.Contains(s, "permission") {

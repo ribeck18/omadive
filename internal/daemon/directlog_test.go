@@ -70,7 +70,8 @@ func TestStopReasons(t *testing.T) {
 	for want, err := range map[string]error{
 		"finished": nil, "spoken-stop": agent.ErrVoiceStop, "mouse": agent.ErrUserMoved, "user": errStopped,
 		"typed": errTyped, "shutdown": errShutdown, "idle": errIdle, "audio-stalled": errAudioStalled,
-		"cancelled": context.Canceled, "connection": fmt.Errorf("read: %w", io.EOF),
+		"provider-rejected": fmt.Errorf("%w: insufficient_quota", stream.ErrProviderRejected),
+		"cancelled":         context.Canceled, "connection": fmt.Errorf("read: %w", io.EOF),
 	} {
 		if got := stopReason(err); got != want {
 			t.Errorf("%v: %s, want %s", err, got, want)

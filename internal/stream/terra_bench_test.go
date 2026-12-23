@@ -230,7 +230,7 @@ func classifyBenchError(err error) (kind string, fatalGlobal bool) {
 	low := strings.ToLower(err.Error())
 	for _, tok := range []string{
 		"credit_balance_exhausted", "insufficient_quota", "billing_hard_limit_reached",
-		"billing_not_active", "account_deactivated", "http 402", "payment required",
+		"billing_not_active", "account_deactivated", "spend_limit", "http 402", "payment required",
 	} {
 		if strings.Contains(low, tok) {
 			return "quota_error", true
@@ -1796,7 +1796,7 @@ func TestTerraBenchMatrixOffline(t *testing.T) {
 	})
 
 	// Verify immediate global abort on quota/auth errors stops ALL arms on the first hit (zero wasted retries).
-	for _, errCode := range []string{"credit_balance_exhausted", "insufficient_quota", "invalid_api_key"} {
+	for _, errCode := range []string{"credit_balance_exhausted", "insufficient_quota", "api_key_spend_limit_exceeded", "invalid_api_key"} {
 		t.Run("global_abort_"+errCode, func(t *testing.T) {
 			var hits atomic.Int64
 			abortSrv := startMockPlainServer(t, key, func(_ context.Context, raw []byte, send func(string)) {

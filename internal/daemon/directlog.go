@@ -48,6 +48,8 @@ func stopReason(err error) string {
 		return "audio-stalled"
 	case errors.Is(err, screen.ErrCaptureStopped):
 		return "capture"
+	case errors.Is(err, stream.ErrProviderRejected):
+		return "provider-rejected"
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	}

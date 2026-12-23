@@ -466,7 +466,7 @@ func (d *Daemon) startVoice(ctx context.Context, cfg config.Config) {
 	d.mu.Unlock()
 	log.Printf("voice ready in %s (%s)", time.Since(t0).Round(time.Millisecond), eng.Provider())
 	d.setState("", func(s *ipc.Status) { s.STT = eng.Provider() })
-	if d.snapshot().State == "error" {
+	if d.direct == nil && d.snapshot().State == "error" {
 		d.setState("idle", nil)
 		d.refreshReady()
 	}

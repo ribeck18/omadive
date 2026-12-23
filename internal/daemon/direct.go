@@ -7,7 +7,9 @@ import (
 	"hash/maphash"
 	"image"
 	"log"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -207,6 +209,23 @@ func (c *directController) idle() {
 	})
 }
 
+func (c *directController) fail(msg string) {
+	log.Print(msg)
+	c.d.setState("error", func(s *ipc.Status) {
+		s.AlwaysLive, s.StreamConnected, s.StreamFPS = false, false, 0
+		s.Error = msg
+	})
+	c.d.server.Publish(ipc.Event{Type: "error", Message: msg})
+}
+
+func redactSecret(msg, key string) string {
+	if key == "" {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, url.QueryEscape(key), "[redacted]")
+	return strings.ReplaceAll(msg, key, "[redacted]")
+}
+
 func (c *directController) stop(cause error) {
 	if r := c.current; r != nil {
 		r.cancel(cause)
@@ -349,8 +368,13 @@ func (r *directRun) run(prev *directRun) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if cause := context.Cause(r.ctx); cause != nil {
+	fatal, rejected := stream.ProviderRejection(r.d.cfg.Provider, err)
+	if rejected {
+		err = fatal
+	}
+	if cause := context.Cause(r.ctx); cause != nil && !(rejected && errors.Is(cause, errAudioStalled)) {
 		err = cause
+		rejected = false
 	}
 	if errors.Is(err, context.Canceled) && r.directController.ctx.Err() != nil {
 		err = errShutdown // the daemon's context can end before shutdown runs
@@ -365,8 +389,9 @@ func (r *directRun) run(prev *directRun) {
 		r.mic.AudioTap(nil)
 	}
 	// Physical takeback ends the task, not the listener. Explicit stop,
-	// shutdown and compositor cancellation never take this path.
-	if r.always && r.directController.ctx.Err() == nil && !errors.Is(err, screen.ErrCaptureStopped) &&
+	// shutdown, compositor cancellation and permanent provider rejections never
+	// take this path.
+	if !rejected && r.always && r.directController.ctx.Err() == nil && !errors.Is(err, screen.ErrCaptureStopped) &&
 		(!r.continuous || errors.Is(err, agent.ErrUserMoved) || errors.Is(err, errAudioStalled) || errors.Is(err, agent.ErrVoiceStop)) {
 		if r.mic == nil {
 			r.idle() // voiceReady will activate the configured listener
@@ -376,10 +401,11 @@ func (r *directRun) run(prev *directRun) {
 		return
 	}
 	r.always = false
-	r.idle()
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, agent.ErrUserMoved) {
-		r.d.fail(friendly(err))
+		r.fail(redactSecret(friendly(err), r.key))
+		return
 	}
+	r.idle()
 }
 
 const (
@@ -628,6 +654,9 @@ func (r *directRun) serve() error {
 		}
 		if r.ctx.Err() != nil || errors.Is(err, agent.ErrVoiceStop) || errors.Is(err, agent.ErrUserMoved) || errors.Is(err, screen.ErrCaptureStopped) || err == nil {
 			return err
+		}
+		if fatal, ok := stream.ProviderRejection(r.d.cfg.Provider, err); ok {
+			return fatal
 		}
 		if !r.continuous && (resume == "" || attempts >= 4) {
 			return fmt.Errorf("stream interrupted: %w", err)

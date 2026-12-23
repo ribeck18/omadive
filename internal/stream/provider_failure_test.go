@@ -21,6 +21,8 @@ func TestTransportsAgreeOnRejections(t *testing.T) {
 	}{
 		{"insufficient_quota", "insufficient_quota", 429, true},
 		{"", "insufficient_quota", 429, true},
+		{"api_key_spend_limit_exceeded", "", 429, true},
+		{"spend_limit_exceeded", "", 429, true},
 		{"credit_balance_exhausted", "", 429, true},
 		{"billing_hard_limit_reached", "invalid_request_error", 400, true},
 		{"invalid_api_key", "invalid_request_error", 401, true},
@@ -118,4 +120,111 @@ func TestHTTPStatusWithoutACode(t *testing.T) {
 		}
 		server.Close()
 	}
+}
+
+func TestProviderRejectionClassification(t *testing.T) {
+	t.Run("spend limit takes precedence over api_key hint and is idempotent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+			code string
+		}{
+			{"http 429 api_key_spend_limit_exceeded", httpFailure(http.StatusTooManyRequests, "api_key_spend_limit_exceeded", "requests", "sk-secret"), "api_key_spend_limit_exceeded"},
+			{"http 429 spend_limit_exceeded", httpFailure(http.StatusTooManyRequests, "spend_limit_exceeded", "", "sk-secret"), "spend_limit_exceeded"},
+			{"ws api_key_spend_limit_exceeded", socketFailure(responseEvent{Code: "api_key_spend_limit_exceeded"}, "sk-secret"), "api_key_spend_limit_exceeded"},
+			{"ws spend_limit_exceeded", socketFailure(responseEvent{Code: "spend_limit_exceeded"}, "sk-secret"), "spend_limit_exceeded"},
+			{"transcription struct", openAIError{Code: "api_key_spend_limit_exceeded", Message: "private text sk-secret"}, "api_key_spend_limit_exceeded"},
+			{"transcription redacted", redactKey(openAIError{Code: "api_key_spend_limit_exceeded", Message: "private text sk-secret"}, "sk-secret"), "api_key_spend_limit_exceeded"},
+			{"transcription spend_limit", openAIError{Code: "spend_limit_exceeded", Message: "private text"}, "spend_limit_exceeded"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := ProviderRejection("openai", tc.err)
+				if !ok || !errors.Is(got, ErrProviderRejected) {
+					t.Fatalf("ProviderRejection(%v) = (%v, %t)", tc.err, got, ok)
+				}
+				msg := got.Error()
+				if !strings.Contains(msg, tc.code) || !strings.Contains(msg, "spend limit") || !strings.Contains(msg, "budget") {
+					t.Fatalf("missing spend limit guidance: %q", msg)
+				}
+				if strings.Contains(msg, "omadive setup") {
+					t.Fatalf("spend limit misclassified as invalid API key: %q", msg)
+				}
+				if strings.Contains(msg, "private") || strings.Contains(msg, "sk-secret") {
+					t.Fatalf("leaked private detail or key: %q", msg)
+				}
+				// Re-applying ProviderRejection or explainRejection must not duplicate the hint.
+				again, ok := ProviderRejection("openai", got)
+				if !ok || again.Error() != msg || explainRejection(got).Error() != msg {
+					t.Fatalf("not idempotent: first=%q second=%q", msg, again)
+				}
+			})
+		}
+	})
+
+	t.Run("transcription and handshake classifications", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			err      error
+			rejected bool
+			wantHint string
+		}{
+			{"transcription quota", openAIError{Code: "insufficient_quota", Message: "private words"}, true, "billing"},
+			{"transcription auth", openAIError{Code: "invalid_api_key", Message: "sk-secret"}, true, "omadive setup"},
+			{"transcription model", openAIError{Code: "model_not_found", Message: "private"}, true, "openai_model"},
+			{"transcription permission", openAIError{Code: "permission_error", Message: "private"}, true, "may use"},
+			{"transcription rate limit", openAIError{Code: "rate_limit_exceeded", Message: "retry soon"}, false, ""},
+			{"transcription server error", openAIError{Code: "server_error", Message: "oops"}, false, ""},
+			{"transcription empty code", openAIError{Code: "", Message: "insufficient_quota"}, false, ""},
+			{"handshake 401", errors.New("stream handshake: HTTP 401 Unauthorized"), true, "omadive setup"},
+			{"handshake 402", errors.New("stream handshake: HTTP 402 Payment Required"), true, "billing"},
+			{"handshake 403", errors.New("stream handshake: HTTP 403 Forbidden"), true, "may use"},
+			{"handshake 404", errors.New("stream handshake: HTTP 404 Not Found"), true, "HTTP 404"},
+			{"handshake 400", errors.New("stream handshake: HTTP 400 Bad Request"), true, "HTTP 400"},
+			{"handshake 429", errors.New("stream handshake: HTTP 429 Too Many Requests"), false, ""},
+			{"handshake 408", errors.New("stream handshake: HTTP 408 Request Timeout"), false, ""},
+			{"handshake 500", errors.New("stream handshake: HTTP 500 Internal Server Error"), false, ""},
+			{"handshake 503", errors.New("stream handshake: HTTP 503 Service Unavailable"), false, ""},
+			{"handshake 307", errors.New("stream handshake: HTTP 307 Temporary Redirect"), false, ""},
+			{"handshake dial", errors.New("stream handshake: connection refused"), false, ""},
+			{"missing key", errors.New("missing OpenAI API key"), true, "omadive setup"},
+			{"invalid output", fmt.Errorf("%w: bad line", errInvalidOutput), false, ""},
+			{"transient responses", httpFailure(http.StatusServiceUnavailable, "server_error", "", "sk-secret"), false, ""},
+			{"rate limit responses", httpFailure(http.StatusTooManyRequests, "rate_limit_exceeded", "requests", "sk-secret"), false, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := ProviderRejection("openai", tc.err)
+				if ok != tc.rejected {
+					t.Fatalf("ProviderRejection(%v) = (%v, %t), want rejected=%t", tc.err, got, ok, tc.rejected)
+				}
+				if !tc.rejected {
+					return
+				}
+				if !errors.Is(got, ErrProviderRejected) {
+					t.Fatalf("classified rejection does not wrap ErrProviderRejected: %v", got)
+				}
+				msg := got.Error()
+				if !strings.Contains(msg, tc.wantHint) {
+					t.Fatalf("error %q missing %q", msg, tc.wantHint)
+				}
+				if strings.Contains(msg, "private") || strings.Contains(msg, "sk-secret") {
+					t.Fatalf("error leaked private detail or secret: %q", msg)
+				}
+			})
+		}
+	})
+
+	t.Run("non-OpenAI providers are never classified as OpenAI rejections", func(t *testing.T) {
+		errs := []error{
+			fmt.Errorf("%w: insufficient_quota", ErrProviderRejected),
+			openAIError{Code: "api_key_spend_limit_exceeded", Message: "blocked"},
+			errors.New("stream handshake: HTTP 401 Unauthorized"),
+		}
+		for _, provider := range []string{"gemini", "openrouter", ""} {
+			for _, err := range errs {
+				if got, ok := ProviderRejection(provider, err); ok || got != nil {
+					t.Fatalf("ProviderRejection(%q, %v) = (%v, %t), want (nil, false)", provider, err, got, ok)
+				}
+			}
+		}
+	})
 }
