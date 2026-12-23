@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"image"
 	"log"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -315,6 +317,7 @@ type directRun struct {
 	waiting         bool
 	waitSince       time.Time
 	session         stream.Session
+	progress        *progress // of this session, nil between connections
 	armTask         func()
 	screen          screen.Stream
 }
@@ -384,9 +387,187 @@ const (
 	maxWaitIdleGrace = time.Hour + typedIdleTimeout
 )
 
+const (
+	// A frame is reported just after it was sent, when a look at it may have
+	// begun already. The fast loop leaves more time than this between looks.
+	frameSlack = 250 * time.Millisecond
+	// It skips a change that reverts this soon after a look.
+	flickerGap = time.Second
+	// Enough to find the frame of the last look once the screen is still.
+	frameHistory = 64
+)
+
+var frameSeed = maphash.MakeSeed()
+
+// progress tells a typed request that is watching the screen, or still being
+// typed out, from one that hangs. Sessions report decisions with their own
+// lock held, and the meter asks with the controller locked. So mu is a leaf.
+// Nothing that takes another lock of the daemon or session may run under it.
+type progress struct {
+	mu   sync.Mutex
+	last time.Time // latest finished decision or typed piece
+
+	// The model looked and chose to wait. A still screen gets no further
+	// looks, so silence is fine for as long as it stays that way. A new
+	// screen gets one, and its decision is due.
+	watching bool
+	due      time.Time // since when a decision is, zero if none
+	looked   time.Time // when the newest look that chose to wait began
+
+	began  time.Time // first frame, no look can be older
+	frames []sentScreen
+	typing map[string]*typedText
+}
+
+type sentScreen struct {
+	sum uint64
+	at  time.Time
+}
+
+type typedText struct {
+	text *stream.TextStream
+	size int
+}
+
+// decided takes any report for OnDecision. Only a completed look can end in
+// waiting. A cancelled sibling or the usage of a drained lane says nothing
+// about the request.
+func (p *progress) decided(m stream.DecisionTiming) {
+	if m.Revision != 0 {
+		return
+	}
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch m.Outcome {
+	case "completed":
+	case "failed":
+		// Another look is running or about to, or the session ends.
+		if p.watching && p.due.IsZero() {
+			p.due = now
+		}
+		return
+	default:
+		return
+	}
+	p.last = now
+	escalated := len(m.Calls) == 1 && m.Calls[0] == "escalate"
+	switch {
+	case m.Transport == "preview": // a close-up for an action in progress
+	case m.Dropped == "yield", escalated && m.Effort == "low":
+		// There is no effort above low, so that is the same as waiting.
+		p.watching = true
+		for _, at := range []time.Time{now.Add(-m.Elapsed), p.began} {
+			if at.After(p.looked) {
+				p.looked = at
+			}
+		}
+		if n := len(p.frames); n == 0 || p.seen(p.frames[n-1].sum) {
+			p.due = time.Time{}
+		} else {
+			p.due = now
+		}
+	case escalated:
+		p.watching, p.due = true, now // looks again right away
+	default:
+		p.watching = false
+	}
+}
+
+// Under mu. Reports whether the newest look could have been at this screen.
+func (p *progress) seen(sum uint64) bool {
+	return slices.ContainsFunc(p.frames, func(f sentScreen) bool {
+		return f.sum == sum && f.at.Sub(p.looked) <= frameSlack
+	})
+}
+
+// frame follows what was sent. Heartbeats repeat the same pixels.
+func (p *progress) frame(jpeg []byte) {
+	sum, now := maphash.Bytes(frameSeed, jpeg), time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.frames)
+	if n == 0 {
+		p.began = now
+	} else if p.frames[n-1].sum == sum {
+		return
+	}
+	if p.watching {
+		if now.Sub(p.looked) < flickerGap && p.seen(sum) {
+			p.due = time.Time{}
+		} else if p.due.IsZero() {
+			p.due = now
+		}
+	}
+	if n == frameHistory {
+		p.frames = slices.Delete(p.frames, 0, 1)
+	}
+	p.frames = append(p.frames, sentScreen{sum, now})
+}
+
+// acting ends the watch, before the action runs and so before any look that
+// follows it.
+func (p *progress) acting(id string, text *stream.TextStream) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.watching = false
+	if text != nil {
+		if p.typing == nil {
+			p.typing = make(map[string]*typedText)
+		}
+		p.typing[id] = &typedText{text: text}
+	}
+}
+
+func (p *progress) acted(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.typing, id)
+}
+
+// piece is called before each piece of a streamed text is typed. That can
+// take longer than writing it did.
+func (p *progress) piece() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.typing) > 0 {
+		p.last = time.Now()
+	}
+}
+
+// interrupted forgets the watch. The next look decides again.
+func (p *progress) interrupted() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.watching = false
+}
+
+// activity returns when the request last made progress, now if it is fine as
+// it is, and zero if there is nothing to go by.
+func (p *progress) activity(now time.Time) time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, t := range p.typing {
+		if n := len(t.text.Written()); n > t.size {
+			t.size, p.last = n, now
+		}
+	}
+	switch {
+	case !p.watching || p.last.After(p.due) && !p.due.IsZero():
+		return p.last
+	case p.due.IsZero():
+		return now
+	}
+	return p.due
+}
+
 // The idle timeout applies only to a single typed request while paused.
 // Intentional timed waits (up to 1h), holds, and user mouse pauses suspend
-// the 30s idle cutoff until control returns.
+// the 30s idle cutoff until control returns. Watching the screen and typing
+// out a long text go on for as long as progress sees them do so.
 func (r *directRun) meter(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -405,6 +586,9 @@ func (r *directRun) meter(ctx context.Context) {
 				return
 			}
 			if !r.continuous {
+				if at := r.progress.activity(now); at.After(r.lastActivity) {
+					r.lastActivity = at
+				}
 				switch {
 				case r.paused:
 					r.lastActivity = now
@@ -524,6 +708,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		}
 		prompt = stream.FastPrompt("", fastCatalog, cfg.DesktopContext)
 	}
+	live, logged := new(progress), logDecision(cfg.Provider)
 	scfg := stream.SessionConfig{
 		APIKey:            r.key,
 		Model:             r.model,
@@ -532,8 +717,11 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		LiveTranscription: cfg.Provider == "openai" && r.continuous,
 		OpenAIFastMode:    cfg.Provider == "openai" && cfg.OpenAIFastMode,
 		Memory:            r.memory,
-		OnDecision:        logDecision(cfg.Provider),
-		OnHeard:           logHeard(cfg.Provider),
+		OnDecision: func(m stream.DecisionTiming) {
+			live.decided(m)
+			logged(m)
+		},
+		OnHeard: logHeard(cfg.Provider),
 	}
 	if r.fastLoop {
 		scfg.ParseCommand = agent.ParseFastCommand
@@ -558,12 +746,12 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	}
 	defer s.Close()
 	r.mu.Lock()
-	r.session = s
+	r.session, r.progress = s, live
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		if r.session == s {
-			r.session = nil
+			r.session, r.progress = nil, nil
 		}
 		r.mu.Unlock()
 	}()
@@ -670,7 +858,10 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	loop.CapturePoint = nil
 	loop.FreshFrame = nil
 	if loop.GroundClicks && r.d.hypr != nil {
-		loop.FocusedWindow = r.d.hypr.ActiveWindow
+		loop.FocusedWindow = func() (*hypr.Window, error) {
+			live.piece()
+			return r.d.hypr.ActiveWindow()
+		}
 		loop.CaptureLabel = r.captureLabel
 		loop.OwnAreas = r.d.companionOn
 		loop.IgnoreTarget = func(shot *screen.Shot, x, y float64) bool {
@@ -698,6 +889,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			speaking, ready := r.speaking, r.ready
 			r.mu.Unlock()
 			if paused {
+				live.interrupted()
 				r.d.endDrive()
 				r.d.setState("paused", nil)
 				return
@@ -731,7 +923,12 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		}
 	}
 	loop.FrameInterval = time.Duration(float64(time.Second) / directFPS(cfg))
-	loop.OnFrame = func(*screen.Shot) { r.frames.Add(1) }
+	loop.OnFrame = func(shot *screen.Shot) {
+		r.frames.Add(1)
+		if !r.continuous {
+			live.frame(shot.JPEG)
+		}
+	}
 	loop.OnStream = func(e stream.Event) {
 		if ctx.Err() != nil {
 			return
@@ -803,6 +1000,8 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			if e.Final {
 				heard()
 			}
+		case stream.EventToolCall:
+			live.acting(e.ID, e.Typing)
 		case stream.EventTurnEnd:
 			if e.Live == 0 {
 				heard()
@@ -845,6 +1044,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		r.d.onAgentEvent(e)
 	}
 	loop.OnTiming = func(t agent.StreamTiming) {
+		live.acted(t.ID)
 		r.mu.Lock()
 		r.waiting = false
 		if !r.ready {
