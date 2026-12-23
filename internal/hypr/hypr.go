@@ -132,6 +132,7 @@ type Monitor struct {
 	Y         int     `json:"y"`
 	Focused   bool    `json:"focused"`
 	Transform int     `json:"transform"`
+	Disabled  bool    `json:"disabled,omitempty"`
 }
 
 // LogicalSize returns the size in logical coordinates (rotation aware).
@@ -170,21 +171,25 @@ func (c *Client) Monitors() ([]Monitor, error) {
 	return m, err
 }
 
-// FocusedMonitor returns the focused output (first one if none flagged).
+// FocusedMonitor returns the focused output (first active one if none flagged).
 func (c *Client) FocusedMonitor() (Monitor, error) {
 	ms, err := c.Monitors()
 	if err != nil {
 		return Monitor{}, err
 	}
-	if len(ms) == 0 {
-		return Monitor{}, errors.New("hypr: no monitors")
+	active := ActiveMonitors(ms)
+	if len(active) == 0 {
+		if len(ms) == 0 {
+			return Monitor{}, errors.New("hypr: no monitors")
+		}
+		return Monitor{}, errors.New("hypr: no active monitors")
 	}
-	for _, m := range ms {
+	for _, m := range active {
 		if m.Focused {
 			return m, nil
 		}
 	}
-	return ms[0], nil
+	return active[0], nil
 }
 
 // ActiveWindow returns the focused window, or nil when none.
