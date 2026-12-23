@@ -134,7 +134,7 @@ The memory of earlier requests described above is separate. It is never written 
 
 ## Settings
 
-Run `omadive config` to bring `~/.config/omadive/config.toml` up to date and print its path. Every setting is explained in the file. These are the ones people change most, with their defaults:
+Run `omadive config` to bring `~/.config/omadive/config.toml` up to date and print its path. Every setting is explained in the file. If an older version of Omadive generated yours, this also removes settings that no longer exist and refreshes the comments. Your active settings are kept and the old file is saved beside it as `config.toml.bak`, which is the only place comments you added yourself are kept. The same update runs when Omadive starts. These are the ones people change most, with their defaults:
 
 ```toml
 provider = "openai"

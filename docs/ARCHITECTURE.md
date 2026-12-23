@@ -541,6 +541,12 @@ Key lookup prefers the environment, then Secret Service with service
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter` | `api_key` |
 | Deepgram | `DEEPGRAM_API_KEY` | `deepgram` | `deepgram_api_key` |
 
+`config.Sync` runs at startup and from `omadive config`. It appends settings
+the file lacks, and rebuilds an outdated generated file from the template
+after backing it up. Hand-written files and files with unknown settings are
+only appended to. When removing a setting, add its key to `retired` in
+[`template.go`](../internal/config/template.go) so old files lose it.
+
 ## Packaging
 
 `packaging/PKGBUILD` builds `/usr/bin/omadive` (cgo, links the sherpa-onnx shared
