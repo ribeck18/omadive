@@ -53,6 +53,19 @@ type Hands struct {
 	Start func(name string, args ...string) error
 	// NewWindowWorkspace reports whether new windows should use an empty workspace.
 	NewWindowWorkspace func() bool
+	// Monitors lists the compositor's outputs.
+	Monitors func() ([]hypr.Monitor, error)
+	// FocusMonitor dispatches focus to a validated monitor name.
+	FocusMonitor func(ctx context.Context, name string) error
+	// Draw displays a temporary click-through annotation or clears active ones.
+	Draw func(ctx context.Context, spec DrawSpec) error
+	// PauseSignal, when non-nil, returns a channel closed when execution is
+	// paused. Timed holds and desktop actions abort immediately and release
+	// any held inputs.
+	PauseSignal func() <-chan struct{}
+	// BeforeHold runs right before hold_key presses any key. If it returns a
+	// non-nil cleanup, hold_key defers cleanup even on failure or cancellation.
+	BeforeHold func(ctx context.Context, combo string, duration time.Duration) (cleanup func(), err error)
 
 	mu       sync.Mutex
 	expected [2]float64 // where Omadive last put the cursor (global logical)
@@ -112,6 +125,25 @@ func (a Action) Summary() string {
 		return "type " + clip(a.Text, 40)
 	case "key":
 		return a.Keys
+	case "hold_key":
+		return fmt.Sprintf("hold %s (%d ms)", strings.TrimSpace(a.Keys), a.Ms)
+	case "hold_button":
+		return fmt.Sprintf("hold %s button (%d ms)", buttonName(a.Button), a.Ms)
+	case "monitors":
+		return "list monitors"
+	case "monitor":
+		if t := strings.TrimSpace(a.Text); t != "" {
+			return "focus monitor " + clip(t, 40)
+		}
+		return "focus monitor"
+	case "draw":
+		if strings.EqualFold(strings.TrimSpace(a.Text), "clear") {
+			return "clear drawings"
+		}
+		if s := strings.TrimSpace(a.Text); s != "" {
+			return "draw " + clip(s, 30)
+		}
+		return "draw"
 	case "launch":
 		return "open " + a.App
 	case "browser_new_window":
@@ -156,9 +188,9 @@ func settle(op string) time.Duration {
 		return 1000 * time.Millisecond
 	case "omarchy":
 		return 500 * time.Millisecond
-	case "key":
+	case "key", "hold_key", "monitor":
 		return 300 * time.Millisecond
-	case "click", "double_click", "right_click", "middle_click", "browser_click", "browser_type", "drag":
+	case "click", "double_click", "right_click", "middle_click", "browser_click", "browser_type", "drag", "hold_button":
 		return 250 * time.Millisecond
 	case "scroll":
 		return 200 * time.Millisecond
@@ -175,6 +207,8 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 }
 
 func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) (string, error) {
+	ctx, stop := h.actionContext(ctx)
+	defer stop()
 	if err := context.Cause(ctx); err != nil {
 		return "", err
 	}
@@ -258,6 +292,21 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 			return "", fmt.Errorf("key needs keys")
 		}
 		return "ok", keys.Combo(combo)
+
+	case "hold_key":
+		return h.holdKey(ctx, keys, a)
+
+	case "hold_button":
+		return h.holdButton(ctx, keys, a, shot)
+
+	case "monitors":
+		return h.listMonitors(ctx)
+
+	case "monitor":
+		return h.switchMonitor(ctx, a)
+
+	case "draw":
+		return h.draw(ctx, a, shot)
 
 	case "wait":
 		ms := a.Ms
@@ -347,7 +396,7 @@ func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.
 			return err
 		}
 		t := float64(i) / steps
-		if err := h.setCursor(sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
+		if err := h.setCursorCtx(ctx, sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
 			return err
 		}
 		if !h.FastMode {
@@ -362,7 +411,7 @@ func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.
 func PointerTarget(a Action, shot *screen.Shot) (float64, float64, bool) {
 	x, y := a.X, a.Y
 	switch a.Op {
-	case "click", "double_click", "right_click", "middle_click", "move", "scroll":
+	case "click", "double_click", "right_click", "middle_click", "move", "scroll", "hold_button":
 	case "drag":
 		x, y = a.EndX, a.EndY
 	default:
@@ -386,6 +435,12 @@ func (h *Hands) moveTo(ctx context.Context, a Action, shot *screen.Shot) error {
 	return h.moveAndCheck(ctx, a, shot, nil)
 }
 
+// contextPointer is an optional Pointer extension that cancels an in-flight
+// glide immediately when ctx ends (e.g. user mouse takeover).
+type contextPointer interface {
+	MoveCursorContext(ctx context.Context, x, y float64) error
+}
+
 // The overlay draws a second cursor into screenshots. Keep that drawing
 // away from the label during the last on-screen check after a real warp.
 type deferredCursor interface {
@@ -399,7 +454,17 @@ type deferredCursor interface {
 
 var errCursorMiss = errors.New("cursor did not reach the requested target")
 
+func (h *Hands) pointerMove(ctx context.Context) func(x, y float64) error {
+	if cp, ok := h.Pointer.(contextPointer); ok {
+		return func(x, y float64) error { return cp.MoveCursorContext(ctx, x, y) }
+	}
+	return h.Pointer.MoveCursor
+}
+
 func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) error {
+	if h.Pointer == nil {
+		return fmt.Errorf("pointer unavailable")
+	}
 	if a.X == nil || a.Y == nil {
 		return fmt.Errorf("needs x and y")
 	}
@@ -407,7 +472,7 @@ func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, a
 		return fmt.Errorf("no screenshot to map coordinates")
 	}
 	gx, gy := a.global(shot, *a.X, *a.Y)
-	move := h.Pointer.MoveCursor
+	move := h.pointerMove(ctx)
 	if quiet, ok := h.Pointer.(deferredCursor); ok && afterHover != nil {
 		move = quiet.MoveUnpublished
 	}
@@ -438,6 +503,10 @@ func (h *Hands) setCursor(x, y float64) error {
 	return h.trackCursor(x, y, h.Pointer.MoveCursor)
 }
 
+func (h *Hands) setCursorCtx(ctx context.Context, x, y float64) error {
+	return h.trackCursor(x, y, h.pointerMove(ctx))
+}
+
 func (h *Hands) trackCursor(x, y float64, move func(float64, float64) error) error {
 	h.mu.Lock()
 	h.expected = [2]float64{x, y}
@@ -463,6 +532,9 @@ func (h *Hands) settled() (uint64, bool) {
 // actions that may legitimately warp it, e.g. switching workspaces). It does
 // nothing while Omadive is moving the cursor itself.
 func (h *Hands) Rebaseline() {
+	if h.Pointer == nil {
+		return
+	}
 	gen, ok := h.settled()
 	if !ok {
 		return
