@@ -28,9 +28,11 @@ func TestFastSpeechSpokenStopHoldsAndCancelsAtSpeechEnd(t *testing.T) {
 
 		l1, _ := h.startSpeech(t, "u1")
 		h.speakPartial(t, l1, "u1", "Press Tab then Return", "Press Tab then Return")
+		// Take the live look before speech ends. A look that only starts afterwards
+		// answers the finished request, and "Stop" cancels it.
+		req := h.nextSSEReq(t)
 		h.stopTalking(t, "u1")
 
-		req := h.nextSSEReq(t)
 		s := req.openStream()
 		defer s.release()
 		s.delta("key Tab\nkey Return\n")
@@ -144,8 +146,10 @@ func TestFastSpeechSpokenStopHoldsAndCancelsAtSpeechEnd(t *testing.T) {
 
 		l1, _ := h.startSpeech(t, "u1")
 		h.speakPartial(t, l1, "u1", "Press Tab then Return", "Press Tab then Return")
-		h.stopTalking(t, "u1")
+		// Take the live look before speech ends. A look that only starts afterwards
+		// answers the finished request, and "Stop" cancels it.
 		req := h.nextSSEReq(t)
+		h.stopTalking(t, "u1")
 		s := req.openStream()
 		defer s.release()
 		h.sendFinal(t, "u1", "Press Tab then Return")
@@ -172,6 +176,40 @@ func TestFastSpeechSpokenStopHoldsAndCancelsAtSpeechEnd(t *testing.T) {
 		waitVoiceStop(t, h.runDone)
 		s.delta("key Down\n")
 		s.release()
+		h.stop()
+
+		if got := h.keys.snapshot(); len(got) != 0 {
+			t.Fatalf("expected zero keys executed after stop, got %v", got)
+		}
+		if got := h.reqCount.Load(); got != 1 {
+			t.Fatalf("expected 1 model request, got %d", got)
+		}
+	})
+
+	t.Run("stop cancels the look at the finished request", func(t *testing.T) {
+		h := newFastSpeechHarness(t, true)
+
+		// Without a live caption, the only look starts on the final transcript.
+		h.startSpeech(t, "u1")
+		h.stopTalking(t, "u1")
+		h.sendFinal(t, "u1", "Press Tab then Return")
+		req := h.nextSSEReq(t)
+		s := req.openStream()
+		defer s.release()
+
+		l2, start2 := h.startSpeech(t, "u2")
+		if !start2.Continues {
+			t.Fatalf("expected continued speech for u2, got %+v", start2)
+		}
+		h.speakPartial(t, l2, "u2", "Stop.", "Stop.")
+		streamRead(t, req.cancelled())
+		s.delta("key Tab\nkey Return\n")
+
+		h.primary.send(t, map[string]any{
+			"type":    "input_audio_buffer.committed",
+			"item_id": "u2",
+		})
+		waitVoiceStop(t, h.runDone)
 		h.stop()
 
 		if got := h.keys.snapshot(); len(got) != 0 {

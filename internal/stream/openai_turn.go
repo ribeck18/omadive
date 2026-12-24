@@ -434,11 +434,12 @@ func (s *openAISession) handle(b []byte) error {
 		if s.FastLoop() {
 			s.onFastSpeechCommitted(t)
 		}
+		wait := finalTranscriptWait
 		s.workers.Go(func() {
 			select {
 			case <-t.ctx.Done():
 				return
-			case <-time.After(finalTranscriptWait):
+			case <-time.After(wait):
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				if t == s.turn && t.id == e.ItemID && !t.transcribed {
