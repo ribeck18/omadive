@@ -8,7 +8,7 @@ One manifest, three kinds:
 | kind | entry | what it is |
 |---|---|---|
 | `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor, the reply card (`ReplyCard.qml`) and the floating pill (`Pill.qml`) and click-through drawings (`Annotations.qml`) |
-| `bar-widget` | `BarWidget.qml` | status glyph and popup (provider, stream health, transcript, reply, listening switch, Stop, Start) |
+| `bar-widget` | `BarWidget.qml` | status glyph and popup (provider, stream health, transcript, reply, listening switch, Stop, Start, estimated cost) |
 | `overlay` | `CommandBar.qml` | typed command bar |
 
 The service subscribes once with `{"v":1,"cmd":"subscribe","annotations":true}`
@@ -29,8 +29,8 @@ temporarily hands control back to you. It keeps listening if the microphone
 was on. After two seconds of stillness the task resumes from a new image.
 Use **Stop** to prevent it from resuming.
 
-When the plugin is linked to a checkout, **Start** uses the newer executable
-from `bin/omadive` or `omadive` in that checkout. Packaged plugins and
+When the plugin is linked to a checkout, **Start** uses the newest executable
+of `bin/omadive`, `bin/omadive-fast` and `omadive` in that checkout. Packaged plugins and
 checkouts without a build use `omadive` from the shell's PATH.
 
 Continuous listening shares microphone audio with OpenAI, which also
@@ -39,6 +39,14 @@ including a typed request while listening is paused. The tooltip and popup
 show its recent frame rate. A still screen can drop to 0 FPS while the
 session is connected. If a command fails, the popup shows the daemon's
 reason for eight seconds or until the next command.
+
+With OpenAI, the bottom of the popup shows the estimated cost per active
+minute and for the session, then the cost of canceled requests, the share of
+input tokens read from cache, and the reasoning effort and service tier. A dash
+means unknown. A **Partial** label and `+` mean some charges are missing, so
+the real cost is higher. The figures come from the daemon's `status.usage`.
+The plugin makes no billing requests, stores nothing, and hides the section
+when the daemon disconnects or sends no estimate.
 
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`

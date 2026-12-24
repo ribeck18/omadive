@@ -50,6 +50,11 @@ status = {"state": "idle", "ready": True, "model": models[args.provider],
           "transcript": "", "reply": "", "error": "", "step": 0, "since": int(time.time() * 1000),
           "always_on": not direct, "hearing": False,
           "pill": {"enabled": not args.no_pill, "character": args.character, "palette": args.palette, "position": args.pill_position}}
+if direct:
+    status["usage"] = {"session_usd": 2.91, "active_per_min": 0.48, "active_seconds": 365, "session_seconds": 416,
+                       "input_tokens": 4593788, "cached_tokens": 2348893, "cache_write_tokens": 1999014,
+                       "canceled_usd": 1.86, "speech_usd": 0.06, "decisions": 322,
+                       "incomplete": False, "missing": 0, "effort": "low", "tier": "fast"}
 
 m = re.match(r"(\d+)x(\d+)(?:\+(-?\d+)\+(-?\d+))?$", args.screen)
 if not m:
