@@ -13,9 +13,13 @@ var explicitCache = map[string]string{"mode": "explicit"}
 // four writes for the history of the current request.
 func (req *responseRequest) addFastPrefix(prompt string, memory *Memory) (hasPast bool, version uint64) {
 	if prompt != "" {
-		req.Input = append(req.Input, fastDeveloperMessage(prompt))
-		if req.Model == terraModel {
-			req.PromptCacheOptions = explicitCache
+		if req.openRouter {
+			req.Input = append(req.Input, openRouterDeveloperMessage(prompt))
+		} else {
+			req.Input = append(req.Input, fastDeveloperMessage(prompt))
+			if req.Model == terraModel {
+				req.PromptCacheOptions = explicitCache
+			}
 		}
 	}
 	past, last, version := memory.render()

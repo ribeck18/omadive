@@ -124,19 +124,25 @@ type openAISession struct {
 	inferFn      func(context.Context, *desktopTurn, uint64, decision) (responseOutput, error)
 
 	// Audio never waits on HTTP. If both locks are needed, take audioMu first.
-	audioMu sync.Mutex
-	pcm     pcm24
-	speech  openAISpeech
+	audioMu        sync.Mutex
+	pcm            pcm24
+	speech         openAISpeech
+	routerSpeech   routerSpeech
+	inworld        bool // true only when s.asr is a live Inworld STT socket
+	externalSpeech bool // true for OpenRouter sessions (including local Parakeet)
 
-	mu        sync.Mutex
-	workers   sync.WaitGroup
-	prompt    string
-	promptVer uint64
-	frame     picture
-	memory    *Memory
-	turn      *desktopTurn
-	paused    bool
-	localSeq  uint64
+	mu            sync.Mutex
+	workers       sync.WaitGroup
+	prompt        string
+	promptVer     uint64
+	orPrompt      string
+	orPromptVer   uint64
+	orPromptReady bool
+	frame         picture
+	memory        *Memory
+	turn          *desktopTurn
+	paused        bool
+	localSeq      uint64
 
 	onDecision func(DecisionTiming)
 	onHeard    func(Heard)
@@ -198,8 +204,12 @@ func (s *openAISession) run() {
 		for s.ctx.Err() == nil {
 			b, err := s.asr.read(s.ctx)
 			if err == nil {
-				s.asrUsage.observe(b)
-				err = s.handle(b)
+				if s.inworld {
+					err = s.handleInworld(b)
+				} else {
+					s.asrUsage.observe(b)
+					err = s.handle(b)
+				}
 			}
 			if err != nil {
 				// Ends the session, but not before the executor has the error.
@@ -207,7 +217,9 @@ func (s *openAISession) run() {
 				break
 			}
 		}
-		s.asrUsage.finish()
+		if !s.inworld {
+			s.asrUsage.finish()
+		}
 	}
 	<-s.ctx.Done()
 	s.Close()
@@ -285,7 +297,7 @@ func configureOpenAI(ctx context.Context, s *socket, session map[string]any) err
 	}
 }
 
-func (s *openAISession) LiveTranscription() bool { return s.asr != nil }
+func (s *openAISession) LiveTranscription() bool { return s.asr != nil || s.externalSpeech }
 
 func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 	if len(pcm)%2 != 0 {
@@ -298,6 +310,9 @@ func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 	defer s.audioMu.Unlock()
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
+	}
+	if s.inworld {
+		return sendInworld(ctx, s.asr, pcm)
 	}
 	data := s.pcm.resample(pcm)
 	s.feedSpeech(data)

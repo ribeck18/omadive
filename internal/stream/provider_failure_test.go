@@ -213,17 +213,42 @@ func TestProviderRejectionClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("non-OpenAI providers are never classified as OpenAI rejections", func(t *testing.T) {
+	t.Run("unsupported providers are never classified as rejections", func(t *testing.T) {
 		errs := []error{
 			fmt.Errorf("%w: insufficient_quota", ErrProviderRejected),
 			openAIError{Code: "api_key_spend_limit_exceeded", Message: "blocked"},
 			errors.New("stream handshake: HTTP 401 Unauthorized"),
 		}
-		for _, provider := range []string{"gemini", "openrouter", ""} {
+		for _, provider := range []string{"gemini", ""} {
 			for _, err := range errs {
 				if got, ok := ProviderRejection(provider, err); ok || got != nil {
 					t.Fatalf("ProviderRejection(%q, %v) = (%v, %t), want (nil, false)", provider, err, got, ok)
 				}
+			}
+		}
+	})
+
+	t.Run("openrouter classifies OpenRouter rejections and ignores OpenAI transcription errors", func(t *testing.T) {
+		if got, ok := ProviderRejection("openrouter", openAIError{Code: "api_key_spend_limit_exceeded", Message: "blocked"}); ok || got != nil {
+			t.Fatalf("openrouter must not classify OpenAI transcription errors: (%v, %t)", got, ok)
+		}
+		for _, tc := range []struct {
+			err      error
+			wantHint string
+		}{
+			{errors.New("stream handshake: HTTP 401 Unauthorized"), "omadive setup"},
+			{errors.New("stream handshake: HTTP 402 Payment Required"), "credits"},
+			{errors.New("stream handshake: HTTP 403 Forbidden"), "realtime STT"},
+			{errors.New("missing OpenRouter API key"), "omadive setup"},
+			{inworldError{Code: []byte("402"), Message: "private sk-secret"}, "credits"},
+			{errors.New("Inworld transcription 403: private detail"), "realtime STT"},
+		} {
+			got, ok := ProviderRejection("openrouter", tc.err)
+			if !ok || !errors.Is(got, ErrProviderRejected) || !strings.Contains(got.Error(), tc.wantHint) {
+				t.Fatalf("ProviderRejection(openrouter, %v) = (%v, %t), want hint %q", tc.err, got, ok, tc.wantHint)
+			}
+			if strings.Contains(got.Error(), "private") || strings.Contains(got.Error(), "sk-secret") {
+				t.Fatalf("leaked private detail: %q", got.Error())
 			}
 		}
 	})

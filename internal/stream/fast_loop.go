@@ -71,23 +71,26 @@ type fastRound struct {
 
 	failures  int       // looks that failed since one last succeeded
 	invalidAt time.Time // the first malformed one of them, retried once
+	escalated bool      // OpenRouter: model-requested escalate already used in this round
 	closed    bool
 }
 
 // fastCandidate represents one in-flight look within a fastRound and implements
 // callSink plus commandParser() for plaintext SSE/WS transports.
 type fastCandidate struct {
-	s         *openAISession
-	t         *desktopTurn
-	round     *fastRound
-	ctx       context.Context
-	cancel    context.CancelCauseFunc
-	effort    string // effective effort snapshotted for this entire look
-	promptVer uint64
-	asked     string
-	frame     picture
-	revision  uint64
-	started   time.Time
+	s          *openAISession
+	t          *desktopTurn
+	round      *fastRound
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	effort     string // effective effort snapshotted for this entire look
+	wireEffort string // OpenRouter request-level reasoning effort (empty for OpenAI)
+	model      string // OpenRouter model ID used for this look (empty for OpenAI)
+	promptVer  uint64
+	asked      string
+	frame      picture
+	revision   uint64
+	started    time.Time
 
 	// Winner-only state, protected by s.mu.
 	sent        map[string]bool
@@ -96,6 +99,16 @@ type fastCandidate struct {
 	openStream  *TextStream
 	openStreams []*TextStream
 	broken      bool
+}
+
+func (c *fastCandidate) reportedEffort(observed string) string {
+	if c.s.client.openRouter {
+		if observed != "" && observed != "unspecified" {
+			return observed
+		}
+		return c.wireEffort
+	}
+	return c.effort
 }
 
 func (c *fastCandidate) abortOpenStreams(err error) {
@@ -1015,20 +1028,26 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 	effort = capEffort(effort)
 	r.lastLookFrame, r.lastLookFrom = frame.jpeg, frame.source
 	d, promptVer := s.fastDecision(t, r, effort, nudge, frame.jpeg)
+	var model, wireEffort string
+	if s.client.openRouter {
+		model, wireEffort = d.request.Model, d.request.Reasoning["effort"]
+	}
 	cctx, ccancel := context.WithCancelCause(r.ctx)
 	now := time.Now()
 	c := &fastCandidate{
-		s:         s,
-		t:         t,
-		round:     r,
-		ctx:       cctx,
-		cancel:    ccancel,
-		effort:    effort,
-		promptVer: promptVer,
-		asked:     r.asked,
-		frame:     frame,
-		revision:  r.revision,
-		started:   now,
+		s:          s,
+		t:          t,
+		round:      r,
+		ctx:        cctx,
+		cancel:     ccancel,
+		effort:     effort,
+		wireEffort: wireEffort,
+		model:      model,
+		promptVer:  promptVer,
+		asked:      r.asked,
+		frame:      frame,
+		revision:   r.revision,
+		started:    now,
 	}
 	d.sink = c
 	r.candidates[c] = struct{}{}
@@ -1046,16 +1065,27 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 }
 
 // Under s.mu. Snapshots all inputs consistently for a single fast-loop look.
-// Top-level reasoning.effort is always "none"; effective effort transitions use
-// configuration_update items before changed user content to preserve the
-// developer prefix cache across none -> low -> none.
+// On OpenAI, top-level reasoning.effort is always "none" and effective effort
+// transitions use configuration_update items before changed user content to
+// preserve the developer prefix cache across none -> low -> none.
+// On OpenRouter, the request is stateless: configuration_update and OpenAI
+// cache metadata are omitted, and effective model and reasoning effort are set
+// at request level (medium maps to deep_model + deep_reasoning).
 func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge string, jpeg []byte) (decision, uint64) {
 	effort = capEffort(effort)
 	prompt, promptVer := s.prompt, s.promptVer
 	client := s.requestClient()
-	// Top-level reasoning.effort stays "none", top-level instructions stays
-	// empty (developer message is item 0), and no JSON tools are offered.
-	req := client.request("", fastEffortNone, nil)
+	var req responseRequest
+	if client.openRouter {
+		model, wireEffort := client.openRouterTarget(effort)
+		req = client.request("", wireEffort, nil)
+		req.Model = model
+		prompt = s.openRouterPromptLocked()
+	} else {
+		// Top-level reasoning.effort stays "none", top-level instructions stays
+		// empty (developer message is item 0), and no JSON tools are offered.
+		req = client.request("", fastEffortNone, nil)
+	}
 	hasPast, memory := req.addFastPrefix(prompt, s.memory)
 
 	words, focus := r.asked, r.focus
@@ -1063,15 +1093,23 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge
 	req.Input = append(req.Input, userMessage(opening, ""))
 	history := len(req.Input)
 	for _, x := range t.history {
-		req.Input = append(req.Input, x.items...)
+		if client.openRouter {
+			for _, item := range x.items {
+				if !isConfigUpdate(item) {
+					req.Input = append(req.Input, item)
+				}
+			}
+		} else {
+			req.Input = append(req.Input, x.items...)
+		}
 	}
 	if r.revision == 0 {
 		// While speech goes on, the opening before it changes with every look.
 		req.markEnd(req.Input[history:])
 	}
 
-	// Reapply / switch effective effort before changed user content on full input.
-	if effort != lastConfigEffort(req.Input) {
+	// Reapply / switch effective effort before changed user content on full input (OpenAI only).
+	if !client.openRouter && effort != lastConfigEffort(req.Input) {
 		req.Input = append(req.Input, configUpdateEffort(effort))
 	}
 
@@ -1091,9 +1129,12 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge
 		req.Input = append(req.Input, userMessage(latest, img))
 	}
 
-	link := t.link
-	if link.id == "" || link.memory != memory || t.linkPromptVer != promptVer {
-		link = responseLink{}
+	var link responseLink
+	if !client.openRouter {
+		link = t.link
+		if link.id == "" || link.memory != memory || t.linkPromptVer != promptVer {
+			link = responseLink{}
+		}
 	}
 	d := decision{
 		parent: link,
@@ -1245,7 +1286,10 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		} else {
 			t.clearLink()
 		}
-		out.timing.Effort = c.effort
+		out.timing.Effort = c.reportedEffort(out.timing.Effort)
+		if s.client.openRouter && out.timing.Model == "" {
+			out.timing.Model = c.model
+		}
 		s.post(t, Event{Kind: EventReply, Text: out.text})
 		r.close(nil)
 		t.round = nil
@@ -1265,23 +1309,47 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		return
 	}
 
-	// Escalate: never executed; bump effective effort from none to low.
+	// Escalate: never executed. On OpenRouter, reuse the medium recovery slot
+	// once per round with no nudge (deep_model + deep_reasoning, even when both
+	// models match). On OpenAI, bump effective effort from none to low.
 	if hasEscalate {
-		s.decidedFast(c, out, nil)
-		t.effort = fastEffortLow
-		if c.effort == fastEffortNone {
-			for other := range r.candidates {
-				if other.effort == fastEffortNone {
-					other.cancel(errEscalated)
+		if s.client.openRouter {
+			if c.effort != fastEffortMedium && !r.escalated {
+				out.timing.Relaunched = true
+				s.decidedFast(c, out, nil)
+				r.escalated = true
+				t.effort = fastEffortLow
+				for other := range r.candidates {
+					if other.effort != fastEffortMedium {
+						other.cancel(errEscalated)
+					}
 				}
+				r.stopTimers()
+				r.lastLookFrame = nil
+				s.launchLook(t, r, s.roundFrame(t, r), fastEffortMedium, "")
+				return
 			}
-			r.stopTimers()
-			r.lastLookFrame = nil // allow immediate low-effort look on current screen
-			s.launchFastLook(t, r, s.roundFrame(t, r))
-			return
+			// Bounded: already escalated once in this round; treat as yield without spinning.
+			out.timing.Dropped = "yield"
+			s.decidedFast(c, out, nil)
+			hasYield = true
+		} else {
+			s.decidedFast(c, out, nil)
+			t.effort = fastEffortLow
+			if c.effort == fastEffortNone {
+				for other := range r.candidates {
+					if other.effort == fastEffortNone {
+						other.cancel(errEscalated)
+					}
+				}
+				r.stopTimers()
+				r.lastLookFrame = nil // allow immediate low-effort look on current screen
+				s.launchFastLook(t, r, s.roundFrame(t, r))
+				return
+			}
+			// Already thinking: only a failure raises it further. Fall through to yield semantics without spinning.
+			hasYield = true
 		}
-		// Already thinking: only a failure raises it further. Fall through to yield semantics without spinning.
-		hasYield = true
 	}
 
 	// Yield (or empty no-op response): discard, never win / consume step / finish final.
@@ -1299,7 +1367,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			r.close(nil)
 			t.round = nil
 			out.timing.Dropped = "yield"
-			out.timing.Effort = c.effort
+			out.timing.Effort = c.reportedEffort(out.timing.Effort)
 			s.post(t, Event{Kind: EventTurnEnd, Live: c.revision, Decision: out.timing})
 			s.resumeDeferredFinalFast(t)
 			return
@@ -1332,7 +1400,11 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		s.post(t, Event{Kind: EventError, Err: err, Live: c.revision})
 	}
 	if errors.Is(err, errProviderRejected) {
-		fail(explainRejection(err))
+		provider := "openai"
+		if s.client.openRouter {
+			provider = "openrouter"
+		}
+		fail(explainRejectionFor(provider, err))
 		return
 	}
 
@@ -1345,7 +1417,7 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		t.round = nil
 		if c.revision != 0 {
 			out.timing.Dropped = "failed"
-			out.timing.Effort = c.effort
+			out.timing.Effort = c.reportedEffort(out.timing.Effort)
 			s.post(t, Event{Kind: EventTurnEnd, Live: c.revision, Decision: out.timing})
 		}
 		s.resumeDeferredFinalFast(t)
@@ -1386,7 +1458,10 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	if c.broken && err != nil {
 		out.timing.Dropped = "failed"
 	}
-	out.timing.Effort = c.effort
+	out.timing.Effort = c.reportedEffort(out.timing.Effort)
+	if s.client.openRouter && out.timing.Model == "" {
+		out.timing.Model = c.model
+	}
 	s.decidedFast(c, out, err)
 	r.winnerDone = true
 	t.worked = time.Now()
@@ -2165,7 +2240,10 @@ func (s *openAISession) decidedFast(c *fastCandidate, out responseOutput, err er
 	m := out.timing
 	m.Revision = c.revision
 	m.Words = c.asked
-	m.Effort = c.effort
+	m.Effort = c.reportedEffort(m.Effort)
+	if s.client.openRouter && m.Model == "" {
+		m.Model = c.model
+	}
 	m.First = out.first
 	if m.Elapsed == 0 {
 		m.Elapsed = time.Since(c.started)
