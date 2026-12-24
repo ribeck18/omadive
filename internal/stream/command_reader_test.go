@@ -1039,9 +1039,15 @@ func TestCommandReaderSizeAndBatchLimits(t *testing.T) {
 		if err := r.feed("\n"); err != nil {
 			t.Fatalf("trailing noise should not trip batch limit: %v", err)
 		}
-		// An extra streamed type must fail BEFORE opening sink.typing.
-		if err := r.feed("type overflow"); !errors.Is(err, errInvalidOutput) {
-			t.Fatalf("want errInvalidOutput on batch overflow type, got %v", err)
+		if r.wasCut() {
+			t.Fatal("trailing noise counts as cut")
+		}
+		// An extra streamed type must not open sink.typing.
+		if err := r.feed("type overflow"); err != nil {
+			t.Fatal(err)
+		}
+		if !r.wasCut() {
+			t.Fatal("dropped type not reported as cut")
 		}
 		if len(sink.snapshotCalls()) != maxCommandBatch || len(sink.streams) != 0 {
 			t.Fatalf("calls=%d streams=%d", len(sink.snapshotCalls()), len(sink.streams))
@@ -1055,8 +1061,8 @@ func TestCommandReaderSizeAndBatchLimits(t *testing.T) {
 		for i := range maxCommandBatch + 1 {
 			fmt.Fprintf(&sb, "click %d %d\n", i, i)
 		}
-		if err := r.feed(sb.String()); !errors.Is(err, errInvalidOutput) {
-			t.Fatalf("want errInvalidOutput, got %v", err)
+		if err := r.feed(sb.String()); err != nil || !r.wasCut() {
+			t.Fatalf("err=%v cut=%v", err, r.wasCut())
 		}
 		if len(sink.snapshotCalls()) != maxCommandBatch {
 			t.Fatalf("want %d executed calls, got %d", maxCommandBatch, len(sink.snapshotCalls()))

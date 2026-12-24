@@ -107,6 +107,11 @@ type responseOutput struct {
 	timing  DecisionTiming
 	applied string // newer wording actually used by an automatic continuation
 
+	// The response went on after a terminal command or maxCommandBatch commands,
+	// and that part was dropped. The server's copy still has it, so link must
+	// not be continued.
+	cut bool
+
 	// The server began this response, but omitted its usage, or that was lost
 	// with the connection or a malformed event. No report of it can follow.
 	usageLost bool
@@ -1028,7 +1033,7 @@ func (r *callReader) complete(data responseData) (responseOutput, error) {
 		if err != nil {
 			return fail(err)
 		}
-		out.calls = calls
+		out.calls, out.cut = calls, r.cmd.wasCut()
 		return out, nil
 	}
 	for i, e := range r.begun {

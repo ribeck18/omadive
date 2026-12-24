@@ -1438,7 +1438,8 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	}
 
 	// Preserve WS link only on clean response completion with unchanged prompt.
-	if err == nil && !c.broken && c.ctx.Err() == nil && out.link.id != "" && c.promptVer == s.promptVer {
+	// After a cut, the model would take the dropped commands for done.
+	if err == nil && !out.cut && !c.broken && c.ctx.Err() == nil && out.link.id != "" && c.promptVer == s.promptVer {
 		t.link = out.link
 		t.linkEffort = c.effort
 		t.linkPromptVer = c.promptVer

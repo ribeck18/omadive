@@ -51,7 +51,8 @@ type commandReader struct {
 	control   *Event  // pending 'yield' or 'escalate' while no real action has won
 
 	firstDur  time.Duration
-	stopped   bool   // reached terminal done/reply/monitor
+	stopped   bool   // reached terminal done/reply/monitor, or maxCommandBatch
+	cut       bool   // the response went on after that
 	completed bool   // complete succeeded
 	finalText string // exact text accepted by complete
 	aborted   bool
@@ -97,6 +98,7 @@ func (r *commandReader) feed(delta string) error {
 	}
 	r.seen.WriteString(delta)
 	if r.stopped {
+		r.ignore(delta)
 		return nil
 	}
 	for len(delta) > 0 && !r.stopped {
@@ -140,6 +142,7 @@ func (r *commandReader) feed(delta string) error {
 			return err
 		}
 	}
+	r.ignore(delta)
 	return nil
 }
 
@@ -172,6 +175,7 @@ func (r *commandReader) complete(text string) ([]Event, error) {
 	}
 	r.seen.WriteString(rest)
 	if r.stopped {
+		r.ignore(rest)
 		r.completed, r.finalText = true, text
 		return r.resultSnapshot(), nil
 	}
@@ -243,7 +247,9 @@ func (r *commandReader) complete(text string) ([]Event, error) {
 		}
 	}
 
-	if !r.stopped {
+	if r.stopped {
+		r.ignore(rest)
+	} else {
 		if r.pendingCR {
 			r.pendingCR = false
 			if err := r.appendLine("\r"); err != nil {
@@ -374,9 +380,6 @@ func (r *commandReader) streamTypeIfReady() error {
 	if r.lines+1 > maxCommandLines {
 		return r.fail(fmt.Errorf("%w: command output exceeds %d lines", errInvalidOutput, maxCommandLines))
 	}
-	if len(r.calls) >= maxCommandBatch {
-		return r.fail(fmt.Errorf("%w: command batch exceeds %d commands", errInvalidOutput, maxCommandBatch))
-	}
 	id := newCommandCallID()
 	ts := r.sink.typing(id)
 	if ts == nil {
@@ -463,6 +466,7 @@ func (r *commandReader) settleStreamedType() (*TextStream, TextEnd, error) {
 		Name: "type",
 		Args: args,
 	})
+	r.checkFull()
 	return st.stream, end, nil
 }
 
@@ -503,9 +507,6 @@ func (r *commandReader) finishNormalLine(emitToSink bool) error {
 	if ev.Kind != 0 && ev.Kind != EventToolCall {
 		return r.fail(fmt.Errorf("%w: unexpected event kind for %q", errInvalidOutput, ev.Name))
 	}
-	if len(r.calls) >= maxCommandBatch {
-		return r.fail(fmt.Errorf("%w: command batch exceeds %d commands", errInvalidOutput, maxCommandBatch))
-	}
 	r.control = nil
 	ev.Kind = EventToolCall
 	ev.ID = newCommandCallID()
@@ -523,10 +524,33 @@ func (r *commandReader) finishNormalLine(emitToSink bool) error {
 			r.sink.call(sent)
 		}
 	}
-	if isTerminalCommand(ev.Name) {
+	r.stopped = isTerminalCommand(ev.Name)
+	r.checkFull()
+	return nil
+}
+
+// checkFull stops reading after the last command that one response may run.
+// Nothing past it is parsed, so that no later command can start. The next look
+// decides how to go on.
+func (r *commandReader) checkFull() {
+	if len(r.calls) == maxCommandBatch {
 		r.stopped = true
 	}
-	return nil
+}
+
+// ignore takes note of text after the reader has stopped.
+func (r *commandReader) ignore(text string) {
+	if strings.TrimSpace(text) != "" {
+		r.cut = true
+	}
+}
+
+// wasCut reports whether part of the response was dropped because it followed
+// the last command that may run.
+func (r *commandReader) wasCut() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cut
 }
 
 func (r *commandReader) resultSnapshot() []Event {
