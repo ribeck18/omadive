@@ -72,6 +72,10 @@ func decisionLine(provider string, m stream.DecisionTiming) string {
 	if m.Effort != "" {
 		fmt.Fprintf(&b, " effort=%s", safeLogField(m.Effort))
 	}
+	// Unmarked usage that arrives late belongs to a cancelled look.
+	if m.DrainCause == "failed" {
+		b.WriteString(" drain_for=failed")
+	}
 	fmt.Fprintf(&b, " planning=%s", m.Planning)
 	appendTokenField(&b, "in", m.InputTokens)
 	appendTokenField(&b, "out", m.OutputTokens)

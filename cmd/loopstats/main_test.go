@@ -507,7 +507,7 @@ func TestAllKnownCommandsOpsWaitModesAndTransports(t *testing.T) {
 		"close-up-rejected", "close-up-unavailable", "outside-window",
 		"target-changed", "target-not-found", "ambiguous-target",
 		"blocked-target", "lookup-unavailable", "activation-uncertain",
-		"dependency-failed", "recheck", "previous-window",
+		"recheck", "previous-window",
 		"invalid-call", "execution-failed",
 	} {
 		lines = append(lines, `stream openai tool="click" op=click args="" capture-to-send=5ms frame-to-call=100ms exec=10ms success=false early=false method= failure=`+f+` duplicate=false`)
@@ -910,4 +910,97 @@ func TestWaitCallsAreNotCountedAsTimedWaits(t *testing.T) {
 	if strings.Contains(report, "timed_wait") {
 		t.Errorf("a decision readout still claims timed waits:\n%s", report)
 	}
+}
+
+func TestFailedDrainsAreIndependentOfCancellations(t *testing.T) {
+	const failure = "stream openai decision outcome=failed transport=websocket drain_for=failed"
+	const late = "stream openai decision outcome=drained transport=websocket drain_for=failed in=320 out=0"
+	const cancel = "stream openai decision outcome=cancelled transport=websocket"
+	const sibling = "stream openai decision outcome=drained transport=websocket in=300 out=2"
+	const unmarked = "stream openai decision outcome=failed transport=websocket words=\"drain_for=failed\""
+	for _, tt := range []struct {
+		name        string
+		rows        []string
+		in          int64
+		missing     int
+		want, avoid string
+	}{
+		{"late charge", []string{failure, late}, 320, 0, "failed=1", "caveat:"},
+		{"canceled after failure", []string{cancel + " drain_for=failed", late}, 320, 0, "canceled=1", "caveat:"},
+		{"charge first", []string{late, failure, cancel}, 320, 1, "canceled decision(s) have unknown usage", "omitted usage"},
+		{"unresolved failure", []string{failure, cancel, sibling}, 300, 1, "1 failed decision(s) omitted usage", "have unknown usage"},
+		{"charge without its failure", []string{cancel, late}, 320, 1, "no matching failed decision", "matched by"},
+		{"old failure stays missing", []string{unmarked, sibling}, 300, 1, "1 failed decision(s) omitted usage", "no matching failed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, report := summarizeRows(t, tt.rows...)
+			in := &s.decisions.inTokens
+			if in.sum != tt.in || in.missing() != tt.missing {
+				t.Errorf("in=%d missing=%d, want %d/%d", in.sum, in.missing(), tt.in, tt.missing)
+			}
+			if !strings.Contains(report, tt.want) || strings.Contains(report, tt.avoid) {
+				t.Errorf("want %q, avoid %q in:\n%s", tt.want, tt.avoid, report)
+			}
+		})
+	}
+}
+
+func TestSocketRetryIsUsageOnly(t *testing.T) {
+	const retry = "stream openai decision outcome=retry transport=websocket elapsed=0s effort=low"
+	const charge = " in=300 out=1 cached=100"
+	const late = "stream openai decision outcome=drained transport=websocket drain_for=failed" + charge
+	const fallback = "stream openai decision outcome=completed transport=http-fallback elapsed=40ms effort=none in=500 out=2 cached=400"
+	for _, tt := range []struct {
+		name    string
+		rows    []string
+		in      int64
+		missing int
+		sources string
+	}{
+		{"inline", []string{retry + charge, fallback}, 800, 0, "drained=0 prefill=0 retry=1"},
+		{"delayed", []string{retry + " drain_for=failed", fallback, late}, 800, 0, "drained=1 prefill=0 retry=0"},
+		{"never drained", []string{retry + " drain_for=failed", fallback}, 500, 1, "drained=0 prefill=0 retry=0"},
+		{"lost", []string{retry, fallback}, 500, 1, "drained=0 prefill=0 retry=0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, report := summarizeRows(t, tt.rows...)
+			d := &s.decisions
+			p50, _ := percentileDuration(d.elapsedTerraAll, 0.5)
+			if d.total != 1 || d.completed != 1 || s.usageOnly.retry != 1 || s.usageOnly.total != len(tt.rows)-1 ||
+				p50 != 40*time.Millisecond || d.efforts["low"] != 0 || d.transports["websocket"] != 0 {
+				t.Errorf("retry counted as a decision:\n%s", report)
+			}
+			if d.inTokens.sum != tt.in || d.inTokens.missing() != tt.missing {
+				t.Errorf("in=%d missing=%d, want %d/%d", d.inTokens.sum, d.inTokens.missing(), tt.in, tt.missing)
+			}
+			if !strings.Contains(report, "terra=1 preview=0 "+tt.sources) || strings.Contains(report, "caveat:") != (tt.missing > 0) {
+				t.Errorf("incorrect retry reporting:\n%s", report)
+			}
+		})
+	}
+}
+
+func TestSkippedCallsAreNotFailures(t *testing.T) {
+	const call = "stream openai tool=\"click\" op=click exec=90ms success=false failure="
+	s, report := summarizeRows(t, call+"dependency-failed", call+"dependency-failed", call+"context-changed", call+"target-changed")
+	ts := &s.tools
+	if ts.total != 4 || ts.failed != 1 || ts.failedClicks != 1 || ts.totalClicks != 1 || len(ts.exec) != 1 || len(ts.failures) != 1 {
+		t.Errorf("skipped calls counted as attempts: %+v", ts)
+	}
+	if !strings.Contains(report, "skipped (never attempted): context-changed=1 dependency-failed=2\n") {
+		t.Errorf("missing skipped calls:\n%s", report)
+	}
+}
+
+func summarizeRows(t *testing.T, rows ...string) (*summary, string) {
+	t.Helper()
+	s, err := summarize(strings.NewReader(strings.Join(rows, "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := s.writeReport(&b); err != nil {
+		t.Fatal(err)
+	}
+	return s, b.String()
 }
