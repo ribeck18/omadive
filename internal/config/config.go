@@ -33,13 +33,13 @@ type Config struct {
 	BaseURL      string `toml:"base_url"`   // default https://openrouter.ai/api/v1
 	Model        string `toml:"model"`      // fast model
 	DeepModel    string `toml:"deep_model"` // escalation model
-	Reasoning    string `toml:"reasoning"`  // fast model reasoning: none|low|medium|high
+	Reasoning    string `toml:"reasoning"`  // fast model reasoning: none|minimal|low|medium|high|xhigh|max
 	DeepEffort   string `toml:"deep_reasoning"`
 	MaxSteps     int    `toml:"max_steps"`     // turns per task
 	ProviderSort string `toml:"provider_sort"` // OpenRouter provider sort: "latency" (default), "throughput", "price", "" to disable
-	// Providers to try first. One provider keeps the prompt cache in one
-	// place; switching providers means a cold, slow first call. Empty: each
-	// model sticks to the first provider that serves it.
+	// Providers to try first. Manual provider_order overrides sticky routing.
+	// Empty uses OpenRouter session_id sticky routing for per-model provider
+	// affinity during this daemon run so the prompt cache stays warm.
 	ProviderOrder []string `toml:"provider_order"`
 	// LiveLoop enables provisional partial speech actions during local or
 	// Deepgram STT. OpenRouter uses the same fast loop either way; false

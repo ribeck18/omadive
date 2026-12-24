@@ -79,12 +79,12 @@ Examples (OpenRouter ids):
 	{"deep_model", "OpenRouter", `Escalation model used when the fast model needs a deeper look. Defaults to
 "deepseek/deepseek-v4.1-flash-1214" and can be configured independently from model
 (for example "anthropic/claude-sonnet-5.5").`},
-	{"reasoning", "OpenRouter", "Thinking for the fast model: none | low | medium | high. none is fastest."},
-	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: none | low | medium | high."},
+	{"reasoning", "OpenRouter", "Thinking for the fast model: none | minimal | low | medium | high | xhigh | max. none is fastest."},
+	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: none | minimal | low | medium | high | xhigh | max."},
 	{"provider_sort", "OpenRouter", `OpenRouter provider routing: "latency", "throughput", "price", or "" for OpenRouter's choice.`},
 	{"provider_order", "OpenRouter", `Providers tried first (OpenRouter slugs, e.g. "amazon-bedrock", "google-vertex", "anthropic"); others are
-still used as fallbacks. [] = each model sticks to the first provider that serves it (saved in
-~/.local/state/omadive/providers.json; delete that file to choose again), so the prompt cache stays warm.`},
+still used as fallbacks. Manual provider_order overrides sticky routing. [] = use OpenRouter session_id
+sticky routing for per-model provider affinity during this daemon run so the prompt cache stays warm.`},
 	{"always_on", "OpenRouter", "Start listening at startup when provider = \"openrouter\". With stt_provider = \"inworld\" (default), OpenRouter receives microphone audio and screenshots; with \"local\", speech stays local and OpenRouter receives transcripts and screenshots.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
 	{"live_loop", "OpenRouter", "Act on provisional partial speech during local or Deepgram STT. OpenRouter uses the same fast loop either way; set false to suppress local partials until phrases finalize."},
 

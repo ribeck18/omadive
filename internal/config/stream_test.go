@@ -168,6 +168,14 @@ live_loop = false
 		t.Fatalf("Save/Load round-trip mismatch:\n got %+v\nwant %+v (%v)", got, cfg, err)
 	}
 
+	// All OpenRouter reasoning effort values (including minimal, xhigh, max) round-trip cleanly.
+	for _, effort := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"} {
+		gotEffort, err := decode("provider = \"openrouter\"\nstt_provider = \"inworld\"\nreasoning = \" " + strings.ToUpper(effort) + " \"\ndeep_reasoning = \"" + effort + "\"\n")
+		if err != nil || gotEffort.Reasoning != effort || gotEffort.DeepEffort != effort {
+			t.Fatalf("reasoning effort %q: got=%q/%q err=%v", effort, gotEffort.Reasoning, gotEffort.DeepEffort, err)
+		}
+	}
+
 	// Independent model/deep_model selection: changing only one leaves the other intact.
 	onlyFast, err := decode(`provider = "openrouter"
 stt_provider = "inworld"
@@ -453,6 +461,8 @@ func TestTemplateClarifiedSettingComments(t *testing.T) {
 		"You can set model and deep_model independently.",
 		`# model = "deepseek/deepseek-v4.1-flash-1214"`,
 		`# deep_model = "deepseek/deepseek-v4.1-flash-1214"`,
+		"none | minimal | low | medium | high | xhigh | max",
+		"session_id",
 		`stt_provider = "inworld"`,
 		`Second API key needed ONLY for explicit legacy stt_provider = "deepgram".`,
 		"# Both OpenAI and OpenRouter pause automatically on mouse motion, clicks or scrolls and resume with a fresh view after 2 seconds of stillness.",
@@ -461,6 +471,9 @@ func TestTemplateClarifiedSettingComments(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("template missing clarified comment/line %q", want)
 		}
+	}
+	if strings.Contains(text, "providers.json") {
+		t.Error("template still mentions obsolete providers.json")
 	}
 	got, err := decode(text)
 	if err != nil || !reflect.DeepEqual(got, Default()) {
