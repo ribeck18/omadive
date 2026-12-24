@@ -14,14 +14,15 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Keep the provider explicit in new files so upgrades never implicitly
-// switch where audio is sent. Other default settings are commented out.
+// Keep provider and stt_provider explicit in new files so upgrades never
+// implicitly switch where audio is sent. Other default settings are commented out.
 
 const header = `# Omadive settings.
 #
 # To change a setting, remove any leading "# " and edit its value.
-# Keep provider explicit. Older files without a provider use OpenRouter.
-# Other commented settings follow Omadive's defaults as they improve.
+# Keep provider and stt_provider explicit. Older files without them use
+# OpenRouter with local Parakeet STT so upgrades never start sending audio to
+# a new service. Other commented settings follow Omadive's defaults as they improve.
 #
 # Apply changes with:  omadive quit && omadive start
 # (desktop preferences, window workspace, pill, cursor, pointer_speed and openai_fast_mode settings also apply with: omadive config-reload)
@@ -56,42 +57,49 @@ type setting struct {
 // settings lists every config key in file order. TestSettingsCoverConfig
 // keeps it in step with the Config struct.
 var settings = []setting{
-	{"provider", "Agent", `"openai" for direct audio and screen streaming, "openrouter" for separate speech recognition and screenshot turns.`},
-	{"max_steps", "Agent", "Maximum actions per direct request or turns per OpenRouter request. 0 allows unlimited steps."},
+	{"provider", "Agent", `"openai" (OpenAI transcription + Responses) or "openrouter" (OpenRouter models + Inworld realtime STT by default, or local Parakeet / Deepgram). Both run on the live fast loop.`},
+	{"max_steps", "Agent", "Maximum actions per request. 0 allows unlimited steps."},
 	{"openai_api_key", "Direct streaming", "Prefer OPENAI_API_KEY or the keyring via omadive setup."},
 	{"openai_model", "Direct streaming", "OpenAI Responses model for desktop actions. Audio goes to transcription only."},
 	{"openai_fast_mode", "Direct streaming", "Paid tier only: set true to request OpenAI Fast processing for desktop decisions (off by default).\nReloadable with omadive config-reload. False keeps the OpenAI project's default tier."},
-	{"always_live", "Direct streaming", "Start listening at startup. OpenAI receives microphone audio while listening and the latest frame with decisions.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
+	{"always_live", "Direct streaming", "Start listening at startup when provider = \"openai\". OpenAI receives microphone audio while listening and the latest frame with decisions.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
 	{"stream_fps_max", "Direct streaming", "Maximum local JPEG capture rate when the desktop changes (0.001 to 30; default 30 fps).\nFrames stay local until needed; inference samples screen changes about every 300 ms."},
 	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},
-	{"fast_cursor", "Direct streaming", "Move the real pointer in one step while the companion glides to it."},
+	{"fast_cursor", "Direct streaming", "Move the real pointer in one step while the companion glides to it (applies to OpenAI and OpenRouter)."},
 	{"desktop_context", "Direct streaming", "Optional preferences sent to the model, such as your usual webmail service or editor. Omit credentials."},
 
-	{"api_key", "OpenRouter", "OpenRouter API key. Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
-	{"base_url", "OpenRouter", "API endpoint."},
+	{"api_key", "OpenRouter", "Single OpenRouter API key (used for both models and Inworld realtime STT; no 2nd key required). Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
+	{"base_url", "OpenRouter", "OpenRouter API endpoint (default https://openrouter.ai/api/v1)."},
 	{"model", "OpenRouter", `Fast model: does most of the work. It must take images, and speed matters more than
-smarts here: every step waits on it. Good picks (OpenRouter ids):
-  "meta/muse-ember"                Meta Muse Ember
-  "deepseek/deepseek-v4.1-flash"   DeepSeek V4.1 Flash
-  "anthropic/claude-haiku-5.5"     Claude Haiku 5.5 (default)`},
-	{"deep_model", "OpenRouter", "Stronger model the agent escalates to when stuck."},
+smarts here: every step waits on it. You can set model and deep_model independently.
+Examples (OpenRouter ids):
+  "deepseek/deepseek-v4.1-flash-1214"  DeepSeek V4.1 Flash (default)
+  "meta/muse-ember"                    Meta Muse Ember
+  "anthropic/claude-haiku-5.5"         Claude Haiku 5.5`},
+	{"deep_model", "OpenRouter", `Escalation model used when the fast model needs a deeper look. Defaults to
+"deepseek/deepseek-v4.1-flash-1214" and can be configured independently from model
+(for example "anthropic/claude-sonnet-5.5").`},
 	{"reasoning", "OpenRouter", "Thinking for the fast model: none | low | medium | high. none is fastest."},
-	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: low | medium | high."},
+	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: none | low | medium | high."},
 	{"provider_sort", "OpenRouter", `OpenRouter provider routing: "latency", "throughput", "price", or "" for OpenRouter's choice.`},
 	{"provider_order", "OpenRouter", `Providers tried first (OpenRouter slugs, e.g. "amazon-bedrock", "google-vertex", "anthropic"); others are
 still used as fallbacks. [] = each model sticks to the first provider that serves it (saved in
 ~/.local/state/omadive/providers.json; delete that file to choose again), so the prompt cache stays warm.`},
-	{"always_on", "OpenRouter", "Listen from startup and send transcribed speech and screenshots to OpenRouter.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
-	{"live_loop", "OpenRouter", "Act on partial speech and screen updates. Set false to wait for complete phrases."},
+	{"always_on", "OpenRouter", "Start listening at startup when provider = \"openrouter\". With stt_provider = \"inworld\" (default), OpenRouter receives microphone audio and screenshots; with \"local\", speech stays local and OpenRouter receives transcripts and screenshots.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
+	{"live_loop", "OpenRouter", "Act on provisional partial speech during local or Deepgram STT. OpenRouter uses the same fast loop either way; set false to suppress local partials until phrases finalize."},
 
-	{"stt_provider", "Voice", `OpenRouter speech recognition uses "local" (on-device Parakeet via sherpa-onnx) or "deepgram" (cloud streaming WebSocket).`},
-	{"deepgram_api_key", "Voice", `Deepgram API key (when stt_provider = "deepgram"). Prefer DEEPGRAM_API_KEY or the keyring.`},
-	{"deepgram_model", "Voice", `Deepgram streaming model (e.g. "nova-3", "nova-2").`},
-	{"deepgram_language", "Voice", `Deepgram language code: "en", "multi" (multilingual), etc.`},
+	{"stt_provider", "Voice", `OpenRouter speech recognition backend:
+  "inworld"  (default for new setups) realtime cloud STT via your OpenRouter key — no local models or 2nd key
+  "local"    on-device Parakeet via sherpa-onnx (keeps mic audio local; run ` + "`omadive models download`" + `)
+  "deepgram" explicit legacy Deepgram streaming WebSocket (requires a 2nd Deepgram key and core VAD model)
+Older configs without stt_provider stay on "local" so upgrades never start sending mic audio externally.`},
+	{"deepgram_api_key", "Voice", `Second API key needed ONLY for explicit legacy stt_provider = "deepgram". Prefer DEEPGRAM_API_KEY or the keyring.`},
+	{"deepgram_model", "Voice", `Deepgram streaming model (when stt_provider = "deepgram"; e.g. "nova-3", "nova-2").`},
+	{"deepgram_language", "Voice", `Deepgram language code (when stt_provider = "deepgram"): "en", "multi" (multilingual), etc.`},
 	{"deepgram_keyterms", "Voice", `Extra words or names boosted on Deepgram nova-3 (e.g. ["Omadive", "Omarchy", "Hyprland", "git"]). Note: Deepgram charges a small add-on fee when keyterms are non-empty.`},
 	{"mic_device", "Voice", `Microphone (a PipeWire node name, see "pw-record --list-targets"). "" = default.`},
-	{"asr_threads", "Voice", "CPU threads for speech recognition."},
-	{"models_dir", "Voice", "Where the speech models live."},
+	{"asr_threads", "Voice", "CPU threads for local speech recognition (Parakeet)."},
+	{"models_dir", "Voice", `Where local speech models live (only used when stt_provider is "local" or "deepgram").`},
 
 	{"screenshot_width", "Screen", "Screenshots are scaled to fit this size before going to the model."},
 	{"screenshot_height", "Screen", ""},
@@ -105,7 +113,7 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 	{"bind_command_bar", "Keybinds", "Open the typed command bar."},
 	{"command_bar_command", "Keybinds", "What the command-bar bind runs."},
 
-	{"stop_on_mouse_move", "Drive mode", "Optional stop for legacy OpenRouter tasks when you move, click or scroll your mouse or touchpad.\nOpenAI pauses automatically on mouse motion, clicks or scrolls and resumes with a fresh view after 2 seconds of stillness."},
+	{"stop_on_mouse_move", "Drive mode", "Optional immediate stop when you move, click or scroll your mouse or touchpad.\nBoth OpenAI and OpenRouter pause automatically on mouse motion, clicks or scrolls and resume with a fresh view after 2 seconds of stillness."},
 	{"pointer_speed", "Drive mode", `Pointer glide speed preset: "instant" | "fast" | "normal" | "slow". Affects the drawn pointer and real pointer glides.`},
 	{"cursor_glide_ms", "Drive mode", "How long the pointer glides on long moves, in ms. 0 = jump instantly (fastest)."},
 	{"hide_cursor", "Drive mode", "Hide the real cursor while Omadive drives; the companion's pointer stands in for it."},
@@ -140,8 +148,10 @@ func line(key string, value any) string {
 	return strings.TrimSpace(b.String())
 }
 
-// render writes settings with the chosen provider, non-default values and
-// pinned keys active. When appending to older files, all additions are comments.
+// render writes settings with the chosen provider, stt_provider, non-default
+// values and pinned keys active. When appending to older files, all additions
+// are comments reflecting legacy fallbacks so upgrades never silently change
+// where audio is sent.
 func render(sb *strings.Builder, list []setting, c Config, pinned map[string]bool, appendOnly bool) {
 	def, cur := fieldValues(Default()), fieldValues(c)
 	section := ""
@@ -157,7 +167,9 @@ func render(sb *strings.Builder, list []setting, c Config, pinned map[string]boo
 		}
 		if s.key == "provider" && appendOnly {
 			sb.WriteString(`# provider = "openrouter"` + "\n")
-		} else if s.key == "provider" || pinned[s.key] || !reflect.DeepEqual(cur[s.key], def[s.key]) {
+		} else if s.key == "stt_provider" && appendOnly {
+			sb.WriteString(`# stt_provider = "local"` + "\n")
+		} else if s.key == "provider" || s.key == "stt_provider" || pinned[s.key] || !reflect.DeepEqual(cur[s.key], def[s.key]) {
 			sb.WriteString(line(s.key, cur[s.key]) + "\n")
 		} else if s.key == "api_key" {
 			sb.WriteString(`# api_key = "sk-or-..."` + "\n")

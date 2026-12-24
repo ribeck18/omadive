@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,13 +41,14 @@ type Config struct {
 	// place; switching providers means a cold, slow first call. Empty: each
 	// model sticks to the first provider that serves it.
 	ProviderOrder []string `toml:"provider_order"`
-	// LiveLoop acts while the user is still talking: live transcripts and
-	// screen frames feed a continuous model loop. false = classic turns.
+	// LiveLoop enables provisional partial speech actions during local or
+	// Deepgram STT. OpenRouter uses the same fast loop either way; false
+	// suppresses local partials until phrases finalize.
 	LiveLoop bool `toml:"live_loop"`
 
 	// Voice
-	STTProvider      string   `toml:"stt_provider"`      // "local" (Parakeet) | "deepgram"
-	DeepgramAPIKey   string   `toml:"deepgram_api_key"`  // prefer DEEPGRAM_API_KEY or the keyring
+	STTProvider      string   `toml:"stt_provider"`      // "inworld" (OpenRouter realtime) | "local" (Parakeet) | "deepgram"
+	DeepgramAPIKey   string   `toml:"deepgram_api_key"`  // explicit legacy Deepgram only; prefer DEEPGRAM_API_KEY or the keyring
 	DeepgramModel    string   `toml:"deepgram_model"`    // default "nova-3"
 	DeepgramLanguage string   `toml:"deepgram_language"` // default "en" ("multi" for multilingual)
 	DeepgramKeyterms []string `toml:"deepgram_keyterms"` // extra terms boosted on nova-3
@@ -92,8 +94,8 @@ var Providers = []string{"openai", "openrouter"}
 // Never pick one silently, because that would send audio to a new service.
 var ErrGemini = errors.New("Gemini isn't supported yet. Choose another provider with `omadive setup` or `omadive provider openai`")
 
-// Direct reports whether the selected provider accepts audio and images directly.
-func (c Config) Direct() bool { return c.Provider == "openai" }
+// Direct reports whether the selected provider uses the live fast loop.
+func (c Config) Direct() bool { return c.Provider == "openai" || c.Provider == "openrouter" }
 
 // ProviderModel returns the model ID for the selected provider.
 func (c Config) ProviderModel() string {
@@ -106,8 +108,11 @@ func (c Config) ProviderModel() string {
 	return ""
 }
 
-// STTProviders are the supported speech-to-text backends. The first is the default.
-var STTProviders = []string{"local", "deepgram"}
+// STTProviders are the supported speech-to-text backends for OpenRouter.
+// The first is the default for new configs.
+var STTProviders = []string{"inworld", "local", "deepgram"}
+
+const fallbackSTTProvider = "local"
 
 // Characters are the looks the companion can take. Each one has its own
 // cursor form for drive mode. The first is the default.
@@ -133,8 +138,16 @@ func oneOf(v string, list []string) string {
 	return list[0]
 }
 
-// STTProviderName is the configured STT provider, or "local" if unset/unknown.
-func (c Config) STTProviderName() string { return oneOf(c.STTProvider, STTProviders) }
+// STTProviderName is the configured OpenRouter STT provider ("inworld",
+// "local", or "deepgram"). Empty or unknown values fall back to "local" so an
+// unvalidated or misconfigured setting never opts in to external audio.
+func (c Config) STTProviderName() string {
+	v := strings.ToLower(strings.TrimSpace(c.STTProvider))
+	if slices.Contains(STTProviders, v) {
+		return v
+	}
+	return fallbackSTTProvider
+}
 
 // CharacterName is the configured character, or the default if the value
 // isn't one of Characters.
@@ -163,15 +176,15 @@ func Default() Config {
 		StreamFPSMax:     30,
 		FastCursor:       true,
 		BaseURL:          "https://openrouter.ai/api/v1",
-		Model:            "anthropic/claude-haiku-5.5",
-		DeepModel:        "anthropic/claude-sonnet-5.5",
+		Model:            "deepseek/deepseek-v4.1-flash-1214",
+		DeepModel:        "deepseek/deepseek-v4.1-flash-1214",
 		Reasoning:        "none",
 		DeepEffort:       "low",
 		MaxSteps:         0,
 		ProviderSort:     "latency",
 		ProviderOrder:    []string{},
 		LiveLoop:         true,
-		STTProvider:      "local",
+		STTProvider:      STTProviders[0],
 		DeepgramModel:    "nova-3",
 		DeepgramLanguage: "en",
 		DeepgramKeyterms: []string{},
@@ -239,9 +252,11 @@ func Load() (Config, error) {
 
 func decode(text string) (Config, error) {
 	c := Default()
-	// A pre-streaming file must never opt the user into sending raw audio
-	// to a different service. New files explicitly set the provider.
+	// A pre-streaming or pre-Inworld file must never opt the user into
+	// sending raw audio to a different service. New files explicitly set
+	// provider and stt_provider.
 	c.Provider = "openrouter"
+	c.STTProvider = fallbackSTTProvider
 	if _, err := toml.Decode(text, &c); err != nil {
 		// A missing quote can make the TOML parser echo the key into logs.
 		if pe, ok := err.(toml.ParseError); ok && strings.HasSuffix(strings.ToLower(pe.LastKey), "api_key") {
@@ -251,6 +266,13 @@ func decode(text string) (Config, error) {
 	}
 	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
 	c.OpenAIModel = strings.TrimSpace(c.OpenAIModel)
+	c.BaseURL = strings.TrimSpace(c.BaseURL)
+	c.Model = strings.TrimSpace(c.Model)
+	c.DeepModel = strings.TrimSpace(c.DeepModel)
+	c.Reasoning = strings.ToLower(strings.TrimSpace(c.Reasoning))
+	c.DeepEffort = strings.ToLower(strings.TrimSpace(c.DeepEffort))
+	c.ProviderSort = strings.ToLower(strings.TrimSpace(c.ProviderSort))
+	c.STTProvider = strings.ToLower(strings.TrimSpace(c.STTProvider))
 	c.PointerSpeed = strings.ToLower(strings.TrimSpace(c.PointerSpeed))
 	// Previous versions wrote a conversational model into generated configs.
 	if strings.HasPrefix(c.OpenAIModel, "gpt-realtime") {
@@ -264,14 +286,25 @@ func decode(text string) (Config, error) {
 	return c, nil
 }
 
+func validBaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
 func (c Config) validate() error {
 	switch {
 	case c.Provider == "gemini":
 		return ErrGemini
 	case !slices.Contains(Providers, c.Provider):
 		return fmt.Errorf("provider must be one of %s", strings.Join(Providers, ", "))
-	case c.Direct() && strings.TrimSpace(c.ProviderModel()) == "":
-		return fmt.Errorf("%s_model must not be empty", c.Provider)
+	case c.Provider == "openai" && strings.TrimSpace(c.OpenAIModel) == "":
+		return errors.New("openai_model must not be empty")
+	case c.Provider == "openrouter" && strings.TrimSpace(c.Model) == "":
+		return errors.New("model must not be empty")
+	case c.Provider == "openrouter" && !validBaseURL(c.BaseURL):
+		return errors.New("base_url must be a valid http or https URL")
+	case !slices.Contains(STTProviders, strings.ToLower(strings.TrimSpace(c.STTProvider))):
+		return fmt.Errorf("stt_provider must be one of %s", strings.Join(STTProviders, ", "))
 	case !(c.StreamFPSMax >= 0.001 && c.StreamFPSMax <= 30):
 		return errors.New("stream_fps_max must be between 0.001 and 30")
 	case c.StreamFPSIdle != 0 && !(c.StreamFPSIdle >= 0.001 && c.StreamFPSIdle <= c.StreamFPSMax):
