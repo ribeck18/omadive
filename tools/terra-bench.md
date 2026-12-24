@@ -32,6 +32,27 @@ The same 1280 × 800 JPEG goes to each combination of effort and tier.
 The order rotates on each target. The system prompt uses a fixed developer
 message, no JSON tools and `store=false`.
 
+### December 23 reliability rewrite comparison
+
+Both builds saw the same ten synthetic targets on standard Terra at
+effort `none`, seed `20260401`. Each five-target block used a new WebSocket.
+The earlier build ran first on targets 1–5 and second on targets 6–10.
+The medians below average the middle two samples. First command excludes
+the two correct waits in each arm. Completion includes them.
+
+| Build | Correct | Median first command | Median completion | Requests with cached reads | Estimated total |
+|---|---:|---:|---:|---:|---:|
+| Earlier branch (`f8e0257`) | 10/10 | 897 ms | 911 ms | 9/10 | $0.01477 |
+| Rewrite | 10/10 | 1,198 ms | 1,164 ms | 8/10 | $0.01607 |
+
+The rewrite was slower on seven of eight paired commands, including
+five where both builds read the prefix from cache. The sample cannot
+separate provider variation from prompt effects. These single-response
+trials exclude speech, overlapping looks, tool execution and linked
+history. Measure those with the [live checklist](../docs/FAST-LOOP.md).
+
+### Run settings
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `OMADIVE_TERRA_BENCH` | unset | Set to `1` to enable the matrix and protocol probes. |

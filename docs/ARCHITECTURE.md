@@ -87,6 +87,11 @@ them to resolve references, never to resume them unasked.
    image, coalescing updates roughly every 300 ms. It sends the time
    since the last action so a slow page need not get a second click.
    A static image with the same words never creates a polling loop.
+   The [motion check](../internal/stream/fast_schedule.go) reuses the
+   capture thumbnail. While another look runs, a small repeating change
+   can wait up to 1.2 seconds. A new signal keeps the ordinary cadence.
+   A growing caption can race three wordings before the first action
+   and two afterward. Corrections bypass this delay.
 4. The [line reader](../internal/stream/command_reader.go) and
    [command parser](../internal/agent/fast_commands.go) turn streamed
    text into validated events. The first actionable command wins.
@@ -96,13 +101,19 @@ them to resolve references, never to resume them unasked.
    commands through `agent.Hands` and acknowledges the result of each.
    A failed step drops the rest of the batch. A correction, stop or
    pointer pause can also interrupt execution before the next line.
+   A [focus change](../internal/agent/stream_context.go) cuts off input
+   into an unseen destination until a checked click, a predictable
+   focus shortcut or a new look. Predictable batches have no length cap.
    The next step uses the results of completed actions. The default
    `max_steps = 0` imposes no action count limit.
 6. A changed frame after a visual action can trigger the next look
-   immediately. A missing change after 500 ms triggers a low-effort
-   recovery attempt. Failed actions, an unmoved scroll and `escalate`
-   also select low effort. Success restores `none`. The scheduler never
-   asks Terra for a higher level.
+   immediately. A failed action, an unmoved scroll or 500 ms without
+   a visible effect triggers [recovery](../internal/stream/fast_recovery.go).
+   The first failure selects `low`. The second failure of the same action
+   selects `medium` for one look, with no competing looks. The third ends
+   the request locally, as do six failures without progress. The model's
+   own `escalate` requests only `low`. Progress and corrections reset
+   recovery. A bare wait restores `none` without erasing failures.
 
 The [command list](../internal/stream/fast_prompt.go) includes screen input,
 clipboard, apps, browser controls, shell and the allowed Omarchy routes.
@@ -221,7 +232,11 @@ the fast loop. A change to this prefix invalidates old response links.
 A compatible previous response can accept just new words, results and
 a changed image. The chain is rebuilt from bounded local history at
 24 links. Effort changes use configuration updates so the reusable
-prefix stays the same.
+prefix stays the same. Terra [cache writes](../internal/stream/fast_cache.go)
+mark the rules and reusable history. New screenshots, changing captions
+and elapsed times stay outside the last breakpoint. Speech can warm the
+rules before a first request. Later speech skips this prefill when it
+can reuse a warm response or include earlier requests.
 
 `openai_fast_mode` requests the paid `fast` tier for subsequent decisions.
 By default the client omits `service_tier`. Configuration reload updates

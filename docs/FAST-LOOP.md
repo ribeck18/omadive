@@ -85,6 +85,27 @@ for 850 ms or less after the last word. The daemon's `after-speech` field
 starts at the received speech boundary and excludes the preceding silence
 and network delay.
 
+## Compare work and cost
+
+1. Open the plugin before and after a set of ten rounds. Note the session
+   total, cost of canceled looks, cached input share and cost per active
+   minute. The rate spans the daemon's lifetime. For a single trial, use
+   the change in `usage.session_usd` divided by the change in
+   `usage.active_seconds` and multiply by 60. Both appear in
+   `./bin/omadive-fast status --json`. Let late charges arrive first.
+   Keep partial estimates separate from complete ones.
+2. Compare the cost per correct round as well as the rate. Faster rounds
+   can raise the per-minute figure even when each costs less. Idle time
+   and mouse pauses should leave the active clock still.
+3. For Rename, check whether focus, typing and Return shared a reply.
+   Try switching to another test tab before typing. Verify the destination
+   and look for skipped input before a fresh decision. A skipped command
+   never reached the desktop.
+4. For a blocked action, check for `none`, then `low`, then one `medium`
+   attempt on the same step. A third failure should end the request.
+   Watch for clicks that appear to succeed only because an unrelated
+   animation changed the screen. Use **Super + Ctrl + Escape** if needed.
+
 ## Read the results without sharing your transcript
 
 From the checkout, summarize only the portion of the log covering the trial.

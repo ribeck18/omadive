@@ -90,7 +90,9 @@ A correction changes what happens next, but it can't undo finished work. Supervi
 
 Omadive acts on a clear live caption and can finish before the final transcript arrives. A correction cancels pending input. **A click or Enter key that already went through cannot be recalled.** Simple requests like “Open GitHub” can run locally without a desktop model decision. Spoken requests still use cloud transcription.
 
-During a task, Omadive samples changed screens locally at up to 30 frames per second. While the screen keeps changing, it starts another look about every 300 ms, with up to five in flight. The first actionable response wins. Commands run one line at a time and long text streams into the focused field. Terra starts with reasoning off and can use low effort for recovery. This loop also works with the paid Fast tier turned off.
+During a task, Omadive samples the screen locally at up to 30 frames per second. New content can start another look about every 300 ms, with up to five in flight. Repeating motion such as a blinking caret gets fewer looks. The first actionable response wins. Predictable steps can share a reply and run line by line. After a tab or window switch, Omadive checks the new screen before typing into an unknown field. This loop also works with the paid Fast tier turned off.
+
+Terra starts with reasoning off. A failed step gets a low-effort retry. If the same step fails twice, Terra gets one medium-effort look to try another approach. After three failures of the same step, or six failures without progress, Omadive explains that it is stuck and stops the request. Progress or a correction resets recovery.
 
 - **Clicks** use the point Terra chose. Omadive compares the area there with the screenshot Terra saw. If it changed, Omadive looks again. Icons and controls identified as irreversible, such as Send, Delete and Buy, get a separate close-up check. Save and OK usually need only the local check. These checks cannot guarantee the model picked the right control.
 - **Waiting** for a page or game costs no desktop steps. A bare `wait` reply is discarded. It can still cost tokens. For “wait ten seconds”, Omadive runs an interruptible timer. A timer can last up to one hour.
@@ -122,6 +124,8 @@ See the [measured results and limits](docs/FAST-LOOP-RESULTS.md). Try the [live 
 - Typed requests send text and screenshots even while listening is paused. The microphone stays out of those.
 
 Continuous listening, overlapping decisions and close-ups add to your API bill. A mouse pause keeps listening active.
+
+The OpenAI popup estimates the session total and average cost per active minute since the daemon started. Idle listening and pointer pauses add no active time. The total includes estimated transcription charges and reported usage from canceled looks. The popup flags missing usage. Short tasks can make the average swing sharply. Check your provider's bill for actual charges.
 
 Turning listening off stops continuous audio sharing. The daemon keeps its local microphone stream open. Use `omadive quit` to release it. To start paused every time, set `always_live = false` for OpenAI or `always_on = false` for OpenRouter.
 
@@ -169,7 +173,7 @@ Direct sessions write one line per event:
 |---|---|
 | `listening` | A session is connected. `microphone=false` is a typed request while paused. `devtools` says whether Chromium's debug port was open. |
 | `heard` | The final transcript in `text`. `continues=true` means it added to a request that was still unfinished. |
-| `decision` | One model decision, including those that were cancelled. |
+| `decision` | One model decision, including those canceled, or a usage report for a warmup, retry or late charge. |
 | `tool` | One action. |
 | `stopped` | Why a session ended: `finished`, `user` (stop key, pause or a typed stop), `spoken-stop`, `mouse`, `typed` (a new typed request), `restarted`, `idle`, `shutdown`, `capture`, `audio-stalled` or `connection`. |
 
@@ -180,7 +184,7 @@ These are the fields worth knowing.
 | `tool` and `op` | The original tool and the action Omadive selected. An Omarchy browser launch can become `open_url`. |
 | `args` | A summary such as `tab-switch`, a text length, or a fingerprint for a destination or label. Fingerprints change on daemon restart. |
 | `early=true` | The model requested this action from a partial transcript. It can finish executing after speech ends. |
-| `outcome` and `reason` | Whether a decision `completed`, was `cancelled` or `failed`, and why. |
+| `outcome` and `reason` | Whether a decision `completed`, was `cancelled` or `failed`, and why. The outcomes `prefill`, `retry` and `drained` report usage only. |
 | `words` and `calls` | The end of what you had said when the decision was made, and the tools it called. |
 | `elapsed` and `first` | How long the decision took, and how long until its first call or typed text. |
 | `revision` and `transport` | Speech revision, zero for typed or final work. Transports include WebSocket, HTTP fallback, `local` for a direct open and `preview` for a close-up. |
