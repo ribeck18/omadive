@@ -20,14 +20,11 @@ Omadive is the ultimate desktop agent. Like Skydive, it lives on screen and acts
 - **Fits Omarchy.** You get a bar widget, a typed command bar, a reply card and four companion styles in seven palettes.
 
 > [!IMPORTANT]
-> **Omadive starts listening as soon as it runs, and it can act without asking first.** That includes typing, submitting forms, sending messages and running commands. Background conversation can trigger it. With OpenAI, your microphone audio is sent continuously while listening is on. Read [what leaves your computer](#what-leaves-your-computer) first, and press **`Super + Ctrl + Escape`** to stop it at any time.
+> **Omadive starts listening as soon as it runs, and it can act without asking first.** That includes typing, submitting forms, sending messages and running commands. Background conversation can trigger it. With OpenAI, or with OpenRouter's default Inworld speech (public alpha), your microphone audio is sent continuously while listening is on. Read [what leaves your computer](#what-leaves-your-computer) first, and press **`Super + Ctrl + Escape`** to stop it at any time.
 
 ## Install
 
 You need Omarchy with Hyprland 0.57+ on x86_64 or aarch64, and an API key from OpenAI or OpenRouter. There is no prebuilt package yet, so you build it from this repository.
-
->[!Note]
-> To get the full use out of Omadive, use OpenAI over Openrouter. Full Openrouter functionality is still on the way.
 
 ```sh
 git clone https://github.com/ribeck18/omadive.git
@@ -50,11 +47,13 @@ If setup reports that `/dev/uinput` is not writable, log out and back in once.
 | | `openai` (default) | `openrouter` |
 |---|---|---|
 | Key | [OpenAI Platform](https://platform.openai.com/api-keys) or `OPENAI_API_KEY` | [OpenRouter](https://openrouter.ai/keys) or `OPENROUTER_API_KEY` |
-| Speech | OpenAI transcription | On your computer with Parakeet, or Deepgram in the cloud |
-| Decisions | `gpt-6.1-terra` | `anthropic/claude-haiku-5.5`, or another model you choose |
-| Best for | Acting on live speech, with checked clicks | Keeping speech recognition on your computer |
+| Speech | OpenAI transcription | [Inworld realtime](https://openrouter.ai/inworld/inworld-stt-1.5-realtime) via OpenRouter (default, public alpha), local Parakeet, or Deepgram |
+| Decisions | `gpt-6.1-terra` | `deepseek/deepseek-v4.1-flash-1214` (default for `model` and `deep_model`, selectable) |
+| Best for | Fastest loop (WebSocket, Fast mode, session cost estimate) | Model selection on OpenRouter, or keeping speech local with Parakeet |
 
-OpenAI is the recommended choice. Checked clicks and scroll feedback are only available there. It needs no local speech models. OpenRouter with Parakeet downloads its speech models during setup.
+Both providers use the same fast loop, scheduling, recovery, checked clicks, scroll feedback and automatic mouse pause. OpenAI retains its Responses WebSocket, prompt cache writes, optional Fast tier and popup cost estimate.
+
+For new OpenRouter setups, `stt_provider` defaults to `"inworld"`, which uses your existing OpenRouter key over `wss://openrouter.ai/api/alpha/realtime` with [`inworld/inworld-stt-1.5-realtime`](https://openrouter.ai/inworld/inworld-stt-1.5-realtime). This is a public alpha endpoint on OpenRouter that requires access, and it streams raw microphone audio while listening is on. Set `stt_provider = "local"` for on-device Parakeet (setup downloads the speech models when chosen), or `stt_provider = "deepgram"` for explicit Deepgram compatibility. Existing OpenRouter setups keep their configured `local` or explicit speech provider and are never switched to cloud audio automatically.
 
 To switch later:
 
@@ -86,21 +85,22 @@ Just speak. For example:
 
 A correction changes what happens next, but it can't undo finished work. Supervise anything sensitive.
 
-### How the OpenAI fast loop works
+### How the fast loop works
 
-Omadive acts on a clear live caption and can finish before the final transcript arrives. A correction cancels pending input. **A click or Enter key that already went through cannot be recalled.** Simple requests like “Open GitHub” can run locally without a desktop model decision. Spoken requests still use cloud transcription.
+Both OpenAI and OpenRouter run the same fast loop. Omadive acts on a clear live caption and can finish before the final transcript arrives. A correction cancels pending input. **A click or Enter key that already went through cannot be recalled.** Simple requests like “Open GitHub” can run locally without a desktop model decision. Spoken requests still use the configured speech backend.
 
-During a task, Omadive samples the screen locally at up to 30 frames per second. New content can start another look about every 300 ms, with up to five in flight. Repeating motion such as a blinking caret gets fewer looks. The first actionable response wins. Predictable steps can share a reply and run line by line. After a tab or window switch, Omadive checks the new screen before typing into an unknown field. This loop also works with the paid Fast tier turned off.
+During a task, Omadive samples the screen locally at up to 30 frames per second. New content can start another look about every 300 ms, with up to five in flight. Repeating motion such as a blinking caret gets fewer looks. The first actionable response wins. Predictable steps can share a reply and run line by line. After a tab or window switch, Omadive checks the new screen before typing into an unknown field. On OpenAI, this loop also works with the paid Fast tier turned off.
 
-Terra uses low reasoning by default. After a bare `wait`, it watches for screen changes with reasoning off. New instructions and the next decision after an action use low effort again. A failed step gets a low-effort retry. If the same step fails twice, Terra gets one medium-effort look to try another approach. After three failures of the same step, or six failures without progress, Omadive explains that it is stuck and stops the request. Progress or a correction resets recovery.
-
-- **Clicks** use the point Terra chose. Omadive compares the area there with the screenshot Terra saw. If it changed, Omadive looks again. Clear navigation icons such as Back to inbox usually need only that local check. Ambiguous icons and controls identified as irreversible, such as Send, Delete and Buy, get a separate close-up. These checks cannot guarantee the model picked the right control.
+- **Recovery and escalation** follow the same rules on both providers: progress or a correction resets recovery, and after three failures of the same step or six failures without progress, Omadive explains that it is stuck and stops the request.
+  - On **OpenAI**, Terra uses low reasoning by default, watches for screen changes after a bare `wait` with reasoning off, retries a first failure at low effort, and uses one solo medium-effort look if the same step fails twice.
+  - On **OpenRouter**, both `model` and `deep_model` are selectable in config and default to `deepseek/deepseek-v4.1-flash-1214`. Repeated failure or a model-requested `escalate` runs a solo escalation look with `deep_model` (and `deep_reasoning`). OpenRouter uses the Responses API over warm HTTP/SSE connections with bounded local history (no `previous_response_id`), a stable prompt prefix and a per-model `session_id` for [prompt caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching) and first-successful-provider affinity; `provider_order` overrides provider routing.
+- **Clicks** use the point the model chose. Omadive compares the area there with the screenshot the model saw. If it changed, Omadive looks again. Clear navigation icons such as Back to inbox usually need only that local check. Ambiguous icons and controls identified as irreversible, such as Send, Delete and Buy, get a separate close-up. These checks cannot guarantee the model picked the right control.
 - **Repeated keys** can run from one command. For example, `key Right 66` presses Right 66 times and can be interrupted between presses. If a reply reaches 32 commands before the task finishes, Omadive takes another look and continues from the work it completed.
 - **Waiting** for a page or game costs no desktop steps. A bare `wait` reply is discarded. It can still cost tokens. For “wait ten seconds”, Omadive runs an interruptible timer. A timer can last up to one hour.
 - **Taking over** with the physical mouse or touchpad pauses the task and drops queued input. After two seconds of stillness, Omadive takes a fresh picture and continues. A keyboard key alone does not pause it. Use **Super + Ctrl + Escape** to stop completely.
 - **Desktop controls** include temporary arrows, lines, circles and boxes through the shell plugin, key or mouse-button holds up to 30 seconds, and switching monitors by name or direction. Omadive sees one focused monitor at a time.
 
-Scrolling aims at the middle of the active window unless the model picks another spot. The model gets feedback when nothing moved. OpenRouter continues to use screenshot positions without the OpenAI click checks.
+Scrolling aims at the middle of the active window unless the model picks another spot. The model gets feedback when nothing moved.
 
 For browser control, Chromium can use a dedicated profile with `--remote-debugging-port=9222`. Omadive also supports keyboard and pointer control when DevTools is unavailable.
 
@@ -117,16 +117,22 @@ See the [measured results and limits](docs/FAST-LOOP-RESULTS.md). Try the [live 
 
 **With OpenRouter**
 
-- Transcripts and screenshots. Speech recognition stays on your computer unless you set `stt_provider = "deepgram"`, which sends speech audio to Deepgram.
+- Microphone audio depends on `stt_provider`:
+  - `inworld` (default for new OpenRouter setups, public alpha): raw microphone audio is sent continuously to OpenRouter (`wss://openrouter.ai/api/alpha/realtime`, `inworld/inworld-stt-1.5-realtime`) while listening is on.
+  - `local`: speech recognition stays on your computer with Parakeet. No microphone audio leaves your computer.
+  - `deepgram`: speech audio is sent to Deepgram while listening is on.
+  - Existing OpenRouter setups keep their `local` or explicit `stt_provider` and are never switched to cloud audio automatically.
+- With each request: up to 24 earlier requests from the last 30 minutes (including anything overheard), with their actions and results. Kept in memory only and cleared when the daemon stops.
+- During a request: the transcript, selected screenshots of the focused monitor, the focused window title, recent actions and their results, and 384 × 224 close-ups for checked clicks and icons. Changing screens can send several images per second, including images in requests that are later canceled.
 
 **With either one**
 
 - Your shortcut descriptions, the Omarchy command catalog, tool results and anything in `desktop_context`.
-- Typed requests send text and screenshots even while listening is paused. The microphone stays out of those.
+- Typed requests while listening is paused send text and screenshots, **not** microphone audio.
 
 Continuous listening, overlapping decisions and close-ups add to your API bill. A mouse pause keeps listening active.
 
-The OpenAI popup estimates the session total and average cost per active minute since the daemon started. Idle listening and pointer pauses add no active time. The total includes estimated transcription charges and reported usage from canceled looks. The popup flags missing usage. Short tasks can make the average swing sharply. Check your provider's bill for actual charges.
+The popup cost estimate is **OpenAI only** (never shown for OpenRouter). It estimates the session total and average cost per active minute since the daemon started. Idle listening and pointer pauses add no active time. The total includes estimated transcription charges and reported usage from canceled looks. The popup flags missing usage. Short tasks can make the average swing sharply. Check your provider's bill for actual charges.
 
 Turning listening off stops continuous audio sharing. The daemon keeps its local microphone stream open. Use `omadive quit` to release it. To start paused every time, set `always_live = false` for OpenAI or `always_on = false` for OpenRouter.
 
@@ -147,12 +153,15 @@ Run `omadive config` to bring `~/.config/omadive/config.toml` up to date and pri
 provider = "openai"
 always_live = true             # start listening right away (OpenAI)
 always_on = true               # start listening right away (OpenRouter)
+model = "deepseek/deepseek-v4.1-flash-1214"       # OpenRouter fast model
+deep_model = "deepseek/deepseek-v4.1-flash-1214"  # OpenRouter escalation model
+stt_provider = "inworld"       # OpenRouter speech: "inworld" (alpha), "local" or "deepgram"
+provider_order = []            # optional OpenRouter upstream provider override
 desktop_context = ""           # e.g. "I use Gmail for webmail."
 window_workspace = "current"   # "new" opens windows on the next empty workspace
-stop_on_mouse_move = false     # optional stop for OpenRouter
 stream_fps_max = 30            # local capture limit on a changing screen
 max_steps = 0                  # limit on actions per request, 0 for none
-openai_fast_mode = false       # faster decisions at a higher price
+openai_fast_mode = false       # OpenAI only: faster decisions at a higher price
 fast_cursor = true             # move the real pointer in one step
 pointer_speed = "normal"       # instant, fast, normal or slow
 character = "pill"             # pill, raindrop, octagon or dots
@@ -188,8 +197,8 @@ These are the fields worth knowing.
 | `outcome` and `reason` | Whether a decision `completed`, was `cancelled` or `failed`, and why. The outcomes `prefill`, `retry` and `drained` report usage only. |
 | `words` and `calls` | The end of what you had said when the decision was made, and the tools it called. |
 | `elapsed` and `first` | How long the decision took, and how long until its first call or typed text. |
-| `revision` and `transport` | Speech revision, zero for typed or final work. Transports include WebSocket, HTTP fallback, `local` for a direct open and `preview` for a close-up. |
-| `depth`, `effort`, `tier` | Linked response count, requested reasoning level and service tier returned by OpenAI. |
+| `revision` and `transport` | Speech revision, zero for typed or final work. Transports include WebSocket (OpenAI), HTTP/SSE (OpenRouter and OpenAI fallback), `local` for a direct open and `preview` for a close-up. |
+| `depth`, `effort`, `tier` | Linked response count (OpenAI), requested reasoning level and service tier returned by OpenAI. OpenRouter decisions can also record `model`, upstream `provider` and reported `cost`. |
 | `in`, `out`, `cached`, `cache_write`, `reasoning`, `total` | Token counts when reported. Cached and cache-write tokens are part of the input. Missing counts are unknown. |
 | `speech-to-action` and `during-speech` | Time from speech detection to starting an action and whether execution began before the speech-end event. |
 | `after-speech` | Time from the speech-end event to starting an action. |

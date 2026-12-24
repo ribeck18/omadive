@@ -25,6 +25,7 @@ parser.add_argument("--socket", default=os.environ.get("OMADIVE_SOCKET", ""))
 parser.add_argument("--state", default="", help="hold this state instead of looping")
 parser.add_argument("--no-loop", action="store_true")
 parser.add_argument("--provider", default="openrouter", choices=("openrouter", "openai"))
+parser.add_argument("--stt", default="", choices=("", "inworld", "local", "deepgram"))
 parser.add_argument("--screen", default="2560x1440+0+0")
 parser.add_argument("--character", default="pill")
 parser.add_argument("--palette", default="aurora")
@@ -42,15 +43,17 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 
 lock = threading.Lock()
 subscribers = []
-models = {"openrouter": "anthropic/claude-haiku-5.5", "openai": "gpt-6.1-terra"}
-direct = args.provider != "openrouter"
-switch = "always_live" if direct else "always_on"
+models = {"openrouter": "deepseek/deepseek-v4.1-flash-1214", "openai": "gpt-6.1-terra"}
+is_openai = args.provider == "openai"
+stt = "" if is_openai else (args.stt or "inworld")
 status = {"state": "idle", "ready": True, "model": models[args.provider],
-          "provider": args.provider, "always_live": direct, "stream_connected": direct, "stream_fps": 4.5 if direct else 0,
+          "provider": args.provider, "always_live": True, "stream_connected": True, "stream_fps": 4.5,
           "transcript": "", "reply": "", "error": "", "step": 0, "since": int(time.time() * 1000),
-          "always_on": not direct, "hearing": False,
+          "always_on": not is_openai, "hearing": False,
           "pill": {"enabled": not args.no_pill, "character": args.character, "palette": args.palette, "position": args.pill_position}}
-if direct:
+if stt:
+    status["stt"] = stt
+if is_openai:
     status["usage"] = {"session_usd": 2.91, "active_per_min": 0.48, "active_seconds": 365, "session_seconds": 416,
                        "input_tokens": 4593788, "cached_tokens": 2348893, "cache_write_tokens": 1999014,
                        "canceled_usd": 1.86, "speech_usd": 0.06, "decisions": 322,
@@ -81,9 +84,8 @@ def broadcast(event):
 
 def set_state(state, **extra):
     status.update(state=state, since=int(time.time() * 1000), **extra)
-    if direct:
-        connected = status["always_live"] or state not in ("idle", "error")
-        status.update(stream_connected=connected, stream_fps=4.5 if connected else 0)
+    connected = status["always_live"] or state not in ("idle", "error")
+    status.update(stream_connected=connected, stream_fps=4.5 if connected else 0)
     broadcast({"type": "status", "status": dict(status)})
 
 
@@ -119,11 +121,14 @@ class Handler(socketserver.StreamRequestHandler):
                 interrupt.set()
                 self.reply({"ok": True})
             elif cmd in ("stop", "live", "always_on"):
-                enabled = cmd != "stop" and bool(req.get("enabled", not status[switch]))
+                enabled = cmd != "stop" and bool(req.get("enabled", not status["always_live"]))
                 if not enabled:
                     pending_ask.clear()
                     interrupt.set()
-                set_state("idle", hearing=False, **{switch: enabled})
+                fields = {"always_live": enabled}
+                if not is_openai:
+                    fields["always_on"] = enabled
+                set_state("idle", hearing=False, **fields)
                 self.reply({"ok": True, "enabled": enabled})
             elif cmd == "config_reload":
                 self.reply({"ok": True})
@@ -235,7 +240,7 @@ def main_loop():
             interrupt.clear()
             task(text)
             continue
-        if args.no_loop or not status[switch]:
+        if args.no_loop or not status["always_live"]:
             nap(1)
             continue
         if nap(4.0):

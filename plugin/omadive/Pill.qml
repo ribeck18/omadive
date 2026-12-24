@@ -47,7 +47,7 @@ Item {
     if (happyLook) return "happy"
     if (omadiveState === "listening") return "listening"
     if (omadiveState === "transcribing" || omadiveState === "thinking") return "thinking"
-    if (client && client.alwaysOn && client.hearing && omadiveState === "idle") return "hearing"
+    if (client && client.listeningEnabled && client.hearing && omadiveState === "idle") return "hearing"
     return "idle"
   }
   readonly property real level: client ? client.level : 0

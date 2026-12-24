@@ -15,9 +15,11 @@ post_install() {
     omadive setup    # provider, API key, optional speech models and bar plugin
     omadive start
 
-    Omadive listens continuously by default. OpenAI receives
-    microphone audio while listening and screenshots with requests. Use Super+Ctrl+Escape
-    or omadive stop to pause and omadive live on to resume.
+    Omadive listens continuously by default. Cloud speech providers
+    (OpenAI, OpenRouter's default Inworld public alpha, or Deepgram) receive
+    microphone audio while listening, and requests send screenshots. Set
+    stt_provider = "local" on OpenRouter to keep speech on your computer.
+    Use Super+Ctrl+Escape or omadive stop to pause and omadive live on to resume.
     Omadive does not start at login unless you run:
       systemctl --user enable omadive.service
 
@@ -28,8 +30,8 @@ EOF
 post_upgrade() {
   udevadm control --reload 2>/dev/null || true
   _trigger_pointers
-  echo "==> Omadive now listens continuously by default. OpenAI receives mic audio while listening and screenshots with requests."
-  echo "==> Use omadive stop to pause or set always_live = false (always_on = false for OpenRouter) to start paused."
+  echo "==> Omadive listens continuously by default. Cloud speech (OpenAI, OpenRouter Inworld alpha, or Deepgram) receives mic audio while listening; requests send screenshots."
+  echo "==> Existing OpenRouter configs keep their local or explicit stt_provider. Use omadive stop to pause or set always_live = false (always_on = false for OpenRouter) to start paused."
   echo "==> Restart Omadive to use the new version: omadive quit && omadive start"
 }
 

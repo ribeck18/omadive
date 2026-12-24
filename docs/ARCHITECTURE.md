@@ -2,19 +2,23 @@
 
 The daemon owns one microphone, a virtual input device and the connection to
 the Omarchy shell. It reads Hyprland's active keybindings and filters the
-local `omarchy commands --all --json` catalog at startup. Direct providers receive typed and spoken
-requests. OpenAI and OpenRouter can resolve simple open requests locally.
-The OpenAI adapter only accepts a complete, unambiguous app or site command.
+local `omarchy commands --all --json` catalog at startup. Both `openai` and
+`openrouter` run as direct providers on the shared fast loop and receive typed
+and spoken requests. Both can resolve simple, unambiguous open requests locally.
 
-The `provider` setting selects the control loop. New installations use
+The `provider` setting selects the backend. New installations use
 `openai`. Existing files without a provider retain `openrouter`.
 The [setup guide](../README.md#choose-a-provider) explains how to switch.
 
 ## Direct streaming
 
-OpenAI uses transcription-only
-WebSockets for speech and the Responses API for desktop actions. Screen
-capture, transcription, tool execution and result delivery run independently.
+Both OpenAI and OpenRouter share the single fast loop: screen capture,
+speech transcription, overlapping Responses API decisions, tool execution,
+click verification, scroll feedback and automatic pointer pause run through
+the same pipeline. OpenAI uses transcription-only WebSockets and its Responses
+WebSocket (with HTTP fallback). OpenRouter uses the Responses API over warm
+HTTP/SSE connections paired with its configured `stt_provider` (`inworld`,
+`local` or `deepgram`).
 
 ```text
 pw-record ── 16 kHz mono PCM ──────────────┐
@@ -33,26 +37,27 @@ Hyprland / uinput / text / CDP  ◄── Hands.Exec ◄── agent.StreamSessi
 ### Session lifetime and privacy
 
 The [direct controller](../internal/daemon/direct.go) starts a continuous
-session when the microphone is ready, unless `always_live = false`. It
-assigns the microphone tap to one run at a time. A replacement run waits
-for the old executor to finish before taking control.
+session when the microphone is ready, unless `always_live = false` (OpenAI) or
+`always_on = false` (OpenRouter). For OpenRouter, the daemon mirrors both
+`always_live` and `always_on` in IPC status and publishes `stt` (`inworld`,
+`local` or `deepgram`). It assigns the microphone tap to one run at a time.
+A replacement run waits for the old executor to finish before taking control.
 
-| Runtime state | What the direct provider receives |
+| Runtime state | What the provider receives |
 |---|---|
-| Listening enabled | OpenAI receives microphone audio, and screenshots during active requests, including updates during inference and execution. Typed requests share the session. |
-| Listening paused | No continuous stream. A typed request can open a session with text and screen images, leaving the microphone local. |
+| Listening enabled | OpenAI receives continuous microphone audio. OpenRouter with `stt_provider = "inworld"` (new default, public alpha) streams raw microphone audio to OpenRouter realtime (`wss://openrouter.ai/api/alpha/realtime`, `inworld/inworld-stt-1.5-realtime`). OpenRouter with `stt_provider = "deepgram"` sends microphone audio to Deepgram. OpenRouter with `stt_provider = "local"` keeps speech recognition on-device with Parakeet. During active requests, both providers receive transcripts, screenshots (including updates during inference and execution) and verification close-ups. Typed requests share the session. |
+| Listening paused | No continuous audio stream. A typed request opens a session with text and screen images only, leaving the microphone local and unopened for cloud STT. |
 | Daemon stopped | No capture or sharing. |
 
 `omadive live on` enables listening for the running daemon. The bar's Stop
 button, emergency shortcut, `omadive stop` and `omadive live off` cancel
 work and pause listening. A recognized spoken stop interrupts the task
-and leaves the listener available. With OpenAI, physical mouse activity
-during a task pauses execution. The listener stays connected. The executor
-cancels queued lines and active input, then requires two seconds of
-stillness and a fresh frame before it resumes. The deadline restarts on
+and leaves the listener available. On both OpenAI and OpenRouter, physical
+mouse activity during a task pauses execution. The listener stays connected.
+The executor cancels queued lines and active input, then requires two seconds
+of stillness and a fresh frame before it resumes. The deadline restarts on
 further motion, clicks or scrolls. Holding a physical button down keeps
 the pause active on readable input devices. There is no keyboard pause.
-OpenRouter retains the optional `stop_on_mouse_move` setting.
 `omadive quit` also releases the local PipeWire microphone stream.
 
 `stream_connected` reports a connected direct session independently of
@@ -64,7 +69,7 @@ utterance may need to be repeated.
 ### Memory of earlier requests
 
 The daemon keeps recent requests in [memory](../internal/stream/memory.go)
-and passes the same record to each new OpenAI session. It survives a spoken
+and passes the same record to each new OpenAI or OpenRouter session. It survives a spoken
 stop, a pause, a typed request and a reconnect, and ends with the daemon. It
 is never written to disk, unlike the [diagnostic log](../README.md#what-is-kept-on-your-computer).
 Each entry has the user's words, the start time,
@@ -82,7 +87,7 @@ them to resolve references, never to resume them unasked.
    scaling and image encoder.
 2. The audio worker sends PCM chunks as they arrive. Typed input follows
    the first image. The provider detects speech boundaries.
-3. The OpenAI [scheduler](../internal/stream/fast_loop.go) races up to
+3. The shared [scheduler](../internal/stream/fast_loop.go) races up to
    five views of the same step. It launches on new words or a changed
    image, coalescing updates roughly every 300 ms. It sends the time
    since the last action so a slow page need not get a second click.
@@ -112,16 +117,20 @@ them to resolve references, never to resume them unasked.
    takes one command slot and allows 1 to 100 presses. Each press counts
    toward a configured step limit. The default `max_steps = 0` imposes
    no action count limit.
-6. Decisions start at `low`. After a bare `wait`, the loop watches for
-   screen changes at `none` until the wording changes or an action runs.
-   A changed frame after a visual action can trigger the next look
-   immediately. A failed action, an unmoved scroll or 500 ms without
-   a visible effect triggers [recovery](../internal/stream/fast_recovery.go).
-   The first failure selects `low`. The second failure of the same action
-   selects `medium` for one look, with no competing looks. The third ends
-   the request locally, as do six failures without progress. The model's
-   own `escalate` requests only `low`. Progress and corrections reset
-   recovery. A bare wait preserves the failure count.
+6. On OpenAI, decisions start at `low`, drop to `none` after a bare `wait`
+   until the wording changes or an action runs, retry a first failure at
+   `low`, and run one solo `medium` look on a second failure of the same
+   action (with the model's `escalate` requesting `low`). On OpenRouter,
+   normal looks use `model` and `reasoning`, while repeated failure or a
+   model-requested `escalate` runs one solo look using `deep_model` and
+   `deep_reasoning` (both `model` and `deep_model` default to
+   `deepseek/deepseek-v4.1-flash-1214`). On both providers, a changed frame
+   after a visual action can trigger the next look immediately; a failed
+   action, an unmoved scroll or 500 ms without a visible effect triggers
+   [recovery](../internal/stream/fast_recovery.go); the third failure of
+   the same action or six failures without progress ends the request
+   locally; progress and corrections reset recovery; and a bare `wait`
+   preserves the failure count.
 
 The [command list](../internal/stream/fast_prompt.go) includes screen input,
 clipboard, apps, browser controls, shell and the allowed Omarchy routes.
@@ -132,23 +141,42 @@ stays fixed when Chromium's debug port opens or closes. Operations that
 require DevTools can fail and the next decision can use native input.
 Shell commands and browser JavaScript can access the user's environment.
 
-### OpenAI actions during speech
+### Actions during speech
 
 The [OpenAI driver](../internal/stream/openai.go) resamples microphone
 audio to 24 kHz PCM. The main transcriber detects speech and supplies the
 final text. The [live transcriber](../internal/stream/openai_live.go)
 receives buffered audio from the start boundary and feeds cumulative
-captions to the current request. A typed request replaces that request.
-Further speech during unfinished work extends it.
+captions to the current request.
 
-A clear partial can trigger a decision mid-sentence. An unambiguous
-[local open](../internal/agent/local.go) bypasses Terra. At the speech
-boundary the latest usable caption can start the finishing decision.
-An unavailable live caption falls back to final transcription. Matching
-final words keep the work already done. Changed wording invalidates
-conflicting decisions and queued commands. This cannot reverse a click,
-keystroke or command that has already reached the desktop. There is no
-confirmation gate for sending, submitting, buying or deleting.
+The OpenRouter driver feeds live partial and final transcripts into the same
+fast loop from its configured `stt_provider`:
+
+- `inworld` (new OpenRouter default): connects with the same OpenRouter API
+  key to OpenRouter's public alpha realtime WebSocket
+  (`wss://openrouter.ai/api/alpha/realtime`) using
+  [`inworld/inworld-stt-1.5-realtime`](https://openrouter.ai/inworld/inworld-stt-1.5-realtime).
+  Requires access to OpenRouter's realtime alpha endpoint and shares raw
+  microphone audio while listening is enabled. Paused typed requests never
+  open the STT socket or send microphone audio.
+- `local`: uses Silero voice activity detection and on-device NVIDIA Parakeet
+  TDT via sherpa-onnx. `omadive setup` downloads the Parakeet/Silero models
+  when `local` is chosen.
+- `deepgram`: opens a Deepgram streaming WebSocket using the Deepgram API
+  key for explicit compatibility.
+
+Upgrading an existing OpenRouter configuration preserves its `local` or
+explicit `stt_provider` rather than switching it to cloud speech.
+
+On both providers, a typed request replaces the current request, and further
+speech during unfinished work extends it. A clear partial can trigger a
+decision mid-sentence. An unambiguous [local open](../internal/agent/local.go)
+bypasses the model. At the speech boundary the latest usable caption can start
+the finishing decision. Matching final words keep the work already done.
+Changed wording invalidates conflicting decisions and queued commands. This
+cannot reverse a click, keystroke or command that has already reached the
+desktop. There is no confirmation gate for sending, submitting, buying or
+deleting.
 
 The executor keeps accepting words and frames during long input.
 `type` opens a [text stream](../internal/stream/textstream.go) as soon as
@@ -184,7 +212,7 @@ and visual feedback. This fallback cannot reliably identify hidden tabs.
 
 ### Control selection and feedback
 
-OpenAI uses normalized coordinates between 0 and 1000. The
+Both OpenAI and OpenRouter use normalized coordinates between 0 and 1000. The
 [point check](../internal/agent/target.go) compares pixels around the model's
 point in the original frame with a fresh [snapshot](../internal/screen/snapshot.go)
 of the same output. A missing image, changed output or changed target
@@ -231,82 +259,58 @@ suppression and failure categories. The log contains transcripts. Use
 
 ### Provider protocols
 
-The drivers in `internal/stream` use `github.com/coder/websocket`.
-OpenAI opens transcription sockets only for voice sessions. Typed and
-voice sessions both warm a [Responses WebSocket](../internal/stream/responses_live.go)
-with `store: false` and support streaming HTTP fallback. Concurrent looks
-use separate named streams on the warm socket. Incoming events are bound
-to their stream and response. When a look loses, the reader discards
-its remaining output and can still collect usage. No decision may be
-retried after input has been exposed to the executor.
+The drivers in `internal/stream` use `github.com/coder/websocket` and
+shared Responses API streaming.
 
-The daemon loads the shortcut list, compact Omarchy command catalog
-and preferences at startup. These form a stable developer message with
-the command grammar. There is no per-request list of JSON tools in
-the fast loop. A change to this prefix invalidates old response links.
-A compatible previous response can accept just new words, results and
-a changed image. The chain is rebuilt from bounded local history at
-24 links. Effort changes use configuration updates so the reusable
-prefix stays the same. Terra [cache writes](../internal/stream/fast_cache.go)
-mark the rules and reusable history. New screenshots, changing captions
-and elapsed times stay outside the last breakpoint. Speech can warm the
-rules before a first request. Later speech skips this prefill when it
-can reuse a warm response or include earlier requests.
+The daemon loads the shortcut list, compact Omarchy command catalog and
+preferences at startup. These form a stable developer message with the
+command grammar. There is no per-request list of JSON tools in the fast
+loop. When a competing look loses, the reader discards its remaining output
+and can still collect usage. No decision may be retried after input has
+been exposed to the executor.
 
-`openai_fast_mode` requests the paid `fast` tier for subsequent decisions.
-By default the client omits `service_tier`. Configuration reload updates
-this setting on the live session. The fast loop is active on both tiers.
-OpenAI replies appear as text. Setup uses a synthetic request and sends
-no microphone or screen data. The Gemini Live driver remains unavailable
-as a provider and is used for loopback tests.
+**OpenAI**
 
-## OpenRouter
+- Opens transcription sockets only for voice sessions. Typed and voice
+  sessions both warm a [Responses WebSocket](../internal/stream/responses_live.go)
+  with `store: false` and support streaming HTTP fallback. Concurrent looks
+  use separate named streams on the warm socket. Incoming events are bound
+  to their stream and response.
+- Chains turns with `previous_response_id` (a prefix change invalidates old
+  links, and the chain is rebuilt from bounded local history at 24 links).
+  Effort changes use configuration updates so the reusable prefix stays the
+  same.
+- Terra [cache writes](../internal/stream/fast_cache.go) mark the rules and
+  reusable history; new screenshots, changing captions and elapsed times
+  stay outside the last breakpoint. Speech can warm the rules before a
+  first request.
+- `openai_fast_mode` requests the paid `fast` tier for subsequent decisions
+  (omitted by default; reloadable via `omadive config-reload`). The fast
+  loop is active on both tiers.
+- Retains the exclusive in-memory session cost estimator (`status.usage`).
+- Setup uses a synthetic request and sends no microphone or screen data.
 
-`provider = "openrouter"` selects the HTTP/2 and server-sent events path.
-`stt_provider = "local"` loads Parakeet. With `stt_provider = "deepgram"`,
-a separate WebSocket sends speech to Deepgram and receives partial and final
-transcripts. Listening starts automatically unless `always_on = false`.
-The listener feeds phrases to the task loop directly. There is no separate
-decision model to distinguish commands from background conversation.
+**OpenRouter**
 
-The daemon primes the static prompt prefix. Each model sticks to its first
-serving provider, recorded in `~/.local/state/omadive/providers.json`, unless
-`provider_order` overrides routing. The classic loop (`live_loop = false`)
-waits for the full request and then takes screenshot-and-act turns.
+- Uses the OpenRouter Responses API (`<base_url>/responses`, default
+  `https://openrouter.ai/api/v1/responses`) over warm HTTP/2 + SSE
+  connections.
+- Does not use `previous_response_id`. Each look sends the stable developer
+  prompt prefix together with bounded local history and the latest screen
+  state.
+- Sends a stable per-model `session_id` (see
+  [OpenRouter prompt caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching))
+  so sticky routing activates on the first successful provider per model,
+  and persists each model's first serving provider in
+  `~/.local/state/omadive/providers.json`. Setting `provider_order`
+  overrides provider routing (`provider_sort` remains configurable).
+- Both `model` and `deep_model` are configurable and default to
+  `deepseek/deepseek-v4.1-flash-1214`, with `reasoning` and `deep_reasoning`
+  controlling effort.
+- Does not populate the OpenAI cost estimator (`status.usage` is omitted).
 
-### OpenRouter live loop
-
-`live_loop = true` is the OpenRouter default. The diagram shows local
-transcription. Deepgram supplies its own stream of partial transcripts.
-
-```text
-Parakeet partial transcripts ────┐
-screen.Watcher screenshots ──────┼──► OpenRouter request ──► streamed commands
-previous command results ────────┘                              │
-                      ▲                                        ▼
-                      └──────────────────────────────────── Hands.Exec
-```
-
-- **Speech.** Silero detects the start of speech. The local transcriber
-  requests a partial immediately, then periodically as speech continues.
-  A final transcript can reuse the last partial.
-- **Request timing.** Partial transcripts, final speech and screen changes
-  can trigger a model call. Local matches can handle the first clause of
-  a longer request while the user continues speaking.
-- **Overlap.** Up to two model calls can run concurrently. A final
-  transcript can replace an older call immediately. The first call that
-  writes a command claims the session and cancels the others.
-- **History.** The loop retains one screenshot and replaces older images
-  with placeholders. A response containing only `wait` stays out of history.
-- **Execution.** The model writes one command per line, such as
-  `click 640 312` or `open mail.google.com`. Commands, including form
-  submission and shell execution, can take effect while the user speaks.
-  A `wait MS` command can pause between commands for up to a second.
-  A `done` response after the final transcript ends the task.
-- **Screen changes.** `screen.Watcher` samples every 500 ms and captures
-  more frequently after actions until changes settle. It uses the same
-  thumbnail comparison and companion exclusion as direct streaming. When
-  enabled, physical mouse detection starts at the first live action.
+The Gemini Live driver remains unavailable as a provider and is used for
+loopback tests.
 
 ## Processes
 
@@ -357,15 +361,14 @@ type Event struct { Name, Data string }
 
 ### internal/screen — fast screenshots
 
-A direct session opens a private Wayland connection and uses
+A direct session (OpenAI or OpenRouter) opens a private Wayland connection and uses
 `ext-image-copy-capture-v1` with a reusable shared-memory buffer. The capture
 loop targets 30 FPS and can wait for compositor damage. It scales images
 to fit 1280×800 by default, preserving aspect ratio. If the compositor
 explicitly stops capture, the daemon ends the session. On other failures,
 such as a missing capture protocol or unsupported pixel format, the stream
 logs a warning and falls back to `grim` PPM capture with CPU downscaling.
-The OpenRouter path also uses `grim`. OpenAI point checks use a fresh
-snapshot with matching scaling and JPEG settings.
+Click point checks use a fresh snapshot with matching scaling and JPEG settings.
 
 The sampler reads the latest scaled frame from an atomic slot. It compares
 a 128×80 grayscale thumbnail with the last sent image. Two changed cells
@@ -455,15 +458,17 @@ the center of the focused window or monitor, where Hyprland warps it.
 
 ### internal/voice — microphone and speech recognition
 
-`pw-record` supplies 16 kHz mono float32 samples. Direct sessions set
-`NoLocalASR` and use a level meter and PCM16LE tap. The callback only
-queues audio. `AudioTap(nil)` detaches synchronously. Optional spoken
-replies play through `pw-play` at 24 kHz with interruptible, bounded
-buffering.
+`pw-record` supplies 16 kHz mono float32 samples. Cloud-STT direct sessions
+(OpenAI, OpenRouter with `stt_provider = "inworld"`, or OpenRouter with
+`stt_provider = "deepgram"`) set `NoLocalASR` and use a level meter and
+PCM16LE tap. The callback only queues audio. `AudioTap(nil)` detaches
+synchronously. Optional spoken replies play through `pw-play` at 24 kHz
+with interruptible, bounded buffering.
 
-OpenRouter uses Silero voice activity detection and either NVIDIA Parakeet
-TDT through sherpa-onnx or Deepgram. The local detector segments phrases
-while listening is enabled. There is no keyword model or talk shortcut.
+When OpenRouter uses `stt_provider = "local"`, `internal/voice` runs Silero
+voice activity detection and NVIDIA Parakeet TDT through sherpa-onnx to
+emit live partial and final transcripts locally. There is no keyword model
+or talk shortcut.
 
 ### internal/cdp — Chrome DevTools Protocol
 
@@ -493,27 +498,28 @@ type Tab struct { ID, Title, URL, WebSocketDebuggerURL string }
 type Element struct { Index int; Role, Name, Tag, Href string; X, Y, W, H float64 /*CSS px in viewport*/ }
 ```
 
-### internal/llm — OpenRouter client
+### internal/llm — OpenRouter provider pins
 
-The client streams Chat Completions from
-`https://openrouter.ai/api/v1/chat/completions` over HTTP/2, using
-`cache_control` on prompt content. The default fast model is
-`anthropic/claude-haiku-5.5`. Difficult requests can escalate to
-`anthropic/claude-sonnet-5.5`.
+Stores per-model upstream provider affinity in
+`~/.local/state/omadive/providers.json` so OpenRouter Responses requests
+keep hitting the first successful provider per model unless overridden by
+`provider_order`.
 
 ### internal/agent — the drive-mode loop
 
-Both paths share `agent.Hands`, the local command matcher, shortcut cheat
-sheet and Omarchy command catalog. The direct dispatcher lives in
-[`stream_session.go`](../internal/agent/stream_session.go).
-The OpenRouter live loop parses command lines in `live.go`. The classic
-OpenRouter loop uses the batched `act` tool.
+Both OpenAI and OpenRouter run through the shared direct dispatcher in
+[`stream_session.go`](../internal/agent/stream_session.go), sharing
+`agent.Hands`, the local command matcher, shortcut cheat sheet and Omarchy
+command catalog.
 
 ### internal/config — settings and credentials
 
 `~/.config/omadive/config.toml` stores provider selection and settings.
 Key lookup prefers the environment, then Secret Service with service
-`omadive`, then the configuration file.
+`omadive`, then the configuration file. OpenRouter's key authenticates both
+OpenRouter Responses decisions and the default Inworld realtime STT
+endpoint (`stt_provider = "inworld"`). Deepgram's key is only used when
+`stt_provider = "deepgram"`.
 
 | Use | Environment | Keyring key | TOML |
 |---|---|---|---|
@@ -546,8 +552,8 @@ The daemon registers binds through `eval` at runtime and on
 | `SUPER + CTRL + ESCAPE` | cancel work and pause listening |
 | `SUPER + ALT + J` | typed command bar |
 
-Edit these shortcuts in `config.toml`. OpenAI watches physical pointers
-during a request. OpenRouter has a separate opt-in stop setting. Without
+Edit these shortcuts in `config.toml`. Both OpenAI and OpenRouter watch
+physical pointers during a request for automatic mouse pause. Without
 access to the pointer event nodes, the fallback watches compositor cursor
 positions. It can miss clicks, scrolling and a stationary held button.
 

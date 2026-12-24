@@ -97,13 +97,44 @@ BarWidget {
     default: return ""
     }
   }
-  readonly property bool direct: omadive.provider === "openai"
-  readonly property string streamLabel: {
-    if (!direct) return providerName
-    if (omadive.streamConnected)
-      return strings.t("stream.connected").arg(providerName).arg(Commons.I18n.formatNumber(omadive.streamFPS, 1))
-    return strings.t("stream.disconnected").arg(providerName)
+  readonly property string sttName: {
+    if (omadive.provider !== "openrouter") return ""
+    switch (omadive.stt) {
+    case "inworld": return strings.t("stt.inworld")
+    case "local": return strings.t("stt.local")
+    case "deepgram": return strings.t("stt.deepgram")
+    default: return ""
+    }
   }
+  // Legacy OpenRouter daemons set only always_on without mirroring always_live
+  // or reporting stream_connected.
+  readonly property bool legacyOpenRouter: omadive.provider === "openrouter"
+    && omadive.alwaysOn && !omadive.alwaysLive && !omadive.streamConnected
+  readonly property bool direct: omadive.provider === "openai"
+    || (omadive.provider === "openrouter" && !legacyOpenRouter)
+  readonly property string providerLabel: providerName !== "" && sttName !== ""
+    ? strings.t("stream.providerStt").arg(providerName).arg(sttName) : providerName
+  readonly property string streamLabel: {
+    if (!direct) return providerLabel
+    if (omadive.streamConnected)
+      return strings.t("stream.connected").arg(providerLabel).arg(Commons.I18n.formatNumber(omadive.streamFPS, 1))
+    return strings.t("stream.disconnected").arg(providerLabel)
+  }
+  readonly property string listenDescription: {
+    if (omadive.provider === "openai") return strings.t("popup.listen.direct").arg(providerName)
+    if (omadive.provider === "openrouter") {
+      switch (omadive.stt) {
+      case "inworld": return strings.t("popup.listen.direct").arg(providerName)
+      case "local": return strings.t("popup.listen.local").arg(providerName)
+      case "deepgram": return strings.t("popup.listen.deepgram").arg(providerName)
+      default: return strings.t("popup.listen.openrouter")
+      }
+    }
+    return strings.t("popup.listen.openrouter")
+  }
+  readonly property string notReadyLabel: omadive.provider === "openrouter"
+    && (omadive.stt === "local" || legacyOpenRouter)
+    ? strings.t("popup.notReady") : strings.t("popup.directNotReady")
 
   property bool popupOpen: false
   function close() { popupOpen = false }
@@ -212,7 +243,7 @@ BarWidget {
             width: Math.max(0, headerRow.width - headerGlyph.implicitWidth - headerTitle.implicitWidth - headerRow.spacing * 2)
             wrapMode: Text.Wrap
             text: root.online && !root.omadive.ready && root.forceState === "" && root.liveState !== "error"
-              ? strings.t(root.direct ? "popup.directNotReady" : "popup.notReady") : root.stateLabel
+              ? root.notReadyLabel : root.stateLabel
             color: Commons.Color.popups.text
             opacity: 0.7
             font.family: Style.font.family
@@ -324,8 +355,7 @@ BarWidget {
           Toggle {
             width: parent.width
             label: strings.t("popup.listen")
-            description: root.direct ? strings.t("popup.listen.direct").arg(root.providerName)
-              : strings.t("popup.listen.openrouter")
+            description: root.listenDescription
             checked: root.omadive.listeningEnabled
             foreground: Commons.Color.popups.text
             onClicked: root.omadive.setLive(!root.omadive.listeningEnabled)
@@ -355,7 +385,7 @@ BarWidget {
           // Last, so a short screen never pushes the controls out of reach.
           UsageView {
             width: parent.width
-            visible: root.direct && !!root.omadive.usage
+            visible: root.omadive.provider === "openai" && !!root.omadive.usage
             usage: root.omadive.usage
             catalog: strings
           }
