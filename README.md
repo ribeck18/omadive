@@ -49,11 +49,13 @@ If setup reports that `/dev/uinput` is not writable, log out and back in once.
 | Key | [OpenAI Platform](https://platform.openai.com/api-keys) or `OPENAI_API_KEY` | [OpenRouter](https://openrouter.ai/keys) or `OPENROUTER_API_KEY` |
 | Speech | OpenAI transcription | [Inworld realtime](https://openrouter.ai/inworld/inworld-stt-1.5-realtime) via OpenRouter (default, public alpha), local Parakeet, or Deepgram |
 | Decisions | `gpt-6.1-terra` | `deepseek/deepseek-v4.1-flash-1214` (default for `model` and `deep_model`, selectable) |
-| Best for | Fastest loop (WebSocket, Fast mode, session cost estimate) | Model selection on OpenRouter, or keeping speech local with Parakeet |
+| Best for | Responses WebSocket, optional Fast mode and popup cost estimate | OpenRouter model selection, or keeping speech local with Parakeet |
 
 Both providers use the same fast loop, scheduling, recovery, checked clicks, scroll feedback and automatic mouse pause. OpenAI retains its Responses WebSocket, prompt cache writes, optional Fast tier and popup cost estimate.
 
-For new OpenRouter setups, `stt_provider` defaults to `"inworld"`, which uses your existing OpenRouter key over `wss://openrouter.ai/api/alpha/realtime` with [`inworld/inworld-stt-1.5-realtime`](https://openrouter.ai/inworld/inworld-stt-1.5-realtime). This is a public alpha endpoint on OpenRouter that requires access, and it streams raw microphone audio while listening is on. Set `stt_provider = "local"` for on-device Parakeet (setup downloads the speech models when chosen), or `stt_provider = "deepgram"` for explicit Deepgram compatibility. Existing OpenRouter setups keep their configured `local` or explicit speech provider and are never switched to cloud audio automatically.
+For new OpenRouter setups, `stt_provider` defaults to `"inworld"`. It uses your OpenRouter key over `wss://openrouter.ai/api/alpha/realtime` with [`inworld/inworld-stt-1.5-realtime`](https://openrouter.ai/inworld/inworld-stt-1.5-realtime). This is a public alpha endpoint on OpenRouter that requires access, and it streams raw microphone audio while listening is on. Set `stt_provider = "local"` for on-device Parakeet (setup downloads the models when chosen), or `stt_provider = "deepgram"` for explicit Deepgram compatibility with a separate Deepgram key.
+
+**Upgrading an existing OpenRouter install:** active `model`, `deep_model` and `stt_provider` settings in `~/.config/omadive/config.toml` are preserved. Only unset or commented model defaults move to `deepseek/deepseek-v4.1-flash-1214`, and an unset `stt_provider` stays `"local"` so upgrades never opt you into cloud audio automatically. To switch an existing install, set `stt_provider = "inworld"` or `stt_provider = "local"` in `config.toml` (run `omadive setup` if switching to `"local"` without downloaded models), then run `omadive quit && omadive start`.
 
 To switch later:
 
@@ -93,7 +95,7 @@ During a task, Omadive samples the screen locally at up to 30 frames per second.
 
 - **Recovery and escalation** follow the same rules on both providers: progress or a correction resets recovery, and after three failures of the same step or six failures without progress, Omadive explains that it is stuck and stops the request.
   - On **OpenAI**, Terra uses low reasoning by default, watches for screen changes after a bare `wait` with reasoning off, retries a first failure at low effort, and uses one solo medium-effort look if the same step fails twice.
-  - On **OpenRouter**, both `model` and `deep_model` are selectable in config and default to `deepseek/deepseek-v4.1-flash-1214`. Repeated failure or a model-requested `escalate` runs a solo escalation look with `deep_model` (and `deep_reasoning`). OpenRouter uses the Responses API over warm HTTP/SSE connections with bounded local history (no `previous_response_id`), a stable prompt prefix and a per-model `session_id` for [prompt caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching) and first-successful-provider affinity; `provider_order` overrides provider routing.
+  - On **OpenRouter**, both `model` and `deep_model` are selectable in config and default to `deepseek/deepseek-v4.1-flash-1214`. Repeated failure or a model-requested `escalate` runs a solo escalation look with `deep_model` and `deep_reasoning`. OpenRouter uses the Responses API over warm HTTP/SSE connections with bounded local history (no `previous_response_id`) and a stable prompt prefix. A per-model `session_id` lets OpenRouter stick to the first successful provider for the daemon while allowing automatic failover with no cache guarantee ([prompt caching guide](https://openrouter.ai/docs/guides/best-practices/prompt-caching)). Manual `provider_order` overrides this routing.
 - **Clicks** use the point the model chose. Omadive compares the area there with the screenshot the model saw. If it changed, Omadive looks again. Clear navigation icons such as Back to inbox usually need only that local check. Ambiguous icons and controls identified as irreversible, such as Send, Delete and Buy, get a separate close-up. These checks cannot guarantee the model picked the right control.
 - **Repeated keys** can run from one command. For example, `key Right 66` presses Right 66 times and can be interrupted between presses. If a reply reaches 32 commands before the task finishes, Omadive takes another look and continues from the work it completed.
 - **Waiting** for a page or game costs no desktop steps. A bare `wait` reply is discarded. It can still cost tokens. For “wait ten seconds”, Omadive runs an interruptible timer. A timer can last up to one hour.
@@ -171,7 +173,7 @@ pill_position = "bottom-center"
 
 - `desktop_context` is sent to the provider, so keep passwords and keys out of it.
 - `openai_fast_mode` requests OpenAI's [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode). See the [current rates](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
-- `omadive config-reload` applies changes to `openai_fast_mode`, preferences, appearance, cursor and window placement. Restart after changing the provider, a model or the capture rate. Existing explicit frame limits are preserved.
+- `omadive config-reload` applies changes to `openai_fast_mode`, preferences, appearance, cursor and window placement. Restart with `omadive quit && omadive start` after changing the provider, a model, `stt_provider` or the capture rate. Existing explicit frame limits are preserved.
 
 ## Diagnosing a task
 

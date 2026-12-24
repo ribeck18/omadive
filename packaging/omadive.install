@@ -30,8 +30,9 @@ EOF
 post_upgrade() {
   udevadm control --reload 2>/dev/null || true
   _trigger_pointers
-  echo "==> Omadive listens continuously by default. Cloud speech (OpenAI, OpenRouter Inworld alpha, or Deepgram) receives mic audio while listening; requests send screenshots."
-  echo "==> Existing OpenRouter configs keep their local or explicit stt_provider. Use omadive stop to pause or set always_live = false (always_on = false for OpenRouter) to start paused."
+  echo "==> Omadive listens continuously by default. Cloud speech sends mic audio while listening."
+  echo "==> Requests send screenshots. Existing OpenRouter configs keep their local or explicit stt_provider."
+  echo "==> Use omadive stop to pause, or set always_live = false (always_on = false for OpenRouter) to start paused."
   echo "==> Restart Omadive to use the new version: omadive quit && omadive start"
 }
 

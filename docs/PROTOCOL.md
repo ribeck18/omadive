@@ -91,10 +91,11 @@ produce this status (OpenRouter uses the same shape with
   `always_on` in config and mirrors **both** `always_live` and `always_on`
   in status snapshots. Legacy OpenRouter daemons set only `always_on`
   (leaving `always_live: false` and `stream_connected: false`).
-- `stt` is an optional field identifying OpenRouter speech recognition:
-  `"inworld"` (OpenRouter realtime alpha default), `"local"` (on-device
-  Parakeet) or `"deepgram"`. Omitted for OpenAI. `hearing` indicates speech
-  in progress when reported by local/legacy speech detection.
+- `stt` is an optional string identifying speech recognition. For OpenRouter
+  it reports `"inworld"` (realtime alpha default), `"local"` (on-device
+  Parakeet) or `"deepgram"`. OpenAI can report a direct transport label such
+  as `"direct (PCM)"` or leave it empty. `hearing` indicates speech in
+  progress when reported by local or legacy speech detection.
 - `stream_connected` and `stream_fps` describe the direct session connection
   and recent frame rate for both OpenAI and OpenRouter. A typed request
   while paused can send text and images with `stream_connected: true` and
@@ -103,7 +104,7 @@ produce this status (OpenRouter uses the same shape with
 - `ready` reports setup readiness. Use `error` for failure details and
   `step` for the current task step. `pill` describes companion appearance.
 - OpenAI status only can include `usage`, an in-memory estimate since daemon
-  startup. It is omitted for OpenRouter; clients must not display OpenAI
+  startup. It is omitted for OpenRouter. Clients must not display OpenAI
   cost estimates for OpenRouter. `session_usd` includes `canceled_usd` and
   `speech_usd`. `active_per_min` divides this total by active task minutes.
   Treat it as unavailable when `active_seconds` is zero. `session_seconds`

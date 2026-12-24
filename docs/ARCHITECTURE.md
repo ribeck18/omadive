@@ -45,7 +45,7 @@ A replacement run waits for the old executor to finish before taking control.
 
 | Runtime state | What the provider receives |
 |---|---|
-| Listening enabled | OpenAI receives continuous microphone audio. OpenRouter with `stt_provider = "inworld"` (new default, public alpha) streams raw microphone audio to OpenRouter realtime (`wss://openrouter.ai/api/alpha/realtime`, `inworld/inworld-stt-1.5-realtime`). OpenRouter with `stt_provider = "deepgram"` sends microphone audio to Deepgram. OpenRouter with `stt_provider = "local"` keeps speech recognition on-device with Parakeet. During active requests, both providers receive transcripts, screenshots (including updates during inference and execution) and verification close-ups. Typed requests share the session. |
+| Listening enabled | OpenAI streams mic audio to OpenAI transcription. OpenRouter streams raw mic audio to OpenRouter realtime (`stt_provider = "inworld"`, public alpha default), sends speech audio to Deepgram (`stt_provider = "deepgram"`), or keeps speech local with Parakeet (`stt_provider = "local"`). During active requests, both providers receive transcripts, screenshots (including updates during inference and execution) and verification close-ups. Typed requests share the session. |
 | Listening paused | No continuous audio stream. A typed request opens a session with text and screen images only, leaving the microphone local and unopened for cloud STT. |
 | Daemon stopped | No capture or sharing. |
 
@@ -125,11 +125,11 @@ them to resolve references, never to resume them unasked.
    model-requested `escalate` runs one solo look using `deep_model` and
    `deep_reasoning` (both `model` and `deep_model` default to
    `deepseek/deepseek-v4.1-flash-1214`). On both providers, a changed frame
-   after a visual action can trigger the next look immediately; a failed
+   after a visual action can trigger the next look immediately. A failed
    action, an unmoved scroll or 500 ms without a visible effect triggers
-   [recovery](../internal/stream/fast_recovery.go); the third failure of
+   [recovery](../internal/stream/fast_recovery.go). The third failure of
    the same action or six failures without progress ends the request
-   locally; progress and corrections reset recovery; and a bare `wait`
+   locally. Progress and corrections reset recovery, and a bare `wait`
    preserves the failure count.
 
 The [command list](../internal/stream/fast_prompt.go) includes screen input,
@@ -162,8 +162,9 @@ fast loop from its configured `stt_provider`:
 - `local`: uses Silero voice activity detection and on-device NVIDIA Parakeet
   TDT via sherpa-onnx. `omadive setup` downloads the Parakeet/Silero models
   when `local` is chosen.
-- `deepgram`: opens a Deepgram streaming WebSocket using the Deepgram API
-  key for explicit compatibility.
+- `deepgram`: explicit legacy compatibility option using local Silero voice
+  activity detection and a separate Deepgram streaming WebSocket, requiring a
+  second API key (`DEEPGRAM_API_KEY` or `deepgram_api_key`).
 
 Upgrading an existing OpenRouter configuration preserves its `local` or
 explicit `stt_provider` rather than switching it to cloud speech.
@@ -281,12 +282,12 @@ been exposed to the executor.
   Effort changes use configuration updates so the reusable prefix stays the
   same.
 - Terra [cache writes](../internal/stream/fast_cache.go) mark the rules and
-  reusable history; new screenshots, changing captions and elapsed times
+  reusable history. New screenshots, changing captions and elapsed times
   stay outside the last breakpoint. Speech can warm the rules before a
   first request.
-- `openai_fast_mode` requests the paid `fast` tier for subsequent decisions
-  (omitted by default; reloadable via `omadive config-reload`). The fast
-  loop is active on both tiers.
+- `openai_fast_mode` requests the paid `fast` tier for subsequent decisions.
+  It is omitted by default and reloadable via `omadive config-reload`. The
+  fast loop is active on both tiers.
 - Retains the exclusive in-memory session cost estimator (`status.usage`).
 - Setup uses a synthetic request and sends no microphone or screen data.
 
@@ -298,12 +299,12 @@ been exposed to the executor.
 - Does not use `previous_response_id`. Each look sends the stable developer
   prompt prefix together with bounded local history and the latest screen
   state.
-- Sends a stable per-model `session_id` (see
-  [OpenRouter prompt caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching))
-  so sticky routing activates on the first successful provider per model,
-  and persists each model's first serving provider in
-  `~/.local/state/omadive/providers.json`. Setting `provider_order`
-  overrides provider routing (`provider_sort` remains configurable).
+- Sends a daemon-scoped per-model `session_id` (see
+  [OpenRouter prompt caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching)).
+  OpenRouter routes each model to its first successful upstream provider for
+  this daemon, allows automatic failover and makes no cache guarantee.
+  Manual `provider_order` overrides this routing (`provider_sort` remains
+  configurable). The new path does not maintain a local provider pin store.
 - Both `model` and `deep_model` are configurable and default to
   `deepseek/deepseek-v4.1-flash-1214`, with `reasoning` and `deep_reasoning`
   controlling effort.
@@ -458,17 +459,18 @@ the center of the focused window or monitor, where Hyprland warps it.
 
 ### internal/voice — microphone and speech recognition
 
-`pw-record` supplies 16 kHz mono float32 samples. Cloud-STT direct sessions
-(OpenAI, OpenRouter with `stt_provider = "inworld"`, or OpenRouter with
-`stt_provider = "deepgram"`) set `NoLocalASR` and use a level meter and
-PCM16LE tap. The callback only queues audio. `AudioTap(nil)` detaches
-synchronously. Optional spoken replies play through `pw-play` at 24 kHz
-with interruptible, bounded buffering.
+`pw-record` supplies 16 kHz mono float32 samples. Only OpenAI and OpenRouter
+with `stt_provider = "inworld"` set `NoLocalASR` and use a level meter and
+PCM16LE tap. The callback only queues audio, and `AudioTap(nil)` detaches
+synchronously.
 
 When OpenRouter uses `stt_provider = "local"`, `internal/voice` runs Silero
 voice activity detection and NVIDIA Parakeet TDT through sherpa-onnx to
-emit live partial and final transcripts locally. There is no keyword model
-or talk shortcut.
+emit live partial and final transcripts locally. Explicit legacy
+`stt_provider = "deepgram"` also uses local Silero voice activity detection
+with its own streaming WebSocket and requires a second API key. Direct
+providers display replies as text rather than spoken audio. There is no
+keyword model or talk shortcut.
 
 ### internal/cdp — Chrome DevTools Protocol
 
@@ -497,13 +499,6 @@ func (c *Client) DestinationTab(ctx context.Context, target, previous string) (*
 type Tab struct { ID, Title, URL, WebSocketDebuggerURL string }
 type Element struct { Index int; Role, Name, Tag, Href string; X, Y, W, H float64 /*CSS px in viewport*/ }
 ```
-
-### internal/llm — OpenRouter provider pins
-
-Stores per-model upstream provider affinity in
-`~/.local/state/omadive/providers.json` so OpenRouter Responses requests
-keep hitting the first successful provider per model unless overridden by
-`provider_order`.
 
 ### internal/agent — the drive-mode loop
 

@@ -26,7 +26,7 @@
   "popup.listen": "Listen continuously",
   "popup.listen.openrouter": "Act on spoken commands as you talk",
   "popup.listen.direct": "Share your microphone and screen with %1",
-  "popup.listen.local": "Keep speech local; share transcripts and screen with %1",
+  "popup.listen.local": "Keep speech local. Share transcripts and screen with %1",
   "popup.listen.deepgram": "Share your microphone with Deepgram and screen with %1",
   "popup.transcript": "You said",
   "popup.reply": "Omadive said",

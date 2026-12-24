@@ -36,15 +36,17 @@ checkouts without a build use `omadive` from the shell's PATH.
 Continuous listening shares microphone audio with OpenAI, with OpenRouter when
 `stt_provider` is `inworld` (the OpenRouter default, public alpha), or with
 Deepgram when `stt_provider` is `deepgram`. When `stt_provider` is `local`,
-speech recognition stays on your computer. Requests send screenshots; typed
-requests while listening is paused do not send microphone audio. A dot marks a
-connected direct provider session, including a typed request while listening is
-paused. The tooltip and popup show the provider (plus the OpenRouter speech
-backend: `Inworld`, `Local speech` or `Deepgram`) and its recent frame rate. A
-still screen can drop to 0 FPS while the session is connected. Legacy
-OpenRouter daemons that report `always_on` without `always_live` or
-`stream_connected` keep their non-stream display. If a command fails, the popup
-shows the daemon's reason for eight seconds or until the next command.
+speech recognition stays on your computer. Requests send screenshots, while
+typed requests sent when listening is paused do not send microphone audio.
+
+A dot marks a connected direct provider session, including a typed request
+while listening is paused. The tooltip and popup show the provider, the
+OpenRouter speech backend (`Inworld`, `Local speech` or `Deepgram`), and its
+recent frame rate. A still screen can drop to 0 FPS while the session stays
+connected. Legacy OpenRouter daemons that report `always_on` without
+`always_live` or `stream_connected` keep their non-stream display. If a command
+fails, the popup shows the daemon's reason for eight seconds or until the next
+command.
 
 With OpenAI only, the bottom of the popup shows the estimated cost per active
 minute and for the session, then the cost of canceled requests, the share of
