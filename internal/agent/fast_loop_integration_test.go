@@ -462,6 +462,50 @@ func TestFastLoopInvalidatedRaceBeforeDoneRespondNeverFinishesTask(t *testing.T)
 	})
 }
 
+func TestFastLoopPointerPauseBetweenReplyAndTurnEnd(t *testing.T) {
+	for _, final := range []bool{true, false} {
+		t.Run(fmt.Sprintf("final=%t", final), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newFastRig(true)
+				moved := make(chan struct{})
+				r.s.PointerActivity = moved
+				r.s.OnPause = func(p bool) { _ = r.write(fmt.Sprintf("on-pause %t", p)) }
+				r.s.OnEvent = func(e Event) {
+					if e.Kind == "reply" || e.Kind == "done" {
+						_ = r.write(e.Kind)
+					}
+				}
+				r.s.FreshFrame = func(context.Context) (*screen.Shot, error) {
+					s := *r.Latest()
+					s.StartedAt, s.TakenAt = time.Now(), time.Now()
+					return &s, nil
+				}
+				r.run(t, true)
+				r.events <- stream.Event{Kind: stream.EventReply, Text: "I couldn't complete this step."}
+				r.expect(t, "reply")
+				moved <- struct{}{}
+				r.expect(t, "session-pause true", "on-pause true")
+				r.events <- stream.Event{Kind: stream.EventTurnEnd, Final: final}
+				if final {
+					// The provider stopped recovery. Release once, without
+					// taking another picture or waiting for the quiet timer.
+					r.expect(t, "on-pause false", "session-pause false", "done")
+					time.Sleep(pointerPauseQuiet + time.Millisecond)
+					r.text <- "next task"
+					r.expect(t, "text next task")
+				} else {
+					// A provisional or interrupted reply still needs a fresh look.
+					time.Sleep(pointerPauseQuiet + time.Millisecond)
+					r.expect(t, "frame A", "on-pause false", "session-pause false")
+				}
+				r.events <- fastCall("key", "key", `{"combo":"Tab"}`, nil, nil)
+				r.events <- fastCall("finish", "done", "{}", nil, nil)
+				r.expect(t, "key true ok", "finish true ok", "done")
+			})
+		})
+	}
+}
+
 func TestFastLoopPointerPauseExtendsTimerAndResumesAfterStaticFreshFrame(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newFastRig(true)

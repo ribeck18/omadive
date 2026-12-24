@@ -62,7 +62,8 @@ type desktopTurn struct {
 
 	// Fast-loop state (unused when ParseCommand == nil).
 	invalidated     chan struct{}
-	effort          string // effective reasoning effort ("none" or "low")
+	effort          string // effective reasoning effort ("none", "low" or "medium")
+	recovery        fastRecovery
 	linkEffort      string // effective effort active on link.id
 	linkPromptVer   uint64 // promptVer active on link.id
 	work            fastWork

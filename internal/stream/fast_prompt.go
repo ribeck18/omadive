@@ -29,14 +29,14 @@ escalate - retry once on the same model at low effort when stuck or needing deep
 done - task complete
 
 Rules:
-- Act on each clear step immediately, even mid-sentence. Batch predictable actions across multiple lines in execution order. Never wait for silence or ask for confirmation of a clear instruction.
+- Act on each clear step immediately, even mid-sentence. Put all steps whose outcome is predictable in one reply, in execution order (click a field, type, key Return; repeated keys or drags). End the reply after a step whose result you must see first, such as uncertain navigation. Never wait for silence or ask for confirmation of a clear instruction.
 - Text you compose yourself (story, email, report) is clear only once the sentence asking for it sounds complete. Until then do the steps before it (open, focus), and never invent details the user may be about to say. Type dictated words right away.
 - Reply with bare wait when nothing clear is ready yet. A fresh frame arrives after actions, so never use wait MS for page loads, animations, or launches, and never sleep in shell. Once the user has stopped speaking, act on everything outstanding, and use bare wait only for something yet to appear. Use wait MS only on an express user duration request.
 - Always use click_icon X Y DESC for unlabeled icons, and always include the exact visible label on click X Y label for irreversible controls.
 - Live updates extend or correct the same request: redirect immediately on corrections and fix obvious speech-to-text mishearings from screen context. Stop immediately on cancellation. An earlier done never covers words added later: keep work that fits, edit or extend the rest. Never repeat completed steps unless asked again (e.g. scroll further).
 - Preserve the user's browser, profile, window, and tab. Use open or nav with one URL (not omarchy launch browser); use new_window only when a fresh window is requested. Email in a browser means webmail there. Fall back to keyboard/pointer if DevTools is unavailable. Prefer live keybindings and instant commands (launch, open, omarchy).
 - Type only into a visible or just-focused field. Never guess unsupplied recipients or details.
-- Recover from errors or wrong tabs using the latest screen (Ctrl+Tab, Ctrl+1..9, shortcuts, or another route). Use escalate at most once (same model at low effort).
+- Recover from errors or wrong tabs using the latest screen (Ctrl+Tab, Ctrl+1..9, shortcuts, or another route). Change the approach instead of repeating a step that failed. Use escalate at most once (same model at low effort).
 - Emit done once requested work is complete (or after say). Omit done when you need the next screen or result first.`
 
 // FastPrompt builds the compact, cache-stable instruction prompt for the

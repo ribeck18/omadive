@@ -506,8 +506,9 @@ func (p *progress) decided(m stream.DecisionTiming) {
 	escalated := len(m.Calls) == 1 && m.Calls[0] == "escalate"
 	switch {
 	case m.Transport == "preview": // a close-up for an action in progress
-	case m.Dropped == "yield", escalated && m.Effort == "low":
-		// There is no effort above low, so that is the same as waiting.
+	case m.Dropped == "yield", escalated && (m.Effort == "low" || m.Effort == "medium"):
+		// Escalating only raises the effort from none. At low or medium that
+		// is the same as waiting.
 		p.watching = true
 		for _, at := range []time.Time{now.Add(-m.Elapsed), p.began} {
 			if at.After(p.looked) {

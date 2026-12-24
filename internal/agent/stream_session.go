@@ -723,7 +723,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 		stopPauseTimer()
 		stopSnap()
 	}
-	unpauseSessionForNewTask := func() {
+	unpauseSession := func() {
 		if !sessionPaused {
 			return
 		}
@@ -892,7 +892,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			if req.ordered {
 				textStarts++
 			} else if !keepPause {
-				unpauseSessionForNewTask()
+				unpauseSession()
 			}
 			if keepPause {
 				r.pausing.Lock()
@@ -958,7 +958,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					textStarts--
 					active = textStarts == 0
 					if active && !paused {
-						unpauseSessionForNewTask()
+						unpauseSession()
 					}
 				}
 				if e.Kind != stream.EventError || e.Obsolete != nil {
@@ -1029,7 +1029,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					r.resumeSpeech(e)
 				} else {
 					reset(false)
-					unpauseSessionForNewTask()
+					unpauseSession()
 					r.beginSpeech(speechID)
 				}
 				if r.speech != nil {
@@ -1234,12 +1234,16 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					hadTool, batch = false, new(streamBatch)
 					continue
 				}
-				// A provider turn can end in the middle of a sequence of tools.
-				if active && !hadTool && !inSpeech && r.speech == nil && !r.request.handoffPending.Load() && !paused && !r.request.finished() {
+				// A pause interrupts an ordinary turn. A definitive reply
+				// has already closed the provider request and cannot resume.
+				if active && !hadTool && !inSpeech && r.speech == nil && !r.request.handoffPending.Load() && (!paused || e.Final) && !r.request.finished() {
 					// Even a silent final turn must release the desktop.
 					// Drain any pending cancellation before handing back.
 					doneReq, donePart := r.request, r.request.part.Load()
 					reset(false)
+					if e.Final {
+						unpauseSession()
+					}
 					finishing = len(pending) > 0
 					if finishing {
 						finishingReq, finishingPart = doneReq, donePart

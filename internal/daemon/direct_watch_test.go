@@ -306,16 +306,18 @@ func TestOtherReportsAreNoWatch(t *testing.T) {
 			})
 		})
 	}
-	t.Run("escalate at the cap", func(t *testing.T) {
-		watching(t, func(r *watchRig) {
-			// Nothing above low is left, so the fast loop treats it as a wait.
-			r.s.cfg.OnDecision(with(func(m *stream.DecisionTiming) {
-				m.Dropped, m.Calls, m.Effort = "", []string{"escalate"}, "low"
-			}))
-			r.pass(10 * time.Minute)
-			r.alive("on a still screen")
+	for _, effort := range []string{"low", "medium"} {
+		t.Run("escalate at "+effort, func(t *testing.T) {
+			watching(t, func(r *watchRig) {
+				// Escalating raises nothing here, so it counts as a wait.
+				r.s.cfg.OnDecision(with(func(m *stream.DecisionTiming) {
+					m.Dropped, m.Calls, m.Effort = "", []string{"escalate"}, effort
+				}))
+				r.pass(10 * time.Minute)
+				r.alive("on a still screen")
+			})
 		})
-	})
+	}
 }
 
 func TestTypedWatchEndsWithAction(t *testing.T) {
