@@ -19,7 +19,7 @@ func keyLines(n int) string {
 }
 
 // comboIn is how a key of keyLines appears in an encoded request.
-func comboIn(i int) string { return fmt.Sprintf(`\"k%d\"`, i) }
+func comboIn(i int) string { return fmt.Sprintf("key k%d", i) }
 
 // However the text arrives, a response runs its first maxCommandBatch commands
 // once each, and nothing after them can run or fail.

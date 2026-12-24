@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Actions often start while the user is still talking. By the time they are
@@ -154,13 +157,66 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 
 // A single action keeps this much of its text in the history. The model has
 // to know what it wrote to continue or edit it.
-const maxFastActionRunes = 12_000
+const (
+	maxFastActionRunes   = 12_000
+	maxFastWaitMs        = int(time.Hour / time.Millisecond)
+	maxFastHoldMs        = 30_000
+	maxFastScrollNotches = 50
+	maxFastKeyRepeat     = 100
+	maxFastTargetBytes   = 192
+	maxFastMonitorBytes  = 128
+)
 
-// formatFastAction writes an action down for the history. Typed text appears
-// the way the model has to write it.
+func preservesFastTrailingSpace(name string, args json.RawMessage) bool {
+	switch name {
+	case "clipboard":
+		return true
+	case "browser":
+		var p struct{ Op string }
+		return json.Unmarshal(args, &p) == nil && p.Op == "type"
+	}
+	return false
+}
+
+// fastOriginalLine returns a validated single-line plaintext command from
+// commandReader when it is safe to replay directly in assistant history.
+// Plain type commands always format from their actual executed text instead.
+func fastOriginalLine(name string, args json.RawMessage, raw string) string {
+	if name == "type" || strings.ContainsAny(raw, "\r\n\x00") {
+		return ""
+	}
+	line := strings.TrimLeft(raw, " \t")
+	if !preservesFastTrailingSpace(name, args) {
+		line = strings.TrimRight(line, " \t")
+	}
+	if !safeFastRawLine(line) {
+		return ""
+	}
+	return line
+}
+
+func safeFastRawLine(line string) bool {
+	return line != "" && !strings.ContainsAny(line, "\r\n\x00") && utf8.RuneCountInString(line) <= maxFastActionRunes
+}
+
+func formatFastReply(text string) string {
+	t := clipMiddle(singleLineFastText(text), maxFastActionRunes)
+	if t == "" {
+		return ""
+	}
+	return "say " + t
+}
+
+// formatFastAction writes an action down for the history in valid plaintext
+// fast-command syntax, never as command + JSON. Validated original plaintext
+// lines are reused when safe; streamed typing, clipped lines, and synthetic
+// actions format from their actual executed event payload.
 func formatFastAction(e Event) string {
-	args := strings.TrimSpace(string(e.Args))
-	if e.Name == "type" {
+	if e.Name != "type" && safeFastRawLine(e.rawLine) {
+		return e.rawLine
+	}
+	switch e.Name {
+	case "type":
 		var p struct {
 			Text   *string
 			Submit bool
@@ -176,15 +232,345 @@ func formatFastAction(e Event) string {
 		if p.Submit && !strings.HasSuffix(text, "\n") {
 			text += "\n"
 		}
-		return plainTypePrefix + escapeTyped(clipMiddle(text, maxFastActionRunes))
+		if escaped := escapeTyped(clipMiddle(text, maxFastActionRunes)); escaped != "" {
+			return plainTypePrefix + escaped
+		}
+		return ""
+	case "yield":
+		return "wait"
+	case "escalate":
+		return "escalate"
+	case "wait":
+		var p struct {
+			Mode       string   `json:"mode"`
+			MaxSeconds *float64 `json:"max_seconds"`
+		}
+		if json.Unmarshal(e.Args, &p) == nil && p.MaxSeconds != nil &&
+			!math.IsNaN(*p.MaxSeconds) && !math.IsInf(*p.MaxSeconds, 0) && *p.MaxSeconds > 0 {
+			ms := int(math.Round(*p.MaxSeconds * 1000))
+			ms = max(1, min(ms, maxFastWaitMs))
+			return fmt.Sprintf("wait %d", ms)
+		}
+		return "wait"
+	case "done":
+		var p struct {
+			Say string `json:"say"`
+		}
+		if json.Unmarshal(e.Args, &p) == nil {
+			if say := clipMiddle(singleLineFastText(p.Say), maxFastActionRunes); say != "" {
+				return "done " + say
+			}
+		}
+		return "done"
+	case "reply":
+		var p struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(e.Args, &p) == nil {
+			return formatFastReply(p.Text)
+		}
+		return ""
+	case "click":
+		var p struct {
+			X, Y   *float64
+			Label  string
+			Button string
+			Count  int
+		}
+		if json.Unmarshal(e.Args, &p) != nil {
+			return ""
+		}
+		cmd := "click"
+		switch {
+		case p.Button == "right":
+			cmd = "right_click"
+		case p.Button == "middle":
+			cmd = "middle_click"
+		case p.Count == 2:
+			cmd = "double_click"
+		}
+		label := clipUTF8Bytes(singleLineFastText(p.Label), maxFastTargetBytes)
+		if validFastCoord(p.X) && validFastCoord(p.Y) {
+			line := fmt.Sprintf("%s %s %s", cmd, formatFastCoord(*p.X), formatFastCoord(*p.Y))
+			if label != "" {
+				return line + " " + label
+			}
+			return line
+		}
+		if label != "" {
+			return cmd + " " + label
+		}
+		return ""
+	case "click_icon":
+		var p struct {
+			X, Y   *float64
+			Target string
+		}
+		if json.Unmarshal(e.Args, &p) == nil && validFastCoord(p.X) && validFastCoord(p.Y) {
+			desc := clipUTF8Bytes(singleLineFastText(p.Target), maxFastTargetBytes)
+			if desc != "" {
+				return fmt.Sprintf("click_icon %s %s %s", formatFastCoord(*p.X), formatFastCoord(*p.Y), desc)
+			}
+			return fmt.Sprintf("click %s %s", formatFastCoord(*p.X), formatFastCoord(*p.Y))
+		}
+		return ""
+	case "move":
+		var p struct{ X, Y *float64 }
+		if json.Unmarshal(e.Args, &p) == nil && validFastCoord(p.X) && validFastCoord(p.Y) {
+			return fmt.Sprintf("move %s %s", formatFastCoord(*p.X), formatFastCoord(*p.Y))
+		}
+		return ""
+	case "drag":
+		var p struct{ X1, Y1, X2, Y2 *float64 }
+		if json.Unmarshal(e.Args, &p) == nil &&
+			validFastCoord(p.X1) && validFastCoord(p.Y1) &&
+			validFastCoord(p.X2) && validFastCoord(p.Y2) {
+			return fmt.Sprintf("drag %s %s %s %s",
+				formatFastCoord(*p.X1), formatFastCoord(*p.Y1),
+				formatFastCoord(*p.X2), formatFastCoord(*p.Y2))
+		}
+		return ""
+	case "scroll":
+		var p struct {
+			DX, DY    int
+			X, Y      *float64
+			Direction string
+		}
+		if json.Unmarshal(e.Args, &p) != nil {
+			return ""
+		}
+		var dir string
+		var amount int
+		switch {
+		case p.DY < 0:
+			dir, amount = "up", -p.DY
+		case p.DY > 0:
+			dir, amount = "down", p.DY
+		case p.DX < 0:
+			dir, amount = "left", -p.DX
+		case p.DX > 0:
+			dir, amount = "right", p.DX
+		default:
+			dir = strings.ToLower(singleLineFastText(p.Direction))
+		}
+		if dir == "" {
+			return ""
+		}
+		if amount > maxFastScrollNotches {
+			amount = maxFastScrollNotches
+		}
+		var b strings.Builder
+		b.WriteString("scroll ")
+		b.WriteString(dir)
+		if amount > 0 {
+			fmt.Fprintf(&b, " %d", amount)
+		}
+		if validFastCoord(p.X) && validFastCoord(p.Y) {
+			fmt.Fprintf(&b, " %s %s", formatFastCoord(*p.X), formatFastCoord(*p.Y))
+		}
+		return b.String()
+	case "key":
+		var p struct {
+			Combo string
+			Count int
+		}
+		if json.Unmarshal(e.Args, &p) == nil {
+			combo := singleLineFastText(p.Combo)
+			if combo != "" {
+				if p.Count > 1 {
+					return fmt.Sprintf("key %s %d", combo, min(p.Count, maxFastKeyRepeat))
+				}
+				return "key " + combo
+			}
+		}
+		return ""
+	case "hold_key":
+		var p struct {
+			Combo string
+			Ms    int
+		}
+		if json.Unmarshal(e.Args, &p) == nil {
+			combo := singleLineFastText(p.Combo)
+			if combo != "" && !strings.ContainsAny(combo, " \t") && p.Ms >= 1 {
+				return fmt.Sprintf("hold key %s %d", combo, min(p.Ms, maxFastHoldMs))
+			}
+		}
+		return ""
+	case "hold_button":
+		var p struct {
+			Button string
+			Ms     int
+		}
+		if json.Unmarshal(e.Args, &p) == nil {
+			btn := strings.ToLower(singleLineFastText(p.Button))
+			switch btn {
+			case "left", "right", "middle":
+				if p.Ms >= 1 {
+					return fmt.Sprintf("hold button %s %d", btn, min(p.Ms, maxFastHoldMs))
+				}
+			}
+		}
+		return ""
+	case "clipboard":
+		var p struct {
+			Text *string
+		}
+		if json.Unmarshal(e.Args, &p) == nil && p.Text != nil {
+			if escaped := escapeTyped(clipMiddle(*p.Text, maxFastActionRunes)); escaped != "" {
+				return "copy " + escaped
+			}
+		}
+		return ""
+	case "launch":
+		var p struct{ App string }
+		if json.Unmarshal(e.Args, &p) == nil {
+			if app := clipMiddle(singleLineFastText(p.App), maxFastActionRunes); app != "" {
+				return "launch " + app
+			}
+		}
+		return ""
+	case "open_url":
+		var p struct{ URL string }
+		if json.Unmarshal(e.Args, &p) == nil {
+			if url := clipMiddle(singleLineFastText(p.URL), maxFastActionRunes); url != "" {
+				return "open " + url
+			}
+		}
+		return ""
+	case "browser":
+		var p struct {
+			Op      string
+			Element *int
+			Text    *string
+			Submit  bool
+			URL, JS string
+		}
+		if json.Unmarshal(e.Args, &p) != nil {
+			return ""
+		}
+		switch p.Op {
+		case "elements":
+			return "elements"
+		case "click":
+			if p.Element != nil && *p.Element >= 0 {
+				return fmt.Sprintf("bclick %d", *p.Element)
+			}
+		case "type":
+			if p.Element != nil && *p.Element >= 0 && p.Text != nil {
+				if escaped := escapeTyped(clipMiddle(*p.Text, maxFastActionRunes)); escaped != "" {
+					cmd := "btype"
+					if p.Submit {
+						cmd = "bsubmit"
+					}
+					return fmt.Sprintf("%s %d %s", cmd, *p.Element, escaped)
+				}
+			}
+		case "new_window":
+			if url := clipMiddle(singleLineFastText(p.URL), maxFastActionRunes); url != "" {
+				return "new_window " + url
+			}
+			return "new_window"
+		case "navigate":
+			if url := clipMiddle(singleLineFastText(p.URL), maxFastActionRunes); url != "" {
+				return "nav " + url
+			}
+		case "eval":
+			if js := clipMiddle(singleLineFastText(p.JS), maxFastActionRunes); js != "" {
+				return "eval " + js
+			}
+		}
+		return ""
+	case "omarchy":
+		var p struct{ Command string }
+		if json.Unmarshal(e.Args, &p) == nil {
+			if cmd := clipMiddle(singleLineFastText(p.Command), maxFastActionRunes); cmd != "" {
+				return "omarchy " + cmd
+			}
+		}
+		return ""
+	case "shell":
+		var p struct{ Command string }
+		if json.Unmarshal(e.Args, &p) == nil {
+			if cmd := clipMiddle(singleLineFastText(p.Command), maxFastActionRunes); cmd != "" {
+				return "shell " + cmd
+			}
+		}
+		return ""
+	case "monitors":
+		return "monitors"
+	case "monitor":
+		var p struct{ Target string }
+		if json.Unmarshal(e.Args, &p) == nil {
+			target := clipUTF8Bytes(singleLineFastText(p.Target), maxFastMonitorBytes)
+			if target != "" && !strings.ContainsAny(target, " \t") {
+				return "monitor " + target
+			}
+		}
+		return ""
+	case "draw":
+		var p struct {
+			Shape          string
+			X1, Y1, X2, Y2 *float64
+		}
+		if json.Unmarshal(e.Args, &p) != nil {
+			return ""
+		}
+		shape := strings.ToLower(singleLineFastText(p.Shape))
+		if shape == "clear" {
+			return "draw clear"
+		}
+		switch shape {
+		case "line", "arrow", "box", "circle":
+			if validFastCoord(p.X1) && validFastCoord(p.Y1) &&
+				validFastCoord(p.X2) && validFastCoord(p.Y2) {
+				return fmt.Sprintf("draw %s %s %s %s %s", shape,
+					formatFastCoord(*p.X1), formatFastCoord(*p.Y1),
+					formatFastCoord(*p.X2), formatFastCoord(*p.Y2))
+			}
+		}
+		return ""
+	default:
+		return ""
 	}
-	if args == "" || args == "{}" {
-		return e.Name
-	}
-	return e.Name + " " + clipMiddle(args, maxFastActionRunes)
 }
 
-var typedEscapes = strings.NewReplacer(`\`, `\\`, "\r\n", `\n`, "\n", `\n`, "\r", `\n`, "\t", `\t`)
+func validFastCoord(v *float64) bool {
+	return v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0 && *v <= 1000
+}
+
+func formatFastCoord(v float64) string {
+	if v == 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func singleLineFastText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case '\r', '\n', '\x00':
+			return ' '
+		default:
+			return r
+		}
+	}, s)
+	return strings.TrimSpace(s)
+}
+
+func clipUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for i, r := range s {
+		if i+utf8.RuneLen(r) > maxBytes {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return s
+}
+
+var typedEscapes = strings.NewReplacer(`\`, `\\`, "\r\n", `\n`, "\n", `\n`, "\r", `\n`, "\t", `\t`, "\x00", "")
 
 func escapeTyped(text string) string { return typedEscapes.Replace(text) }
 

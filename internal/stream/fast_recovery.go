@@ -222,7 +222,7 @@ func (s *openAISession) giveUp(t *desktopTurn, revision uint64) {
 	}
 	t.due = false
 	t.finished = true
-	t.history = remember(t.history, []any{map[string]string{"role": "assistant", "content": "say " + fastBlocked}})
+	t.history = remember(t.history, []any{map[string]string{"role": "assistant", "content": formatFastReply(fastBlocked)}})
 	s.post(t, Event{Kind: EventReply, Text: fastBlocked})
 	s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 }

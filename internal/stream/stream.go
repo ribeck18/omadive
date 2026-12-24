@@ -77,6 +77,7 @@ type Event struct {
 	Live         uint64          // live response revision, zero for ordinary responses
 	LiveText     string          // wording used by an automatic steering continuation
 	Args         json.RawMessage // complete arguments for one call
+	rawLine      string          // validated original plaintext fast-loop command line, when safe to reuse
 	MoreInBatch  bool            // more tool calls follow in the same provider response
 	Typing       *TextStream     // type call whose text is still being written. Args are empty
 	Continues    bool            // EventSpeechStart: the user resumed an unfinished request

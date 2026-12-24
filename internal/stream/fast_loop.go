@@ -172,12 +172,17 @@ func (b *fastBatch) recordResult(id, name, result string) {
 	})
 }
 
-func (b *fastBatch) updateArgs(id string, args json.RawMessage) {
-	if b == nil || b.index == nil || len(args) == 0 {
+func (b *fastBatch) updateCall(call Event) {
+	if b == nil || b.index == nil || len(call.Args) == 0 {
 		return
 	}
-	if idx, ok := b.index[id]; ok {
-		b.records[idx].call.Args = args
+	if idx, ok := b.index[call.ID]; ok {
+		if !bytes.Equal(b.records[idx].call.Args, call.Args) {
+			b.records[idx].call.Args = bytes.Clone(call.Args)
+			b.records[idx].call.rawLine = call.rawLine
+		} else if b.records[idx].call.rawLine == "" && call.rawLine != "" {
+			b.records[idx].call.rawLine = call.rawLine
+		}
 	}
 }
 
@@ -477,7 +482,12 @@ func clipFastText(s string, limit int) string {
 func formatFastActionsMessage(records []fastActionRecord) any {
 	lines := make([]string, 0, len(records))
 	for _, r := range records {
-		lines = append(lines, formatFastAction(r.call))
+		if line := formatFastAction(r.call); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return nil
 	}
 	return map[string]string{"role": "assistant", "content": strings.Join(lines, "\n")}
 }
@@ -519,7 +529,9 @@ func formatInterruptedFastBatch(batch *fastBatch, pending map[string]bool) []any
 		records = batch.records
 	}
 	if len(records) > 0 {
-		items = append(items, formatFastActionsMessage(records))
+		if msg := formatFastActionsMessage(records); msg != nil {
+			items = append(items, msg)
+		}
 	}
 	if res := formatFastResultsMessage(records, pending); res != nil {
 		items = append(items, res)
@@ -531,6 +543,12 @@ func commitFastBatchHistory(t *desktopTurn, batch *fastBatch) {
 	if batch == nil || len(batch.records) == 0 {
 		return
 	}
+	records := t.recordWork(batch)
+	msg := formatFastActionsMessage(records)
+	resMsg := formatFastResultsMessage(records, nil)
+	if msg == nil && resMsg == nil {
+		return
+	}
 	var items []any
 	if !batch.local {
 		effort := capEffort(batch.effort)
@@ -538,9 +556,9 @@ func commitFastBatchHistory(t *desktopTurn, batch *fastBatch) {
 			items = append(items, configUpdateEffort(effort))
 		}
 	}
-	records := t.recordWork(batch)
-	items = append(items, formatFastActionsMessage(records))
-	resMsg := formatFastResultsMessage(records, nil)
+	if msg != nil {
+		items = append(items, msg)
+	}
 	if resMsg != nil {
 		items = append(items, resMsg)
 	}
@@ -1272,12 +1290,14 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			}
 		}
 		s.decidedFast(c, out, nil)
-		var items []any
-		if c.effort != lastHistoryEffort(t.history) {
-			items = append(items, configUpdateEffort(c.effort))
+		if reply := formatFastReply(out.text); reply != "" {
+			var items []any
+			if c.effort != lastHistoryEffort(t.history) {
+				items = append(items, configUpdateEffort(c.effort))
+			}
+			items = append(items, map[string]string{"role": "assistant", "content": reply})
+			t.history = remember(t.history, items)
 		}
-		items = append(items, map[string]string{"role": "assistant", "content": out.text})
-		t.history = remember(t.history, items)
 		t.work = fastWork{asked: c.asked, ended: true}
 		if out.link.id != "" && c.promptVer == s.promptVer {
 			t.link = out.link
@@ -1469,7 +1489,7 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	// Refresh completed arguments on already-delivered records (e.g. streamed
 	// type calls whose final args carry submit/last flags).
 	for _, call := range out.calls {
-		t.fastBatch.updateArgs(call.ID, call.Args)
+		t.fastBatch.updateCall(call)
 	}
 
 	// Finish any still-open streaming type call.

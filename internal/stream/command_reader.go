@@ -511,6 +511,7 @@ func (r *commandReader) finishNormalLine(emitToSink bool) error {
 	ev.Kind = EventToolCall
 	ev.ID = newCommandCallID()
 	ev.Args = bytes.Clone(ev.Args)
+	ev.rawLine = fastOriginalLine(ev.Name, ev.Args, raw)
 	ev.Typing = nil
 	ev.MoreInBatch = false
 	r.calls = append(r.calls, ev)

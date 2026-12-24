@@ -1,8 +1,14 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -872,6 +878,283 @@ func TestCatalogFastPrompt(t *testing.T) {
 	for _, forbidden := range []string{"Apply a theme", "theme-set", "region set", "region private", "setup reset", "region wipe", "extra line ignored"} {
 		if strings.Contains(got, forbidden) {
 			t.Errorf("FastPrompt leaked %q:\n%s", forbidden, got)
+		}
+	}
+}
+
+func TestFastLoopHistoryValidatesWithParseFastCommand(t *testing.T) {
+	batch1 := []string{
+		"click 10 20 Save",
+		"double_click 30 40",
+		"right_click 50 60 Menu",
+		"middle_click 70 80",
+		"click_icon 90 100 back arrow",
+		"move 110 120",
+		"drag 1 2.5 300 400",
+		"scroll down 10 500 500",
+		"key Right 66",
+		"keys ctrl+shift+t",
+		"press Return",
+		"hold key w 500",
+		"hold button left 250",
+		"launch Firefox",
+		"open https://example.com",
+		"goto github.com",
+		"elements",
+		"bclick 5",
+		`btype 5 hi\nthere   `,
+		"bsubmit 6 search",
+		"new_window https://example.com/new",
+		"nav https://example.com/next",
+		"navigate https://example.com/alias",
+		"eval document.title",
+		"omarchy theme list",
+		"shell ls -la",
+		`copy one\ntwo\tthree \\ four  `,
+		"clipboard clip alias",
+		"monitors",
+		"draw line 1 2 3 4",
+		"draw clear",
+		`type hello\n\tworld \\ end`,
+	}
+	batch2 := []string{
+		"wait 1500",
+		"draw arrow 10 20 30 40",
+		"draw box 5 6 7 8",
+		"draw circle 50 60 70 80",
+		"monitor DP-1",
+	}
+	batch3 := []string{
+		"say All commands verified.",
+	}
+	batch4 := []string{
+		"done Finished follow-up",
+	}
+	responses := [][]string{batch1, batch2, batch3, batch4}
+
+	var mu sync.Mutex
+	var capturedAssistant [][]string
+	reqIdx := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var env struct {
+			Input []json.RawMessage `json:"input"`
+		}
+		if err := json.Unmarshal(body, &env); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var assistant []string
+		for _, raw := range env.Input {
+			var m struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(raw, &m) == nil && m.Role == "assistant" {
+				assistant = append(assistant, m.Content)
+			}
+		}
+
+		mu.Lock()
+		capturedAssistant = append(capturedAssistant, assistant)
+		idx := reqIdx
+		reqIdx++
+		mu.Unlock()
+
+		var lines []string
+		if idx < len(responses) {
+			lines = responses[idx]
+		} else {
+			lines = []string{"done"}
+		}
+		text := strings.Join(lines, "\n") + "\n"
+		id := fmt.Sprintf("resp_%d", idx+1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		writeEvt := func(v any) {
+			b, _ := json.Marshal(v)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+		writeEvt(map[string]any{
+			"type":     "response.created",
+			"response": map[string]any{"id": id},
+		})
+		writeEvt(map[string]any{
+			"type":          "response.output_text.delta",
+			"item_id":       "msg_" + id,
+			"output_index":  0,
+			"content_index": 0,
+			"delta":         text,
+		})
+		writeEvt(map[string]any{
+			"type": "response.completed",
+			"response": map[string]any{
+				"id":     id,
+				"status": "completed",
+				"output": []any{map[string]any{
+					"id":     "msg_" + id,
+					"type":   "message",
+					"role":   "assistant",
+					"status": "completed",
+					"content": []any{map[string]any{
+						"type": "output_text",
+						"text": text,
+					}},
+				}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	apps := []App{{ID: "spotify.desktop", Name: "Spotify", WMClass: "spotify"}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	mem := stream.NewMemory()
+	sess, err := (stream.OpenAI{ResponsesURL: srv.URL}).Connect(ctx, stream.SessionConfig{
+		APIKey:       "test-key",
+		Model:        "gpt-5.4",
+		SystemPrompt: "rules",
+		Memory:       mem,
+		ParseCommand: ParseFastCommand,
+		LocalCommand: func(text string) (stream.Event, bool) {
+			return LocalFastCommand(text, apps)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer sess.Close()
+
+	waitNext := func() stream.Event {
+		t.Helper()
+		select {
+		case ev, ok := <-sess.Events():
+			if !ok {
+				t.Fatal("session closed early")
+			}
+			return ev
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for session event")
+			return stream.Event{}
+		}
+	}
+
+	// Local commands (no original model line) archived into memory before model turns.
+	for i, localTask := range []string{"open Spotify", "go to github.com/org/Repo"} {
+		if err := sess.SendFrame(ctx, []byte(fmt.Sprintf("local-frame-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.SendText(ctx, localTask); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			ev := waitNext()
+			switch ev.Kind {
+			case stream.EventToolCall:
+				if err := sess.SendToolResult(ctx, ev.ID, ev.Name, "ok", false); err != nil {
+					t.Fatal(err)
+				}
+			case stream.EventTurnEnd:
+				if ev.Final {
+					goto nextLocal
+				}
+			case stream.EventError:
+				t.Fatalf("local turn error: %v", ev.Err)
+			}
+		}
+	nextLocal:
+	}
+
+	// Multi-step model turn exercising every command family, followed by a follow-up request.
+	runTurn := func(task string, frameIdx int) {
+		t.Helper()
+		if err := sess.SendFrame(ctx, []byte(fmt.Sprintf("frame-%d", frameIdx))); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.SendText(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		n := frameIdx
+		terminalAcked := false
+		for {
+			ev := waitNext()
+			switch ev.Kind {
+			case stream.EventToolCall:
+				if ev.Typing != nil {
+					for {
+						_, end, err := ev.Typing.Next(ctx)
+						if err != nil {
+							t.Fatalf("typing Next: %v", err)
+						}
+						if end != nil {
+							break
+						}
+					}
+				}
+				n++
+				_ = sess.SendFrame(ctx, []byte(fmt.Sprintf("frame-%d", n)))
+				if err := sess.SendToolResult(ctx, ev.ID, ev.Name, "ok", false); err != nil {
+					t.Fatal(err)
+				}
+				if ev.Name == "reply" || ev.Name == "done" {
+					terminalAcked = true
+				}
+			case stream.EventTurnEnd:
+				if ev.Final || terminalAcked {
+					return
+				}
+			case stream.EventError:
+				t.Fatalf("turn %q error: %v", task, ev.Err)
+			}
+		}
+	}
+
+	runTurn("exercise all command families", 10)
+	runTurn("follow up after archived history", 100)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedAssistant) != 4 {
+		t.Fatalf("captured %d requests, want 4", len(capturedAssistant))
+	}
+
+	// Final follow-up request must contain both archived local commands AND all 3 batches from the prior turn.
+	finalAssistant := capturedAssistant[3]
+	wantMessages := []string{
+		"launch Spotify",
+		"open github.com/org/Repo",
+		strings.Join(batch1, "\n"),
+		strings.Join(batch2, "\n"),
+		strings.Join(batch3, "\n"),
+	}
+	if len(finalAssistant) != len(wantMessages) {
+		t.Fatalf("final request assistant history count = %d, want %d:\n%#v", len(finalAssistant), len(wantMessages), finalAssistant)
+	}
+	for i, want := range wantMessages {
+		if finalAssistant[i] != want {
+			t.Errorf("assistant[%d] =\n%q\nwant:\n%q", i, finalAssistant[i], want)
+		}
+	}
+
+	// Every single assistant history line across every request must parse cleanly with ParseFastCommand and never contain JSON.
+	for rIdx, msgs := range capturedAssistant {
+		for mIdx, msg := range msgs {
+			for lIdx, line := range strings.Split(msg, "\n") {
+				if strings.Contains(line, `{"`) {
+					t.Errorf("req %d msg %d line %d contains JSON: %q", rIdx, mIdx, lIdx, line)
+				}
+				ev, err := ParseFastCommand(line)
+				if err != nil || ev.Kind != stream.EventToolCall {
+					t.Errorf("req %d msg %d line %d failed ParseFastCommand(%q): ev=%+v err=%v", rIdx, mIdx, lIdx, line, ev, err)
+				}
+			}
 		}
 	}
 }
