@@ -17,8 +17,9 @@ const (
 // are sent, and no live Responses socket is opened.
 //
 // The request has the production fast-loop shape: a developer message, effort
-// "none", no tools, store=false and the configured service tier. Callers that
-// set Tools without ParseCommand keep the legacy JSON tool-schema check.
+// "none", no tools, store=false, the model's prompt cache options and the
+// configured service tier. Callers that set Tools without ParseCommand
+// keep the legacy JSON tool-schema check.
 func (p OpenAI) Validate(ctx context.Context, cfg SessionConfig) error {
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	if cfg.APIKey == "" {
@@ -49,10 +50,8 @@ func (p OpenAI) Validate(ctx context.Context, cfg SessionConfig) error {
 // validateFast sends the production fast-loop request shape with synthetic text.
 func (c responsesClient) validateFast(ctx context.Context) error {
 	req := c.request("", fastEffortNone, nil)
-	req.Input = []any{
-		fastDeveloperMessage(fastValidationDeveloperPrompt),
-		userMessage(fastValidationUserPrompt, ""),
-	}
+	req.addFastPrefix(fastValidationDeveloperPrompt, NewMemory()) // never the user's history
+	req.Input = append(req.Input, userMessage(fastValidationUserPrompt, ""))
 	_, err := c.do(ctx, req)
 	return err
 }
