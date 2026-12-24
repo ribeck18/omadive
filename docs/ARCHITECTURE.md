@@ -112,14 +112,16 @@ them to resolve references, never to resume them unasked.
    takes one command slot and allows 1 to 100 presses. Each press counts
    toward a configured step limit. The default `max_steps = 0` imposes
    no action count limit.
-6. A changed frame after a visual action can trigger the next look
+6. Decisions start at `low`. After a bare `wait`, the loop watches for
+   screen changes at `none` until the wording changes or an action runs.
+   A changed frame after a visual action can trigger the next look
    immediately. A failed action, an unmoved scroll or 500 ms without
    a visible effect triggers [recovery](../internal/stream/fast_recovery.go).
    The first failure selects `low`. The second failure of the same action
    selects `medium` for one look, with no competing looks. The third ends
    the request locally, as do six failures without progress. The model's
    own `escalate` requests only `low`. Progress and corrections reset
-   recovery. A bare wait restores `none` without erasing failures.
+   recovery. A bare wait preserves the failure count.
 
 The [command list](../internal/stream/fast_prompt.go) includes screen input,
 clipboard, apps, browser controls, shell and the allowed Omarchy routes.

@@ -252,11 +252,11 @@ func TestFastLoopDetailsAddedDuringLongTyping(t *testing.T) {
 			if r.finished() {
 				t.Fatal("a done for fewer words ended the request")
 			}
-			r.effort("none")
+			r.effort("low")
 
 			r.handOff("u2", "2 live actions succeeded, 0 failed.", "")
 			d := r.look(waits)
-			r.effort("none")
+			r.effort("low")
 			if d.words != whole || !d.final {
 				t.Fatalf("final look at %q", d.words)
 			}
@@ -316,7 +316,7 @@ func TestFastLoopWaitAfterEarlyDoneIsAskedAboutOnce(t *testing.T) {
 	r.ran("click", "ok")
 	r.ran("done", "ok")
 	fastWaitEvent(t, r.s, EventTurnEnd)
-	r.effort("none")
+	r.effort("low")
 
 	// The live caption alone already counts as the end of speech.
 	const whole = "Arm the round and click Ready once it shows up"
@@ -324,7 +324,7 @@ func TestFastLoopWaitAfterEarlyDoneIsAskedAboutOnce(t *testing.T) {
 	r.stopTalking("u1")
 	r.handOff("u1", "", "")
 	wantAll(t, "final look", lastMessage(t, r.look(waits).request.Input), "The user has stopped speaking.", `"and click Ready once it shows up"`)
-	r.effort("none")
+	r.effort("low")
 	wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged)
 	r.effort("low")
 	r.noLook("waiting for the button")
@@ -338,7 +338,7 @@ func TestFastLoopWaitAfterEarlyDoneIsAskedAboutOnce(t *testing.T) {
 		t.Fatal("waiting for the rest of the request ended it")
 	}
 
-	// From here it is an ordinary wait at the ordinary effort.
+	// From here only the screen changes, so use instant.
 	r.frame("countdown")
 	wantNone(t, "ordinary look", lastMessage(t, r.look(waits).request.Input), nudged)
 	r.effort("none")
@@ -576,7 +576,7 @@ func TestFastLoopWaitAfterActionWithoutEffect(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.look(does("", c.line))
-			r.effort("none")
+			r.effort("low")
 			r.ran(c.name, result)
 			wantNone(t, "recovery", lastMessage(t, r.look(waits).request.Input), nudged)
 			r.effort("low")

@@ -449,12 +449,9 @@ func TestOpenAIFastLoopTellsIdenticalDisplaysApart(t *testing.T) {
 			t.Fatal(tm.Err)
 		}
 		req := streamRead(t, r.requests)
-		// The new display is a change in itself. Waiting for new pixels would
-		// have ended in a recovery look at another effort.
-		for _, wrong := range []string{"Screen unchanged", "configuration_update"} {
-			if strings.Contains(req.rawBody, wrong) {
-				t.Errorf("request contains %q", wrong)
-			}
+		// Switching displays counts as a change even with identical pixels.
+		if strings.Contains(req.rawBody, "Screen unchanged") {
+			t.Error("treated the new display as unchanged")
 		}
 		req.sendDeltas("click 500 500\ndone\n")
 		if tm := streamRead(t, r.timings); tm.Err != nil {

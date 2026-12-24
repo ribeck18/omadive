@@ -60,11 +60,11 @@ func TestFastRecoveryCounts(t *testing.T) {
 		{"same step", [][]string{save, save, save}, "low medium low", true},
 		{"repeated lead-in", [][]string{lead, lead, lead}, "low medium low", true},
 		{"new step before it", [][]string{save, lead}, "low low", false},
-		{"success in between", [][]string{save, save, {"key Tab", "ok"}, save}, "low medium none low", false},
+		{"success in between", [][]string{save, save, {"key Tab", "ok"}, save}, "low medium low low", false},
 		{"other step", [][]string{save, {"click Cancel", stepRejected}}, "low low", false},
 		{"alternating", [][]string{save, {"click Cancel", stepRejected}, save, {"click Cancel", stepRejected}, save}, "low low medium medium low", true},
-		{"cut by the user", [][]string{save, cut, cut, cut}, "low none none none", false},
-		{"looking around", [][]string{save, {"monitors", "one"}, save}, "low none medium", false},
+		{"cut by the user", [][]string{save, cut, cut, cut}, "low low low low", false},
+		{"looking around", [][]string{save, {"monitors", "one"}, save}, "low low medium", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var r fastRecovery
@@ -88,12 +88,12 @@ func TestFastRecoveryCounts(t *testing.T) {
 // stuckOn lets the same click fail until just before the last attempt.
 func (r *fastRig) stuckOn(result string) {
 	r.Helper()
-	for i, effort := range []string{"none", "low"} {
+	for i := range 2 {
 		d := r.look(does("", "click Save"))
 		if i == 1 {
 			wantNone(r.T, "second try", lastMessage(r.T, d.request.Input), fastRetryNudge)
 		}
-		r.effort(effort)
+		r.effort("low")
 		r.ran("click", result)
 	}
 }
@@ -124,7 +124,7 @@ func TestFastLoopEndsAfterThreeFailures(t *testing.T) {
 	}
 }
 
-// Another way that works puts the request back to instant.
+// Another way that works puts the request back to low.
 func TestFastLoopAlternativeResetsRecovery(t *testing.T) {
 	r := newFastRig(t)
 	if err := r.s.SendText(r.s.ctx, "save it"); err != nil {
@@ -137,7 +137,7 @@ func TestFastLoopAlternativeResetsRecovery(t *testing.T) {
 	r.frame("saved")
 	r.ack(e, "ok")
 	r.look(does("", "click Save"))
-	r.effort("none")
+	r.effort("low")
 	r.ran("click", stepRejected)
 	r.nextEffort("low")
 }
@@ -217,7 +217,7 @@ func TestFastLoopStuckBeforeFinalTranscript(t *testing.T) {
 			fastSpeakFinal(t, r.s, "a", final)
 			if final == "click Cancel" {
 				r.look(waits)
-				r.effort("none")
+				r.effort("low")
 				return
 			}
 			fastWaitEvent(t, r.s, EventReply)

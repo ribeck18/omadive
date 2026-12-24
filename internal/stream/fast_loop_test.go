@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -545,8 +546,8 @@ func TestFastLoopPrePressWaitAndOneLowRecoveryAndNonVisual(t *testing.T) {
 		if !strings.Contains(string(fullJSON), "Elapsed since last action:") || !strings.Contains(string(deltaJSON), "Elapsed since last action:") {
 			t.Fatalf("missing elapsed ms on full or linked call:\nfull=%s\ndelta=%s", fullJSON, deltaJSON)
 		}
-		if !strings.Contains(string(fullJSON), `"type":"configuration_update"`) || !strings.Contains(string(deltaJSON), `"type":"configuration_update"`) {
-			t.Fatalf("missing configuration_update(low) on full or linked recovery:\nfull=%s\ndelta=%s", fullJSON, deltaJSON)
+		if lastConfigEffort(rec.request.Input) != fastEffortLow || strings.Contains(string(deltaJSON), `"type":"configuration_update"`) {
+			t.Fatalf("expected low effort inherited from parent on linked recovery:\nfull=%s\ndelta=%s", fullJSON, deltaJSON)
 		}
 		if m := <-decisions; m.Effort != "low" {
 			t.Fatalf("expected effective effort low in OnDecision, got %+v", m)
@@ -560,7 +561,7 @@ func TestFastLoopPrePressWaitAndOneLowRecoveryAndNonVisual(t *testing.T) {
 		}
 	})
 
-	t.Run("distinct frame cancels recovery timer and runs at none", func(t *testing.T) {
+	t.Run("distinct frame cancels recovery timer and runs at low", func(t *testing.T) {
 		shorten(t, &fastRecoveryDelay, 200*time.Millisecond)
 		decisions := make(chan DecisionTiming, 8)
 		s := newFastTestSession(t, SessionConfig{OnDecision: func(m DecisionTiming) { decisions <- m }})
@@ -586,23 +587,23 @@ func TestFastLoopPrePressWaitAndOneLowRecoveryAndNonVisual(t *testing.T) {
 		<-decisions
 		_ = s.SendToolResult(s.ctx, ev.ID, ev.Name, "ok", true)
 
-		// Post-action frame arrives promptly -> immediate look at effort "none"!
+		// Post-action frame arrives promptly -> immediate look at low effort.
 		_ = s.SendFrame(s.ctx, []byte("after"))
 		select {
 		case d := <-looks:
 			raw, _ := json.Marshal(d.request)
-			if strings.Contains(string(raw), `"configuration_update"`) {
-				t.Fatalf("unexpected escalation when screen changed: %s", raw)
+			if lastConfigEffort(d.request.Input) != fastEffortLow {
+				t.Fatalf("expected low effort when screen changed: %s", raw)
 			}
 		case <-time.After(80 * time.Millisecond):
 			t.Fatal("did not continue immediately on changed post-action frame")
 		}
-		if m := <-decisions; m.Effort != "none" {
-			t.Fatalf("expected effort none after visual change, got %+v", m)
+		if m := <-decisions; m.Effort != "low" {
+			t.Fatalf("expected effort low after visual change, got %+v", m)
 		}
 	})
 
-	t.Run("non-visual inspections continue immediately at none without 500ms timeout", func(t *testing.T) {
+	t.Run("non-visual inspections continue immediately at low without 500ms timeout", func(t *testing.T) {
 		shorten(t, &fastRecoveryDelay, 300*time.Millisecond)
 		for _, tc := range []struct {
 			name string
@@ -643,7 +644,7 @@ func TestFastLoopPrePressWaitAndOneLowRecoveryAndNonVisual(t *testing.T) {
 				case <-time.After(100 * time.Millisecond):
 					t.Fatalf("%s stalled waiting for visual change", tc.name)
 				}
-				if m := <-decisions; m.Effort != "none" {
+				if m := <-decisions; m.Effort != "low" {
 					t.Fatalf("%s escalated to %q on unchanged screen", tc.name, m.Effort)
 				}
 			})
@@ -709,10 +710,12 @@ func TestFastLoopAdaptiveReasoningPrefixCacheAndLiveReload(t *testing.T) {
 	s.inferFn = func(_ context.Context, _ *desktopTurn, _ uint64, d decision) (responseOutput, error) {
 		looks <- d
 		switch step.Add(1) {
-		case 1:
-			// Initial effort "none" -> model returns escalate (never executed).
-			return responseOutput{calls: []Event{{Kind: EventToolCall, Name: "escalate"}}}, nil
+		case 1, 4:
+			return waits(d), nil
 		case 2:
+			// The instant watcher can request a low-effort decision.
+			return responseOutput{calls: []Event{{Kind: EventToolCall, Name: "escalate"}}}, nil
+		case 3:
 			// Escalated look at effective effort "low" -> runs shell command (succeeds).
 			c := Event{Kind: EventToolCall, ID: "sh1", Name: "shell", Args: json.RawMessage(`{"command":"ls"}`)}
 			d.sink.call(c)
@@ -720,9 +723,8 @@ func TestFastLoopAdaptiveReasoningPrefixCacheAndLiveReload(t *testing.T) {
 				calls: []Event{c}, begun: []Event{c},
 				link: responseLink{id: "ws-2", depth: 1, words: d.words, jpeg: d.jpeg, final: true},
 			}, nil
-		case 3:
-			// After success -> effective effort returns to "none", linked to ws-2!
-			// Fails on execution to trigger none -> low again.
+		case 5:
+			// The watcher acts, but execution fails and triggers low recovery.
 			c := Event{Kind: EventToolCall, ID: "cl2", Name: "click", Args: json.RawMessage(`{"label":"Missing"}`)}
 			d.sink.call(c)
 			return responseOutput{
@@ -739,7 +741,7 @@ func TestFastLoopAdaptiveReasoningPrefixCacheAndLiveReload(t *testing.T) {
 	_ = s.SendFrame(s.ctx, []byte("desktop"))
 	_ = s.SendText(s.ctx, "inspect and fix")
 
-	// Step 1: initial none, developer prefix with explicit cache breakpoint, no top-level instructions, no JSON tools.
+	// Step 1: initial low, developer prefix with explicit cache breakpoint, no top-level instructions, no JSON tools.
 	d1 := <-looks
 	raw1, _ := json.Marshal(d1.request)
 	if d1.request.Instructions != "" || len(d1.request.Tools) != 0 || d1.request.Reasoning["effort"] != "none" || d1.request.ServiceTier != "" {
@@ -748,11 +750,19 @@ func TestFastLoopAdaptiveReasoningPrefixCacheAndLiveReload(t *testing.T) {
 	if !strings.Contains(string(raw1), `"role":"developer"`) || !strings.Contains(string(raw1), `"prompt_cache_breakpoint":{"mode":"explicit"}`) {
 		t.Fatalf("missing developer cache breakpoint: %s", raw1)
 	}
-	if strings.Contains(string(raw1), `"configuration_update"`) {
-		t.Fatalf("unexpected configuration_update on initial none: %s", raw1)
+	if lastConfigEffort(d1.request.Input) != fastEffortLow {
+		t.Fatalf("expected initial low effort: %s", raw1)
+	}
+	if m := <-decisions; m.Effort != "low" {
+		t.Fatalf("step 1 decision effort = %q", m.Effort)
+	}
+
+	_ = s.SendFrame(s.ctx, []byte("changed"))
+	if watch := <-looks; lastConfigEffort(watch.request.Input) != fastEffortNone {
+		t.Fatal("expected instant watch after wait")
 	}
 	if m := <-decisions; m.Effort != "none" {
-		t.Fatalf("step 1 decision effort = %q", m.Effort)
+		t.Fatalf("watch effort = %q", m.Effort)
 	}
 
 	// Step 2: triggered immediately by escalate -> top-level still "none", configuration_update(low) in Input!
@@ -777,7 +787,17 @@ func TestFastLoopAdaptiveReasoningPrefixCacheAndLiveReload(t *testing.T) {
 	s.SetFastMode(true)
 	_ = s.SendToolResult(s.ctx, ev2.ID, ev2.Name, "file.txt", true)
 
-	// Step 3: after success -> switches back to "none" with configuration_update(none) on BOTH full Input AND linked delta!
+	// Success keeps low on the linked request. A wait switches to instant.
+	next := <-looks
+	if next.parent.id != "ws-2" || lastConfigEffort(next.request.Input) != fastEffortLow || slices.ContainsFunc(next.delta, isConfigUpdate) {
+		t.Fatal("linked continuation should inherit low effort")
+	}
+	if m := <-decisions; m.Effort != "low" {
+		t.Fatalf("continuation effort = %q", m.Effort)
+	}
+	_ = s.SendFrame(s.ctx, []byte("changed again"))
+
+	// Step 3: switch to "none" on both full input and linked delta.
 	d3 := <-looks
 	raw3, _ := json.Marshal(d3.request)
 	delta3, _ := json.Marshal(d3.delta)
@@ -793,7 +813,7 @@ func TestFastLoopAdaptiveReasoningPrefixCacheAndLiveReload(t *testing.T) {
 	if !strings.Contains(string(delta3), `"type":"configuration_update"`) || !strings.Contains(string(delta3), `"effort":"none"`) {
 		t.Fatalf("step 3 linked delta missing configuration_update(none): %s", delta3)
 	}
-	if !strings.Contains(string(raw3), `"effort":"low"`) || !strings.Contains(string(raw3), `"effort":"none"`) {
+	if !strings.Contains(string(raw3), `"effort":"low"`) || lastConfigEffort(d3.request.Input) != fastEffortNone {
 		t.Fatalf("step 3 full input should preserve none->low->none prefix: %s", raw3)
 	}
 	ev3 := fastWaitEvent(t, s, EventToolCall)
@@ -864,13 +884,13 @@ func TestFastLoopMalformedResponseBoundedLowRecovery(t *testing.T) {
 		_ = s.SendText(s.ctx, "finish")
 		<-looks
 		m1 := <-decisions
-		if m1.Outcome != "failed" || m1.Effort != "none" {
+		if m1.Outcome != "failed" || m1.Effort != "low" {
 			t.Fatalf("unexpected first diagnostic: %+v", m1)
 		}
 		d2 := <-looks
 		raw2, _ := json.Marshal(d2.request)
 		if !strings.Contains(string(raw2), `"type":"configuration_update"`) || !strings.Contains(string(raw2), `"effort":"low"`) {
-			t.Fatalf("malformed recovery did not switch to low: %s", raw2)
+			t.Fatalf("expected low effort for malformed recovery: %s", raw2)
 		}
 		ev := fastWaitEvent(t, s, EventToolCall)
 		if ev.Name != "done" {

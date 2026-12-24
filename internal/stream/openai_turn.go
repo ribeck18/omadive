@@ -231,7 +231,7 @@ func (s *openAISession) newTurn(id string) *desktopTurn {
 		id: id, ctx: ctx, cancel: cancel, started: time.Now(),
 		heard:       []segment{{id: id}},
 		invalidated: make(chan struct{}),
-		effort:      fastEffortNone,
+		effort:      fastEffortLow,
 	}
 	return s.turn
 }

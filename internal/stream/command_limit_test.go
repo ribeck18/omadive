@@ -132,7 +132,7 @@ func limitReply(t *testing.T, text string, streamed bool) func(decision) respons
 }
 
 // The request goes on from the commands that ran and the current screen, at
-// instant, and the model never sees the ones that were dropped.
+// low effort, and the model never sees the ones that were dropped.
 func TestFastLoopContinuesAfterTheLimit(t *testing.T) {
 	for _, streamed := range []bool{true, false} {
 		for _, c := range []struct {
@@ -148,7 +148,7 @@ func TestFastLoopContinuesAfterTheLimit(t *testing.T) {
 					t.Fatal(err)
 				}
 				r.look(limitReply(t, keyLines(maxCommandBatch)+c.tail, streamed))
-				r.effort("none")
+				r.effort("low")
 				var ran []Event
 				for i := range maxCommandBatch {
 					e := fastWaitEvent(t, r.s, EventToolCall)
@@ -166,7 +166,7 @@ func TestFastLoopContinuesAfterTheLimit(t *testing.T) {
 				}
 
 				d := r.look(does("", "done"))
-				r.effort("none")
+				r.effort("low")
 				if string(d.jpeg) != "drawn" {
 					t.Fatalf("looked at %q", d.jpeg)
 				}
@@ -196,7 +196,7 @@ func TestFastLoopDropsTextAfterMonitor(t *testing.T) {
 					t.Fatal(err)
 				}
 				r.look(limitReply(t, keyLines(before)+"monitor right\n"+tail, true))
-				r.effort("none")
+				r.effort("low")
 				var ran []Event
 				for range before + 1 {
 					ran = append(ran, fastWaitEvent(t, r.s, EventToolCall))
@@ -209,7 +209,7 @@ func TestFastLoopDropsTextAfterMonitor(t *testing.T) {
 					r.ack(e, "ok")
 				}
 				d := r.look(waits)
-				r.effort("none")
+				r.effort("low")
 				if linked := d.parent.id != ""; linked != (tail == "") {
 					t.Fatalf("linked = %v", linked)
 				}
@@ -227,7 +227,7 @@ func TestFastLoopFailureAtTheLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.look(limitReply(t, keyLines(maxCommandBatch+1), true))
-	r.effort("none")
+	r.effort("low")
 	for i := range maxCommandBatch {
 		result := "ok"
 		if i == maxCommandBatch-1 {
@@ -245,7 +245,7 @@ func TestFastLoopPauseAtTheLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.look(limitReply(t, keyLines(maxCommandBatch+1), true))
-	r.effort("none")
+	r.effort("low")
 	var ran []Event
 	for range maxCommandBatch {
 		ran = append(ran, fastWaitEvent(t, r.s, EventToolCall))

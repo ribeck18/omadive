@@ -9,10 +9,8 @@ import (
 	"time"
 )
 
-// Looks think only after something went wrong. The first failure of a step is
-// followed by a look at low effort, the second by one look at medium. The third
-// ends the request with an explanation. Anything that works starts over at
-// instant.
+// The first failure keeps the default low effort. A second failure of the same
+// step gets one look at medium. The third ends the request with an explanation.
 
 const (
 	fastSpentStep = 3 // failures of one step that end the request
@@ -71,7 +69,7 @@ func (r *fastRecovery) record(b *fastBatch) string {
 		before.unproven = nil
 		*r = fastRecovery{unproven: &unprovenStep{before, b.asked, worked[:n-1], worked[n-1]}}
 	}
-	return fastEffortNone
+	return fastEffortLow
 }
 
 // unmoved is called when the screen did not react to the last batch.
@@ -197,7 +195,6 @@ func typedText(e Event) string {
 func (t *desktopTurn) screenMoved() {
 	if t.recovery.stalled {
 		t.recovery = fastRecovery{}
-		t.effort = fastEffortNone
 	}
 }
 
@@ -205,7 +202,7 @@ func (t *desktopTurn) screenMoved() {
 func (t *desktopTurn) recoverFor(words string) {
 	if t.recovery.asked != "" && !fastWordsMatch(t.recovery.asked, words) {
 		t.recovery = fastRecovery{}
-		t.effort = fastEffortNone
+		t.effort = fastEffortLow
 	}
 }
 

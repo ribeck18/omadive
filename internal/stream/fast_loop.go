@@ -50,7 +50,6 @@ type fastRound struct {
 	candidates map[*fastCandidate]struct{}
 	winner     *fastCandidate
 	winnerDone bool
-	winnerErr  error
 
 	lastLookAt    time.Time
 	lastLookFrame []byte
@@ -727,7 +726,7 @@ func (s *openAISession) onFastFrame(frame picture) {
 	r.motion.observe(frame)
 	// If we were waiting for a post-action screen change before starting the
 	// next round's first look, cancel the recovery timer and start immediately
-	// at effort "none" as soon as a distinct screen arrives.
+	// as soon as a distinct screen arrives.
 	if !r.looked && r.recoveryTimer != nil {
 		if postActionChanged(r.lastLook(), frame) {
 			r.stopTimers()
@@ -970,7 +969,7 @@ func (s *openAISession) armLookTimer(t *desktopTurn, r *fastRound, wait time.Dur
 	})
 }
 
-// Under s.mu. Arms at most one timed recovery look with raised effort if the previous
+// Under s.mu. Arms at most one timed recovery look if the previous
 // visual action produces no screen change within fastRecoveryDelay.
 func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 	if r.recoveryDone || r.recoveryTimer != nil {
@@ -997,6 +996,10 @@ func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 
 // Under s.mu.
 func (s *openAISession) launchFastLook(t *desktopTurn, r *fastRound, frame picture) {
+	// A wait applies only to screen updates for the same wording in this round.
+	if t.effort == fastEffortNone && (!r.looked || r.wordsChanged()) {
+		t.effort = fastEffortLow
+	}
 	effort, nudge := t.effort, ""
 	if effort == fastEffortMedium {
 		t.effort, nudge = fastEffortLow, fastRetryNudge // for a single look
@@ -1286,8 +1289,8 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		if !hasEscalate {
 			out.timing.Dropped = "yield"
 			s.decidedFast(c, out, nil)
-			if c.effort != fastEffortNone {
-				t.effort = fastEffortNone // nothing to fix, watch on at instant
+			if c.effort != fastEffortNone && fastWordsMatch(c.asked, r.asked) {
+				t.effort = fastEffortNone // watch for changes to this request
 			}
 		}
 		if c.revision != 0 && t.committed && len(r.candidates) == 0 {
@@ -1386,7 +1389,6 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	out.timing.Effort = c.effort
 	s.decidedFast(c, out, err)
 	r.winnerDone = true
-	r.winnerErr = err
 	t.worked = time.Now()
 
 	// Refresh completed arguments on already-delivered records (e.g. streamed
@@ -1546,12 +1548,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 		return
 	}
 
-	// Think harder only after a failure, see fastRecovery. A response that
-	// broke off is one too, unless we broke it.
 	t.effort = t.recovery.record(batch)
-	if t.effort == fastEffortNone && r != nil && r.winnerErr != nil && (r.winner == nil || !r.winner.broken) {
-		t.effort = fastEffortLow
-	}
 
 	if batch.stopped {
 		t.finished = true
@@ -1624,7 +1621,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	immediate := batch.failed || batch.noEffect || wordsChanged || t.due || !batch.expectsVisualChange()
 	if !immediate {
 		// If no frame exists at all, or a distinct post-action frame already
-		// arrived while the action ran, continue immediately at effort "none".
+		// arrived while the action ran, continue immediately.
 		if len(batch.before.jpeg) == 0 || postActionChanged(batch.before, s.frame) {
 			immediate = true
 		}

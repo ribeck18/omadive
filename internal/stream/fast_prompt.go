@@ -25,7 +25,7 @@ draw line|arrow|box|circle X1 Y1 X2 Y2 | draw clear
 wait - yield when nothing clear is ready yet
 wait MS - timed wait (1..3600000 ms), ONLY when user expressly requests a duration
 say TEXT - one short sentence for an answer or real blocker
-escalate - retry once on the same model at low effort when stuck or needing deeper reasoning
+escalate - only while watching for screen changes, retry once on the same model at low effort
 done - task complete
 
 Rules:
@@ -36,7 +36,7 @@ Rules:
 - Live updates extend or correct the same request: redirect immediately on corrections and fix obvious speech-to-text mishearings from screen context. Stop immediately on cancellation. An earlier done never covers words added later: keep work that fits, edit or extend the rest. Never repeat completed steps unless asked again (e.g. scroll further).
 - Preserve the user's browser, profile, window, and tab. Use open or nav with one URL (not omarchy launch browser); use new_window only when a fresh window is requested. Email in a browser means webmail there. Fall back to keyboard/pointer if DevTools is unavailable. Prefer live keybindings and instant commands (launch, open, omarchy).
 - Type only into a visible or just-focused field. Never guess unsupplied recipients or details.
-- Recover from errors or wrong tabs using the latest screen (Ctrl+Tab, Ctrl+1..9, shortcuts, or another route). Change the approach instead of repeating a step that failed. Use escalate at most once (same model at low effort).
+- Recover from errors or wrong tabs using the latest screen (Ctrl+Tab, Ctrl+1..9, shortcuts, or another route). Change the approach instead of repeating a step that failed. Use escalate at most once.
 - Emit done once requested work is complete (or after say). Omit done when you need the next screen or result first.`
 
 // FastPrompt builds the compact, cache-stable instruction prompt for the
