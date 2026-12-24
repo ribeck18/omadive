@@ -87,13 +87,15 @@ type laneCall struct {
 	forking   bool // counted in parent.forks
 	id        string
 	started   bool
-	abandoned bool // nobody is waiting, discard until the server is done
+	posted    bool   // may have reached the server
+	abandoned string // why nobody is waiting, discard until the server is done
 	prefill   bool
 	drain     *time.Timer
 	since     time.Time
 	effort    string
 	depth     int
-	usage     *DecisionTiming // once completed, valid commands or not
+	usage     *DecisionTiming // once the server is done, valid commands or not
+	lost      bool            // the connection or its last event broke
 
 	events []responseEvent
 	err    error // follows events, nothing is added after it
@@ -111,7 +113,7 @@ func (c *laneConn) update(f func()) {
 	c.mu.Lock()
 	f()
 	spent := c.retired && !slices.ContainsFunc(c.lanes, func(l *lane) bool {
-		return l.call != nil && !l.call.abandoned
+		return l.call != nil && l.call.abandoned == ""
 	})
 	c.mu.Unlock()
 	if spent {
@@ -211,28 +213,46 @@ func (c *laneConn) fail(call *laneCall, err error) {
 	call.signal()
 }
 
-func (c *laneConn) failAll(err error) {
+// failAll returns a report for each warmup that the server had begun, because
+// no decision accounts for those.
+func (c *laneConn) failAll(err error) (lost []DecisionTiming) {
 	c.update(func() {
 		c.retired = true
 		for _, l := range c.lanes {
-			if l.call != nil {
-				c.fail(l.call, err)
+			if call := l.call; call != nil {
+				if call.prefill && call.id != "" {
+					lost = append(lost, DecisionTiming{Transport: "websocket", Effort: call.effort, Depth: call.depth,
+						Elapsed: time.Since(call.since), Outcome: "prefill"})
+				}
+				call.lost = call.id != ""
+				c.fail(call, err)
 			}
 		}
 	})
+	return lost
 }
 
 // abandon is called whenever a look gives up. If the server has finished the
-// response anyway, it returns the usage. Otherwise the lane drains, and the
-// usage is reported later. A server that never finishes costs us the
-// connection once the looks still using it are done.
-func (c *laneConn) abandon(call *laneCall) (usage *DecisionTiming) {
+// response anyway, that includes the usage. Otherwise the lane drains, and the
+// usage is reported later with the same cause. A server that never finishes
+// costs us the connection once the looks still using it are done.
+func (c *laneConn) abandon(call *laneCall, cause string) (out responseOutput) {
 	c.update(func() {
+		out.timing = DecisionTiming{Transport: "websocket", Depth: call.depth}
+		if !call.posted {
+			out.timing.Transport = "skipped" // and post won't send it anymore
+		}
 		if call.lane.call != call {
-			usage = call.usage
+			if call.usage != nil {
+				out.timing = *call.usage
+			}
+			out.usageLost = call.lost
 			return
 		}
-		call.abandoned, call.events = true, nil
+		call.abandoned, call.events = cause, nil
+		if call.posted {
+			out.timing.DrainCause = cause
+		}
 		call.drain = time.AfterFunc(laneDrain, func() {
 			c.update(func() {
 				if call.lane.call == call {
@@ -241,7 +261,7 @@ func (c *laneConn) abandon(call *laneCall) (usage *DecisionTiming) {
 			})
 		})
 	})
-	return usage
+	return out
 }
 
 // post writes one request. Cancelling a WebSocket write closes the whole
@@ -257,10 +277,10 @@ func (c *laneConn) post(ctx context.Context, call *laneCall, msg any) {
 	c.update(func() {
 		switch {
 		case call.lane.call != call: // failed while waiting
-		case ctx.Err() != nil || c.ctx.Err() != nil || call.abandoned || c.retired:
+		case ctx.Err() != nil || c.ctx.Err() != nil || call.abandoned != "" || c.retired:
 			c.fail(call, errLaneClosed)
 		default:
-			send = true
+			send, call.posted = true, true
 		}
 	})
 	if send && c.send(c.ctx, msg) != nil {
@@ -282,30 +302,35 @@ func (c *laneConn) take(call *laneCall) ([]responseEvent, error) {
 func (c *laneConn) deliver(call *laneCall, e responseEvent, malformed error) (report *DecisionTiming) {
 	if id := e.Response.ID; id != "" && call.id != "" && id != call.id {
 		// The one we asked for may still be running. Keep the lane taken.
-		if !call.abandoned && call.err == nil {
+		if call.abandoned == "" && call.err == nil {
 			call.err = fmt.Errorf("%w: unexpected response ID", errInvalidOutput)
 			call.signal()
 		}
 		return nil
 	}
 	call.id = cmp.Or(call.id, e.Response.ID)
+	if malformed != nil {
+		e.Response.Usage = nil // whatever was decoded can't be trusted
+	}
+	// These report even missing usage. A failure without any is free.
+	if e.Type == "response.completed" || e.Type == "response.incomplete" || e.Type == "response.failed" && e.Response.Usage != nil {
+		m := e.Response.observedTiming()
+		m.Transport, m.Effort, m.Depth, m.Elapsed = "websocket", call.effort, call.depth, time.Since(call.since)
+		call.usage = &m
+		if call.prefill || call.abandoned != "" {
+			r := m
+			r.Outcome, r.DrainCause = "drained", call.abandoned
+			if call.prefill {
+				r.Outcome, r.DrainCause = "prefill", ""
+			}
+			report = &r
+		}
+	}
+	call.lost = malformed != nil // unless it goes on
 	switch e.Type {
 	case "response.created", "response.queued":
 		// Its parent has yet to be read.
 	case "response.completed":
-		if out, err := e.Response.validated(); err == nil {
-			m := out.timing
-			m.Transport, m.Effort, m.Depth, m.Elapsed = "websocket", call.effort, call.depth, time.Since(call.since)
-			call.usage = &m
-			if call.prefill || call.abandoned {
-				r := m
-				r.Outcome = "drained"
-				if call.prefill {
-					r.Outcome = "prefill"
-				}
-				report = &r
-			}
-		}
 		c.end(call, e.Response.ID)
 	case "response.failed", "response.incomplete", "error":
 		switch cmp.Or(e.Response.Error.Code, e.Error.Code, e.Code) {
@@ -321,7 +346,7 @@ func (c *laneConn) deliver(call *laneCall, e responseEvent, malformed error) (re
 	default:
 		call.begin()
 	}
-	if call.abandoned || call.err != nil {
+	if call.abandoned != "" || call.err != nil {
 		return report
 	}
 	if malformed != nil {
@@ -432,7 +457,7 @@ read:
 		err := json.Unmarshal(raw, &e)
 		switch {
 		case e.Stream != "":
-			if m := c.route(e, err); m != nil && f.report != nil && w.ctx.Err() == nil {
+			if m := c.route(e, err); m != nil && f.report != nil {
 				// The winner may be next. Don't make it wait for the log.
 				f.workers.Go(func() { f.report(*m) })
 			}
@@ -449,7 +474,11 @@ read:
 	if reason == errNoLanes {
 		f.unsupported.Store(true)
 	}
-	c.failAll(reason)
+	for _, m := range c.failAll(reason) {
+		if f.report != nil {
+			f.report(m)
+		}
+	}
 
 	f.mu.Lock()
 	delete(f.conns, c)
@@ -485,6 +514,7 @@ func (f *fastLanes) close() {
 // is safe to repeat over HTTP, unless the request itself was at fault.
 func (w *liveResponses) respondLane(ctx context.Context, d decision) (out responseOutput, err error) {
 	if err := ctx.Err(); err != nil {
+		out.timing.Transport = "skipped"
 		return out, err
 	}
 	w.mu.Lock()
@@ -525,10 +555,11 @@ func (w *liveResponses) respondLane(ctx context.Context, d decision) (out respon
 
 	calls := newCallReader(d.sink)
 	fail := func(err error) (responseOutput, error) {
-		if usage := c.abandon(call); usage != nil {
-			return responseOutput{timing: *usage}, err
+		cause := "failed"
+		if ctx.Err() != nil {
+			cause = "cancelled"
 		}
-		return responseOutput{timing: DecisionTiming{Transport: "websocket", Depth: depth}}, err
+		return c.abandon(call, cause), err
 	}
 	defer func() {
 		if err != nil {

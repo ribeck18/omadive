@@ -107,6 +107,10 @@ type responseOutput struct {
 	timing  DecisionTiming
 	applied string // newer wording actually used by an automatic continuation
 
+	// The server began this response, but omitted its usage, or that was lost
+	// with the connection or a malformed event. No report of it can follow.
+	usageLost bool
+
 	// Calls handed to the sink before the response ended, in order. On an
 	// error after that, nothing may be retried. A streamed type call still
 	// open at the end is returned in open for the caller to finish.
@@ -176,6 +180,7 @@ func (c responsesClient) do(ctx context.Context, body responseRequest) (response
 	defer resp.Body.Close()
 	data, err := c.decode(resp)
 	if err != nil {
+		out.timing = data.observedTiming()
 		return out, err
 	}
 	return data.validated()
@@ -245,6 +250,7 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		data, err := c.decode(resp)
 		if err != nil {
+			out.timing = data.observedTiming()
 			return out, err
 		}
 		return calls.complete(data)
@@ -280,8 +286,10 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 		case "response.completed":
 			return calls.complete(e.Response)
 		case "response.incomplete":
+			out.timing = e.Response.observedTiming()
 			return out, fmt.Errorf("%w: incomplete response", errInvalidOutput)
 		case "response.failed", "error":
+			out.timing = e.Response.observedTiming()
 			code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
 			return out, httpFailure(http.StatusOK, code, firstNonEmpty(e.Response.Error.Type, e.Error.Type), c.key)
 		}
@@ -310,17 +318,15 @@ func (item responseItem) call() (Event, error) {
 	return Event{Kind: EventToolCall, ID: item.CallID, Name: item.Name, Args: json.RawMessage(item.Arguments)}, nil
 }
 
-func (data responseData) validated() (responseOutput, error) {
-	var out responseOutput
-	if data.Status != "completed" || data.Error.Code != "" {
-		return out, fmt.Errorf("OpenAI Responses: response %q was not completed", data.Status)
-	}
+// observedTiming reads billing metadata independently of command validation.
+// An incomplete or rejected response may still carry billable usage.
+func (data responseData) observedTiming() (m DecisionTiming) {
 	// Only log known tier names. A Fast request can run at Standard rates.
 	switch data.ServiceTier {
 	case "default", "fast", "priority", "scale", "flex", "auto":
-		out.timing.ServiceTier = data.ServiceTier
+		m.ServiceTier = data.ServiceTier
 	default:
-		out.timing.ServiceTier = "unspecified"
+		m.ServiceTier = "unspecified"
 	}
 	// Only log known reasoning effort levels.
 	var effort string
@@ -329,21 +335,29 @@ func (data responseData) validated() (responseOutput, error) {
 	}
 	switch effort {
 	case "none", "minimal", "low", "medium", "high", "xhigh":
-		out.timing.Effort = effort
+		m.Effort = effort
 	default:
-		out.timing.Effort = "unspecified"
+		m.Effort = "unspecified"
 	}
 	if u := data.Usage; u != nil {
-		out.timing.InputTokens = observedCount(u.InputTokens)
-		out.timing.OutputTokens = observedCount(u.OutputTokens)
-		out.timing.TotalTokens = observedCount(u.TotalTokens)
+		m.InputTokens = observedCount(u.InputTokens)
+		m.OutputTokens = observedCount(u.OutputTokens)
+		m.TotalTokens = observedCount(u.TotalTokens)
 		if u.InputTokensDetails != nil {
-			out.timing.CachedTokens = observedCount(u.InputTokensDetails.CachedTokens)
-			out.timing.CacheWriteTokens = observedCount(u.InputTokensDetails.CacheWriteTokens)
+			m.CachedTokens = observedCount(u.InputTokensDetails.CachedTokens)
+			m.CacheWriteTokens = observedCount(u.InputTokensDetails.CacheWriteTokens)
 		}
 		if u.OutputTokensDetails != nil {
-			out.timing.ReasoningTokens = observedCount(u.OutputTokensDetails.ReasoningTokens)
+			m.ReasoningTokens = observedCount(u.OutputTokensDetails.ReasoningTokens)
 		}
+	}
+	return m
+}
+
+func (data responseData) validated() (responseOutput, error) {
+	out := responseOutput{timing: data.observedTiming()}
+	if data.Status != "completed" || data.Error.Code != "" {
+		return out, fmt.Errorf("OpenAI Responses: response %q was not completed", data.Status)
 	}
 	// Validate the entire batch before any desktop action is exposed.
 	seen := make(map[string]bool)

@@ -42,7 +42,8 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	s := &openAISession{
 		ctx: lifetime, cancel: cancel, events: make(chan Event, 32),
 		asr: asr, speech: openAISpeech{endpoint: endpoint},
-		client: client, prompt: cfg.SystemPrompt, tools: cfg.Tools, memory: cfg.Memory,
+		asrUsage: speechUsage{report: cfg.OnSpeechUsage},
+		client:   client, prompt: cfg.SystemPrompt, tools: cfg.Tools, memory: cfg.Memory,
 		parseCommand: cfg.ParseCommand, localCommand: cfg.LocalCommand,
 		onDecision: cfg.OnDecision, onHeard: cfg.OnHeard,
 	}
@@ -113,6 +114,7 @@ type openAISession struct {
 	events       chan Event
 	queue        eventQueue // everything sent on events goes through here
 	asr          *socket
+	asrUsage     speechUsage
 	client       responsesClient
 	live         *liveResponses
 	tools        []ToolDecl
@@ -160,6 +162,13 @@ func (s *openAISession) requestClient() responsesClient {
 
 func (s *openAISession) Events() <-chan Event { return s.events }
 
+// WaitClosed is for the owner after Close and after the executor has left.
+// run closes events only once all usage callbacks have returned.
+func (s *openAISession) WaitClosed() {
+	for range s.events {
+	}
+}
+
 func (s *openAISession) Close() error {
 	s.cancel()
 	// The next session may start as soon as this returns.
@@ -189,6 +198,7 @@ func (s *openAISession) run() {
 		for s.ctx.Err() == nil {
 			b, err := s.asr.read(s.ctx)
 			if err == nil {
+				s.asrUsage.observe(b)
 				err = s.handle(b)
 			}
 			if err != nil {
@@ -197,6 +207,7 @@ func (s *openAISession) run() {
 				break
 			}
 		}
+		s.asrUsage.finish()
 	}
 	<-s.ctx.Done()
 	s.Close()
@@ -232,14 +243,14 @@ type openAIEvent struct {
 // of a provisional connection.
 func transcriptionConfig(live bool) map[string]any {
 	transcription := map[string]any{
-		"model":     "gpt-transcribe",
+		"model":     finalTranscriber,
 		"languages": []string{"en"},
 		"prompt":    "Spoken instructions and dictation to Omadive on the Omarchy Linux desktop.",
 		"keywords":  []string{"Omadive", "Omarchy", "Hyprland"},
 	}
 	var vad any = map[string]any{"type": "server_vad", "silence_duration_ms": 300}
 	if live {
-		transcription["model"] = "gpt-live-transcribe"
+		transcription["model"] = liveTranscriber
 		transcription["delay"] = "minimal"
 		vad = nil
 	}
@@ -290,7 +301,11 @@ func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 	}
 	data := s.pcm.resample(pcm)
 	s.feedSpeech(data)
-	return s.asr.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": data})
+	if err := s.asr.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": data}); err != nil {
+		return err
+	}
+	s.asrUsage.sent.Add(int64(len(data)))
+	return nil
 }
 
 // pcm24 linearly interpolates 16 kHz PCM at a ratio of 3:2. Carry both

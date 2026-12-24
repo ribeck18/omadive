@@ -333,6 +333,11 @@ func (s *openAISession) infer(ctx context.Context, t *desktopTurn, revision uint
 			errors.Is(err, errInvalidOutput) || errors.Is(err, errProviderRejected) {
 			return out, err
 		}
+		// The decision only reports the HTTP request that follows.
+		if m := out.timing; w.lanes != nil && w.lanes.report != nil && (m.HasUsage() || m.DrainCause != "" || out.usageLost) {
+			m.Outcome = "retry"
+			s.workers.Go(func() { w.lanes.report(m) }) // don't hold up the request
+		}
 		// If a socket died mid-steer the original request may already be
 		// obsolete. Recover from the same snapshot the dispatcher now sees.
 		if !fast {
@@ -375,6 +380,16 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 	}
 	if w.lanes != nil && !w.lanes.unsupported.Load() {
 		return w.respondLane(ctx, d)
+	}
+	if d.prefill && w.lanes != nil && w.lanes.report != nil {
+		// Only the lanes report a warmup themselves. Its caller doesn't.
+		start := time.Now()
+		defer func() {
+			if m := out.timing; m.HasUsage() || out.usageLost {
+				m.Outcome, m.Elapsed, m.Effort = "prefill", time.Since(start), lastConfigEffort(d.request.Input)
+				w.lanes.report(m)
+			}
+		}()
 	}
 	if !w.mu.TryLock() {
 		// An upgrade can be slow or unsupported on a corporate proxy.
@@ -428,10 +443,13 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 		depth += p.depth
 	}
 	calls := newCallReader(d.sink)
+	owed := false // the server began a response, but its usage is missing
 	defer func() {
 		if err != nil {
 			calls.abort(err)
+			out.timing.Transport, out.timing.Depth = "websocket", depth
 		}
+		out.usageLost = owed
 		calls.report(&out)
 	}()
 	if err := send(create); err != nil {
@@ -502,6 +520,14 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				id = e.Response.ID
 			}
 			switch e.Type {
+			case "response.completed", "response.incomplete":
+				owed = e.Response.Usage == nil
+			case "response.failed", "error":
+				owed = false
+			default:
+				owed = owed || e.Response.ID != ""
+			}
+			switch e.Type {
 			case "response.created":
 				if !fast {
 					id = e.Response.ID
@@ -535,7 +561,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				}
 			case "response.incomplete":
 				if e.Response.Incomplete.Reason != "steered" || !sent || calls.hasBegun() {
-					return responseOutput{}, fmt.Errorf("%w: incomplete response", errInvalidOutput)
+					return responseOutput{timing: e.Response.observedTiming()}, fmt.Errorf("%w: incomplete response", errInvalidOutput)
 				}
 				// The server supplies a continuation, without another create.
 				steered = true
@@ -551,7 +577,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				}
 				out, err = calls.complete(e.Response)
 				if err != nil {
-					return responseOutput{}, err
+					return responseOutput{timing: out.timing}, err
 				}
 				w.lastID = e.Response.ID
 				out.link = responseLink{id: w.lastID, depth: depth, words: d.words, memory: d.memory, jpeg: d.jpeg, final: d.final}
@@ -569,6 +595,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				}
 				finished = true
 			case "response.failed", "error":
+				out.timing = e.Response.observedTiming()
 				return out, socketFailure(e, w.key)
 			default:
 				if err := calls.event(e); err != nil {
