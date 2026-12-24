@@ -306,7 +306,7 @@ func (c responsesClient) decode(resp *http.Response) (responseData, error) {
 // stream is do with calls handed to the sink as they are written. Once
 // out.begun is set, the caller must not repeat the request.
 func (c responsesClient) stream(ctx context.Context, body responseRequest, sink callSink) (out responseOutput, err error) {
-	calls := newCallReader(sink)
+	calls := newCallReaderFor(sink, c.openRouter)
 	if calls.cmd != nil {
 		// Plaintext command sessions never send JSON function declarations.
 		body.Tools, body.ToolChoice = nil, ""
@@ -587,6 +587,7 @@ type commandPart struct {
 type callReader struct {
 	sink        callSink
 	cmd         *commandReader
+	openRouter  bool
 	sent        time.Time
 	hold        time.Time // a steer may still replace this response
 	sawText     bool
@@ -601,7 +602,7 @@ type callReader struct {
 	partDone    bool
 	hasDoneText bool
 	doneText    string
-	nonMsgIdx   map[int]bool
+	nonMsgIdx   map[int]string
 	streamed    strings.Builder
 	heldText    strings.Builder
 	aborted     bool
@@ -624,17 +625,21 @@ type partialCall struct {
 }
 
 func newCallReader(sink callSink) *callReader {
-	r := &callReader{sink: sink, sent: time.Now(), seen: make(map[string]bool)}
+	return newCallReaderFor(sink, false)
+}
+
+func newCallReaderFor(sink callSink, openRouter bool) *callReader {
+	r := &callReader{sink: sink, openRouter: openRouter, sent: time.Now(), seen: make(map[string]bool)}
 	if parse := commandParserOf(sink); parse != nil {
 		r.cmd = newCommandReader(parse, sink)
-		r.nonMsgIdx = make(map[int]bool)
+		r.nonMsgIdx = make(map[int]string)
 	}
 	return r
 }
 
 // restart reads the response that replaces this one after a steer.
 func (r *callReader) restart() *callReader {
-	next := newCallReader(r.sink)
+	next := newCallReaderFor(r.sink, r.openRouter)
 	next.sent = r.sent
 	return next
 }
@@ -719,7 +724,7 @@ func (r *callReader) bindCommandMessage(e responseEvent, item commandItem) error
 	if outputIndex < 0 {
 		return r.failCmd(errors.New("negative output index in command stream"))
 	}
-	if r.nonMsgIdx[outputIndex] {
+	if _, ok := r.nonMsgIdx[outputIndex]; ok {
 		return r.failCmd(errors.New("command stream output index collides with non-message item"))
 	}
 	if r.msgDone {
@@ -856,12 +861,20 @@ func (r *callReader) commandEvent(e responseEvent) error {
 		r.hasDoneText = true
 		r.doneText = e.Text
 	case "response.content_part.added", "response.content_part.done":
-		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
-			return err
-		}
 		var part commandPart
 		if err := json.Unmarshal(e.Part, &part); err != nil {
 			return r.failCmd(err)
+		}
+		if r.openRouter && part.Type == "reasoning_text" {
+			if rsID, ok := r.nonMsgIdx[e.OutputIndex]; ok && rsID != "" && e.ItemID == rsID {
+				if e.ContentIndex < 0 {
+					return r.failCmd(errors.New("negative content index in command stream"))
+				}
+				return nil
+			}
+		}
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
+			return err
 		}
 		isDone := e.Type == "response.content_part.done"
 		switch part.Type {
@@ -924,7 +937,9 @@ func (r *callReader) commandEvent(e responseEvent) error {
 			} else if item.Status != "" && item.Status != "in_progress" && item.Status != "completed" {
 				return r.failCmd(fmt.Errorf("invalid reasoning item status %q", item.Status))
 			}
-			r.nonMsgIdx[e.OutputIndex] = true
+			if prev, ok := r.nonMsgIdx[e.OutputIndex]; !ok || (prev == "" && item.ID != "") {
+				r.nonMsgIdx[e.OutputIndex] = item.ID
+			}
 		case "message":
 			if item.Role != "" && item.Role != "assistant" {
 				return r.failCmd(fmt.Errorf("unexpected message role %q in command stream", item.Role))

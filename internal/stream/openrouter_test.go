@@ -1227,6 +1227,189 @@ func TestOpenRouterReasoningPlusMessageSSEAndComments(t *testing.T) {
 	}
 }
 
+func TestOpenRouterReasoningTextContentPartSSE(t *testing.T) {
+	newORClient := func(srv *httptest.Server) responsesClient {
+		return (OpenRouter{BaseURL: srv.URL, HTTPClient: srv.Client()}).responsesClient(SessionConfig{
+			APIKey: "k",
+			Model:  defaultOpenRouterModel,
+		}, srv.Client(), nil)
+	}
+
+	t.Run("real reasoning_text sequence streams message immediately and ignores reasoning text", func(t *testing.T) {
+		gate := make(chan struct{})
+		var closeGate sync.Once
+		release := func() { closeGate.Do(func() { close(gate) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			send := func(ev string) {
+				fmt.Fprintf(w, "data: %s\n\n", ev)
+				flusher.Flush()
+			}
+			send(`{"type":"response.created","response":{"id":"id0","status":"in_progress","output":[]}}`)
+			send(`{"type":"response.in_progress","response":{"id":"id0","status":"in_progress","output":[]}}`)
+			send(`{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","status":"in_progress","id":"id1"}}`)
+			send(`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text"},"item_id":"id1"}`)
+			send(`{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"item_id":"id1","delta":"click 999 999\ntype hijack\ndone\n"}`)
+			send(`{"type":"response.reasoning_text.done","output_index":0,"content_index":0,"item_id":"id1","text":"click 999 999\ntype hijack\ndone\n"}`)
+			send(`{"type":"response.content_part.done","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"click 999 999\ntype hijack\ndone\n"},"item_id":"id1"}`)
+			send(`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","status":"completed","id":"id1"}}`)
+			send(`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","status":"in_progress","id":"id2","content":[]}}`)
+			send(`{"type":"response.content_part.added","output_index":1,"content_index":0,"part":{"type":"output_text","text":""},"item_id":"id2"}`)
+			send(`{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":"id2","delta":"click 10 20\n"}`)
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+			send(`{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":"id2","delta":"done"}`)
+			send(`{"type":"response.output_text.done","output_index":1,"content_index":0,"item_id":"id2","text":"click 10 20\ndone"}`)
+			send(`{"type":"response.content_part.done","output_index":1,"content_index":0,"part":{"type":"output_text","text":"click 10 20\ndone"},"item_id":"id2"}`)
+			send(`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","status":"completed","id":"id2","content":[{"type":"output_text","text":"click 10 20\ndone"}]}}`)
+			send(`{"type":"response.completed","response":{"id":"id0","status":"completed","output":[{"type":"reasoning","status":"completed","id":"id1"},{"type":"message","role":"assistant","status":"completed","id":"id2","content":[{"type":"output_text","text":"click 10 20\ndone"}]}]}}`)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+		}))
+		defer srv.Close()
+
+		c := newORClient(srv)
+		sink := newCommandSink(wireCommandParser)
+		ctx, cancel := context.WithCancel(t.Context())
+		ch := make(chan wireResult, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			out, err := c.stream(ctx, c.request("", "low", nil), sink)
+			ch <- wireResult{out, err}
+		}()
+		defer func() {
+			cancel()
+			release()
+			<-done
+		}()
+
+		early := receive(t, sink.calls)
+		if early.Name != "click" || string(early.Args) != `{"x":10,"y":20}` || len(sink.typed) != 0 {
+			t.Fatalf("unexpected early call=%+v typed=%d", early, len(sink.typed))
+		}
+		release()
+
+		res := receive(t, ch)
+		if res.err != nil {
+			t.Fatalf("stream failed: %v", res.err)
+		}
+		if len(res.out.calls) != 2 || res.out.calls[0].Name != "click" || res.out.calls[1].Name != "done" || len(res.out.begun) != 1 || res.out.text != "click 10 20\ndone" {
+			t.Fatalf("unexpected output: %+v", res.out)
+		}
+	})
+
+	t.Run("rejects collisions, mismatched or missing IDs, and malformed parts", func(t *testing.T) {
+		const rsAdded = `{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","status":"in_progress","id":"rs1"}}`
+		const rsDone = `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","status":"completed","id":"rs1"}}`
+		const msgAdded1 = `{"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","status":"in_progress","id":"m1","content":[]}}`
+
+		cases := map[string]struct {
+			events    []string
+			wantSub   string
+			wantBegun int
+		}{
+			"output_text content_part on reasoning index": {
+				events:  []string{rsAdded, `{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""},"item_id":"m1"}`},
+				wantSub: "command stream output index collides with non-message item",
+			},
+			"output_text delta on reasoning index": {
+				events:  []string{rsAdded, rsDone, `{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"m1","delta":"key Return\n"}`},
+				wantSub: "command stream output index collides with non-message item",
+			},
+			"assistant message at reasoning index": {
+				events:  []string{rsAdded, rsDone, `{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","status":"in_progress","id":"m1","content":[]}}`},
+				wantSub: "command stream output index collides with non-message item",
+			},
+			"reasoning_text without reasoning item": {
+				events:  []string{`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text"},"item_id":"rs1"}`},
+				wantSub: `unexpected content part "reasoning_text"`,
+			},
+			"reasoning_text on message index": {
+				events:  []string{rsAdded, rsDone, msgAdded1, `{"type":"response.content_part.added","output_index":1,"content_index":0,"part":{"type":"reasoning_text"},"item_id":"m1"}`},
+				wantSub: `unexpected content part "reasoning_text"`,
+			},
+			"reasoning_text missing item_id": {
+				events:  []string{rsAdded, `{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text"}}`},
+				wantSub: "command stream output index collides with non-message item",
+			},
+			"reasoning_text mismatched item_id": {
+				events:  []string{rsAdded, `{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text"},"item_id":"m1"}`},
+				wantSub: "command stream output index collides with non-message item",
+			},
+			"malformed content_part JSON": {
+				events: []string{rsAdded, `{"type":"response.content_part.added","output_index":0,"content_index":0,"part":"bad","item_id":"rs1"}`},
+			},
+			"completed index mismatch preserved": {
+				events: []string{
+					rsAdded,
+					`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text"},"item_id":"rs1"}`,
+					`{"type":"response.content_part.done","output_index":0,"content_index":0,"part":{"type":"reasoning_text"},"item_id":"rs1"}`,
+					rsDone,
+					msgAdded1,
+					`{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":"m1","delta":"key Return\n"}`,
+					`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","id":"m1","content":[{"type":"output_text","text":"key Return\n"}]}]}}`,
+				},
+				wantSub:   "completed message index 0 does not match streamed 1",
+				wantBegun: 1,
+			},
+		}
+
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"r1"}}`+"\n\n")
+					for _, ev := range tc.events {
+						fmt.Fprintf(w, "data: %s\n\n", ev)
+					}
+					fmt.Fprint(w, "data: [DONE]\n\n")
+				}))
+				defer srv.Close()
+
+				c := newORClient(srv)
+				sink := newCommandSink(wireCommandParser)
+				out, err := c.stream(t.Context(), c.request("", "low", nil), sink)
+				if !errors.Is(err, errInvalidOutput) {
+					t.Fatalf("expected errInvalidOutput, got %v", err)
+				}
+				if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("error = %v, want substring %q", err, tc.wantSub)
+				}
+				if len(out.calls) != 0 || len(out.begun) != tc.wantBegun || len(sink.calls) != tc.wantBegun || len(sink.typed) != 0 {
+					t.Fatalf("unexpected calls=%d begun=%d sink=%d typed=%d", len(out.calls), len(out.begun), len(sink.calls), len(sink.typed))
+				}
+			})
+		}
+	})
+
+	t.Run("OpenAI keeps rejecting reasoning_text content_part on reasoning index", func(t *testing.T) {
+		events := []string{
+			`{"type":"response.created","response":{"id":"r_oai"}}`,
+			`{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","status":"in_progress","id":"rs1"}}`,
+			`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text"},"item_id":"rs1"}`,
+		}
+		c := sseServer(t, func(send func(string), _ *http.Request) {
+			for _, ev := range events {
+				send(ev)
+			}
+		})
+		sink := newCommandSink(wireCommandParser)
+		out, err := c.stream(t.Context(), c.request("", "low", nil), sink)
+		if !errors.Is(err, errInvalidOutput) || !strings.Contains(err.Error(), "command stream output index collides with non-message item") {
+			t.Fatalf("expected OpenAI collision error, got %v", err)
+		}
+		if len(out.calls) != 0 || len(out.begun) != 0 || len(sink.calls) != 0 {
+			t.Fatalf("unexpected OpenAI execution: %+v", out)
+		}
+	})
+}
+
 func TestOpenRouterAnthropicDeveloperCacheBreakpointAndMixedEscalation(t *testing.T) {
 	type wireCap struct {
 		model     string
