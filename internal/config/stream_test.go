@@ -176,6 +176,19 @@ live_loop = false
 		}
 	}
 
+	// OpenRouter preset IDs like @preset/... remain valid for both model and deep_model.
+	presetCfg, err := decode(`provider = "openrouter"
+stt_provider = "inworld"
+model = "@preset/omadive-fast"
+deep_model = "@preset/omadive-deep"
+`)
+	if err != nil || presetCfg.Model != "@preset/omadive-fast" || presetCfg.DeepModel != "@preset/omadive-deep" {
+		t.Fatalf("preset model IDs failed: got=%+v err=%v", presetCfg, err)
+	}
+	if got, err := decode(Template(presetCfg)); err != nil || !reflect.DeepEqual(got, presetCfg) {
+		t.Fatalf("preset model IDs template round-trip failed: got=%+v err=%v", got, err)
+	}
+
 	// Independent model/deep_model selection: changing only one leaves the other intact.
 	onlyFast, err := decode(`provider = "openrouter"
 stt_provider = "inworld"
@@ -458,7 +471,9 @@ func TestTemplateClarifiedSettingComments(t *testing.T) {
 		"# Maximum local JPEG capture rate when the desktop changes (0.001 to 30; default 30 fps).",
 		"# Frames stay local until needed; inference samples screen changes about every 300 ms.",
 		"# stream_fps_max = 30",
-		"You can set model and deep_model independently.",
+		"You can set model and deep_model independently",
+		"@preset/...",
+		"alpha access",
 		`# model = "deepseek/deepseek-v4.1-flash-1214"`,
 		`# deep_model = "deepseek/deepseek-v4.1-flash-1214"`,
 		"none | minimal | low | medium | high | xhigh | max",

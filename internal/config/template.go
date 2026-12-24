@@ -71,14 +71,14 @@ var settings = []setting{
 	{"api_key", "OpenRouter", "Single OpenRouter API key (used for both models and Inworld realtime STT; no 2nd key required). Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
 	{"base_url", "OpenRouter", "OpenRouter API endpoint (default https://openrouter.ai/api/v1)."},
 	{"model", "OpenRouter", `Fast model: does most of the work. It must take images, and speed matters more than
-smarts here: every step waits on it. You can set model and deep_model independently.
-Examples (OpenRouter ids):
+smarts here: every step waits on it. You can set model and deep_model independently
+(OpenRouter model IDs or preset IDs like "@preset/..."). Examples:
   "deepseek/deepseek-v4.1-flash-1214"  DeepSeek V4.1 Flash (default)
   "meta/muse-ember"                    Meta Muse Ember
   "anthropic/claude-haiku-5.5"         Claude Haiku 5.5`},
 	{"deep_model", "OpenRouter", `Escalation model used when the fast model needs a deeper look. Defaults to
 "deepseek/deepseek-v4.1-flash-1214" and can be configured independently from model
-(for example "anthropic/claude-sonnet-5.5").`},
+(model ID or preset ID like "@preset/..."; for example "anthropic/claude-sonnet-5.5").`},
 	{"reasoning", "OpenRouter", "Thinking for the fast model: none | minimal | low | medium | high | xhigh | max. none is fastest."},
 	{"deep_reasoning", "OpenRouter", "Thinking for the deep model: none | minimal | low | medium | high | xhigh | max."},
 	{"provider_sort", "OpenRouter", `OpenRouter provider routing: "latency", "throughput", "price", or "" for OpenRouter's choice.`},
@@ -90,8 +90,9 @@ sticky routing for per-model provider affinity during this daemon run so the pro
 
 	{"stt_provider", "Voice", `OpenRouter speech recognition backend:
   "inworld"  (default for new setups) realtime cloud STT via your OpenRouter key — no local models or 2nd key
+             (sends mic audio through OpenRouter; may require OpenRouter alpha access — choose "local" if unavailable)
   "local"    on-device Parakeet via sherpa-onnx (keeps mic audio local; run ` + "`omadive models download`" + `)
-  "deepgram" explicit legacy Deepgram streaming WebSocket (requires a 2nd Deepgram key and core VAD model)
+  "deepgram" explicit legacy Deepgram streaming WebSocket (sends mic audio to Deepgram; requires a 2nd Deepgram key and core VAD model)
 Older configs without stt_provider stay on "local" so upgrades never start sending mic audio externally.`},
 	{"deepgram_api_key", "Voice", `Second API key needed ONLY for explicit legacy stt_provider = "deepgram". Prefer DEEPGRAM_API_KEY or the keyring.`},
 	{"deepgram_model", "Voice", `Deepgram streaming model (when stt_provider = "deepgram"; e.g. "nova-3", "nova-2").`},
