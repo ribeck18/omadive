@@ -74,6 +74,7 @@ type Event struct {
 	Text  string
 	Value float64
 	Err   error
+	Gen   uint64 // listening session generation (SetAlwaysOn transitions)
 }
 
 type Config struct {
@@ -112,7 +113,8 @@ type Engine struct {
 	tapMu sync.Mutex // serializes live capture with tap replacement
 	tap   func([]byte)
 
-	enabledAt atomic.Int64 // oldest sample eligible for transcription, -1 when muted
+	enabledAt atomic.Int64  // oldest sample eligible for transcription, -1 when muted
+	listenGen atomic.Uint64 // incremented on every SetAlwaysOn transition
 	lifecycle sync.Mutex
 	stopMic   context.CancelFunc
 	workers   sync.WaitGroup
@@ -136,8 +138,9 @@ type Engine struct {
 }
 
 type partialJob struct {
-	from, to int64
-	gen      uint64
+	from, to  int64
+	gen       uint64
+	listenGen uint64
 }
 
 type partialResult struct {
@@ -158,7 +161,9 @@ func New(cfg Config) (*Engine, error) {
 	provider := strings.ToLower(strings.TrimSpace(cfg.STTProvider))
 	switch {
 	case cfg.NoLocalASR:
-		provider = ""
+		if provider != "inworld" {
+			provider = ""
+		}
 	case provider == "" || provider == "local":
 		provider = "local"
 		if !ModelsPresent(cfg.ModelsDir) {
@@ -189,6 +194,8 @@ func New(cfg Config) (*Engine, error) {
 	}
 	if !cfg.AlwaysOn {
 		e.enabledAt.Store(-1)
+	} else {
+		e.listenGen.Store(1)
 	}
 	e.proc = newProcessor(e)
 	if cfg.NoLocalASR {
@@ -233,10 +240,13 @@ func New(cfg Config) (*Engine, error) {
 	return e, nil
 }
 
-// Provider describes the active speech-to-text backend (e.g. "local (parakeet)"
-// or "deepgram (nova-3)").
+// Provider describes the active speech-to-text backend (e.g. "local (parakeet)",
+// "deepgram (nova-3)", "inworld (PCM)", or "direct (PCM)").
 func (e *Engine) Provider() string {
 	if e.cfg.NoLocalASR {
+		if e.cfg.STTProvider == "inworld" {
+			return "inworld (PCM)"
+		}
 		return "direct (PCM)"
 	}
 	if e.useDeepgram {
@@ -255,9 +265,9 @@ func (e *Engine) newUtterance() {
 
 // requestPartial asks the partial worker to transcribe [from, to). Only the
 // newest request is kept; the worker never queues up behind the speaker.
-func (e *Engine) requestPartial(from, to int64) {
+func (e *Engine) requestPartial(from, to int64, listenGen uint64) {
 	e.partMu.Lock()
-	e.partJob = &partialJob{from: from, to: to, gen: e.partGen.Load()}
+	e.partJob = &partialJob{from: from, to: to, gen: e.partGen.Load(), listenGen: listenGen}
 	e.partMu.Unlock()
 	select {
 	case e.partSig <- struct{}{}:
@@ -283,28 +293,28 @@ func (e *Engine) finishLocal(from, to int64) (string, error) {
 	return e.decodeLocal(e.ring.Slice(from, to))
 }
 
-func (e *Engine) emitPartial(raw string, gen uint64) {
+func (e *Engine) emitPartial(raw string, gen, listenGen uint64) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return
 	}
 	e.emitMu.Lock()
 	defer e.emitMu.Unlock()
-	if gen != e.partGen.Load() || !e.AlwaysOn() {
+	if gen != e.partGen.Load() || listenGen != e.listenGen.Load() || !e.AlwaysOn() {
 		return
 	}
 	if text == e.partLastText && gen == e.partLastGen {
 		return
 	}
 	e.partLastText, e.partLastGen = text, gen
-	e.emit(Event{Type: Partial, Text: text})
+	e.emit(Event{Type: Partial, Text: text, Gen: listenGen})
 }
 
-func (e *Engine) startDeepgramStream(from, pos int64) *deepgramStream {
+func (e *Engine) startDeepgramStream(from, pos int64, listenGen uint64) *deepgramStream {
 	gen := e.partGen.Load()
 	preRoll := e.ring.Slice(from, pos)
 	return newDeepgramStream(e.streamCtx, e.dgCfg, preRoll, pos, func(raw string) {
-		e.emitPartial(raw, gen)
+		e.emitPartial(raw, gen, listenGen)
 	})
 }
 
@@ -323,7 +333,7 @@ func (e *Engine) partialLoop() {
 			continue
 		}
 		e.asrMu.Lock()
-		if job.gen != e.partGen.Load() {
+		if job.gen != e.partGen.Load() || job.listenGen != e.listenGen.Load() {
 			e.asrMu.Unlock()
 			continue
 		}
@@ -333,7 +343,7 @@ func (e *Engine) partialLoop() {
 		}
 		e.asrMu.Unlock()
 		if err == nil {
-			e.emitPartial(raw, job.gen)
+			e.emitPartial(raw, job.gen, job.listenGen)
 		}
 	}
 }
@@ -428,6 +438,7 @@ func (e *Engine) SetAlwaysOn(enabled bool) {
 	if enabled == e.AlwaysOn() {
 		return
 	}
+	e.listenGen.Add(1)
 	// Publish the new state and its sample boundary together. Old chunks
 	// can still be queued while a recognizer finishes the previous phrase.
 	if !enabled {
@@ -444,6 +455,10 @@ func (e *Engine) SetAlwaysOn(enabled bool) {
 
 // AlwaysOn reports whether always-on listening is enabled.
 func (e *Engine) AlwaysOn() bool { return e.enabledAt.Load() >= 0 }
+
+// ListenGen returns the monotonic listening-session generation, which advances
+// on every SetAlwaysOn transition so consumers can drop buffered stale events.
+func (e *Engine) ListenGen() uint64 { return e.listenGen.Load() }
 
 // Transcribe runs speech recognition on 16 kHz mono samples.
 func (e *Engine) Transcribe(samples []float32) (string, error) {
