@@ -13,7 +13,8 @@ func TestStreamStatusWireFormat(t *testing.T) {
 	for _, s := range []Status{
 		{Provider: "openai", AlwaysLive: true, StreamConnected: true, StreamFPS: 4.5},
 		{Provider: "openai", StreamConnected: true},
-		{Provider: "openrouter"},
+		{Provider: "openrouter", STT: "inworld", AlwaysLive: true, AlwaysOn: true, StreamConnected: true, StreamFPS: 3.5},
+		{Provider: "openrouter", STT: "local", AlwaysLive: false, AlwaysOn: false},
 	} {
 		data, err := json.Marshal(s)
 		if err != nil {
@@ -24,8 +25,15 @@ func TestStreamStatusWireFormat(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got["provider"] != s.Provider || got["always_live"] != s.AlwaysLive ||
+			got["always_on"] != s.AlwaysOn ||
 			got["stream_connected"] != s.StreamConnected || got["stream_fps"] != s.StreamFPS {
 			t.Errorf("unexpected stream status %s", data)
+		}
+		if s.STT != "" && got["stt"] != s.STT {
+			t.Errorf("unexpected stt in %s", data)
+		}
+		if _, hasUsage := got["usage"]; hasUsage {
+			t.Errorf("unexpected usage in %s", data)
 		}
 	}
 }

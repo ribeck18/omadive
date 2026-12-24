@@ -21,8 +21,8 @@ import (
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/ipc"
-	"github.com/ribeck18/omadive/internal/llm"
 	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/stream"
 	"github.com/ribeck18/omadive/internal/voice"
 )
 
@@ -35,24 +35,18 @@ type Daemon struct {
 	hypr   *hypr.Client
 	dev    *input.Device
 	cdp    *cdp.Client
-	llm    *llm.Client
-	agent  *agent.Agent
 	hands  *agent.Hands
 	voice  *voice.Engine
 	server *ipc.Server
 	usage  *usageMeter // nil unless OpenAI
 
-	mu         sync.Mutex
-	status     ipc.Status
-	taskCancel context.CancelCauseFunc
-	taskID     int
-	lastUse    time.Time
-	shotOpts   screen.Options
-	quit       context.CancelFunc
+	mu       sync.Mutex
+	status   ipc.Status
+	shotOpts screen.Options
+	quit     context.CancelFunc
 
 	started      atomic.Bool
 	direct       *directController
-	live         *liveState // current live session (live_loop), under mu
 	glide        *glidePointer
 	cursorMu     sync.Mutex
 	cursorHidden bool
@@ -84,12 +78,15 @@ func Run(ctx context.Context) error {
 	}
 	d := &Daemon{cfg: cfg, quit: quit}
 	d.exe, _ = os.Executable()
-	d.status = ipc.Status{State: "idle", AlwaysOn: cfg.AlwaysOn && !cfg.Direct(), Provider: cfg.Provider, Model: cfg.ProviderModel(), Since: nowMS(), Pill: pillOf(cfg)}
+	d.status = ipc.Status{State: "idle", Provider: cfg.Provider, Model: cfg.ProviderModel(), Since: nowMS(), Pill: pillOf(cfg)}
 	if cfg.Provider == "openai" {
 		d.usage = newUsageMeter(cfg.ProviderModel(), time.Now())
 	}
 	if cfg.Direct() {
 		d.direct = newDirectController(ctx, d)
+	}
+	if cfg.Provider == "openrouter" && d.direct != nil && d.direct.key != "" {
+		go stream.KeepOpenRouterWarm(ctx, cfg.BaseURL, d.direct.key)
 	}
 	d.shotOpts = screen.Options{MaxWidth: cfg.ShotWidth, MaxHeight: cfg.ShotHeight, Quality: cfg.ShotQuality}
 
@@ -137,15 +134,6 @@ func Run(ctx context.Context) error {
 		}
 	}()
 
-	if d.direct == nil {
-		key := cfg.ResolveAPIKey()
-		d.llm = llm.New(cfg.BaseURL, key)
-		if key == "" {
-			d.fail("no OpenRouter API key: run `omadive setup`")
-		} else {
-			go d.warmLLM(ctx)
-		}
-	}
 	d.cdp = cdp.New(cfg.CDPPort)
 
 	wg.Wait()
@@ -171,23 +159,6 @@ func Run(ctx context.Context) error {
 		},
 	}
 	d.configureDesktopActions()
-	d.agent = &agent.Agent{
-		LLM: d.llm,
-		Settings: agent.Settings{
-			Model: cfg.Model, DeepModel: cfg.DeepModel, Reasoning: cfg.Reasoning,
-			DeepReasoning: cfg.DeepEffort, MaxSteps: cfg.MaxSteps, ProviderSort: cfg.ProviderSort,
-			ProviderOrder: cfg.ProviderOrder, Live: cfg.LiveLoop,
-		},
-		Hands:    d.hands,
-		Shoot:    d.shoot,
-		Describe: d.describe,
-		OnEvent:  d.onAgentEvent,
-		OnTiming: func(t agent.StreamTiming) {
-			log.Printf("openrouter op=%s args=%q exec=%s early=%t failure=%s duplicate=%t",
-				t.Operation, t.Arguments, t.Executed.Sub(t.Received).Round(time.Microsecond), t.Early, t.Failure, t.Replayed)
-		},
-		Pins: agent.LoadPins(config.StatePath("providers.json")),
-	}
 	d.setPrompts(cheats)
 	d.started.Store(true)
 	go d.startVoice(ctx, cfg)
@@ -195,16 +166,12 @@ func Run(ctx context.Context) error {
 	d.steadyOverlay()
 	d.registerBinds()
 	go d.watchHyprland(ctx)
-	if d.llm != nil && d.llm.Key != "" {
-		go d.keepCacheWarm(ctx)
-	}
 	d.refreshReady()
 
 	<-ctx.Done()
 	if d.direct != nil {
 		d.direct.shutdown()
 	}
-	d.stopTask(errors.New("shutting down"))
 	d.endDrive()
 	d.unregisterBinds()
 	if d.dev != nil {
@@ -300,11 +267,8 @@ func (d *Daemon) refreshReady() {
 
 // setupHint explains what is missing, or "" when Omadive is ready.
 func (d *Daemon) setupHint() string {
-	switch {
-	case d.direct != nil && d.direct.key == "":
+	if d.direct != nil && d.direct.key == "" {
 		return "no " + d.cfg.Provider + " API key: run `omadive setup`"
-	case d.direct == nil && (d.llm == nil || d.llm.Key == ""):
-		return "no OpenRouter API key: run `omadive setup`"
 	}
 	return ""
 }
@@ -336,15 +300,6 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 					return ipc.Reply{OK: true, Enabled: &on}
 				}
 				c.mu.Unlock()
-			} else {
-				d.mu.Lock()
-				if !d.started.Load() {
-					on := enable(d.status.AlwaysOn)
-					d.status.AlwaysOn = on
-					d.mu.Unlock()
-					return ipc.Reply{OK: true, Enabled: &on}
-				}
-				d.mu.Unlock()
 			}
 		default:
 			return ipc.Reply{Error: "still starting up"}
@@ -360,29 +315,19 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 		st := d.snapshot()
 		return ipc.Reply{OK: true, Status: &st}
 	case "live", "always_on":
-		if d.direct != nil {
-			return d.direct.live(req.Enabled)
+		if d.direct == nil {
+			return ipc.Reply{Error: "still starting up"}
 		}
-		on := !d.snapshot().AlwaysOn
-		if req.Enabled != nil {
-			on = *req.Enabled
-		}
-		d.setAlwaysOn(on)
-		return ipc.Reply{OK: true, Enabled: &on}
+		return d.direct.live(req.Enabled)
 	case "ask":
 		text := strings.TrimSpace(req.Text)
 		if text == "" {
 			return ipc.Reply{OK: false, Error: "empty request"}
 		}
-		if d.direct != nil {
-			return d.direct.ask(text)
+		if d.direct == nil {
+			return ipc.Reply{Error: "still starting up"}
 		}
-		if agent.IsStop(text) {
-			d.stopAll()
-			return ipc.Reply{OK: true}
-		}
-		go d.runTask(text, "typed")
-		return ipc.Reply{OK: true}
+		return d.direct.ask(text)
 	case "stop", "cancel":
 		d.stopAll()
 		return ipc.Reply{OK: true}
@@ -399,6 +344,7 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.cfg.OpenAIFastMode = cfg.OpenAIFastMode
 			d.cfg.WindowWorkspace = cfg.WindowWorkspace
 			d.cfg.DesktopContext = cfg.DesktopContext
+			d.cfg.LiveLoop = cfg.LiveLoop
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
 			if d.direct != nil {
@@ -417,7 +363,7 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			cheats, haveCheats = d.cheats, d.haveCheats
 			d.mu.Unlock()
 		}
-		if haveCheats && (d.agent != nil || d.direct != nil) {
+		if haveCheats && d.direct != nil {
 			d.setPrompts(cheats)
 		}
 		return ipc.Reply{OK: true}
@@ -427,30 +373,51 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 
 // ---- voice ----
 
+func usesCloudPCM(cfg config.Config) bool {
+	if cfg.Provider == "openrouter" {
+		return cfg.STTProviderName() == "inworld"
+	}
+	return true
+}
+
+func statusSTT(cfg config.Config, eng *voice.Engine) string {
+	if cfg.Provider == "openrouter" {
+		return cfg.STTProviderName()
+	}
+	return eng.Provider()
+}
+
 func (d *Daemon) startVoice(ctx context.Context, cfg config.Config) {
-	provider := cfg.STTProviderName()
-	var dgKey string
-	if d.direct != nil {
-		provider = "direct"
-	} else if provider == "deepgram" {
-		dgKey = cfg.ResolveDeepgramAPIKey()
-		if dgKey == "" {
-			d.fail("no Deepgram API key: set DEEPGRAM_API_KEY, run `omadive setup`, or set deepgram_api_key in config.toml")
+	cloudPCM := usesCloudPCM(cfg)
+	var provider, dgKey string
+	if cloudPCM {
+		if cfg.Provider == "openrouter" {
+			provider = "inworld"
+		} else {
+			provider = "direct"
+		}
+	} else {
+		provider = cfg.STTProviderName()
+		if provider == "deepgram" {
+			dgKey = cfg.ResolveDeepgramAPIKey()
+			if dgKey == "" {
+				d.fail("no Deepgram API key: set DEEPGRAM_API_KEY, run `omadive setup`, or set deepgram_api_key in config.toml")
+				return
+			}
+			if !voice.CoreModelsPresent(cfg.ModelsDir) {
+				d.fail("core speech models missing: run `omadive setup` (typed commands still work)")
+				return
+			}
+		} else if !voice.ModelsPresent(cfg.ModelsDir) {
+			d.fail("speech models missing: run `omadive setup` (typed commands still work)")
 			return
 		}
-		if !voice.CoreModelsPresent(cfg.ModelsDir) {
-			d.fail("core speech models missing: run `omadive setup` (typed commands still work)")
-			return
-		}
-	} else if !voice.ModelsPresent(cfg.ModelsDir) {
-		d.fail("speech models missing: run `omadive setup` (typed commands still work)")
-		return
 	}
 	t0 := time.Now()
 	eng, err := voice.New(voice.Config{
 		ModelsDir:        cfg.ModelsDir,
-		AlwaysOn:         d.snapshot().AlwaysOn,
-		NoLocalASR:       d.direct != nil,
+		AlwaysOn:         false, // directController activates local listening once connected
+		NoLocalASR:       cloudPCM,
 		Threads:          cfg.ASRThreads,
 		Device:           cfg.MicDevice,
 		STTProvider:      provider,
@@ -470,15 +437,10 @@ func (d *Daemon) startVoice(ctx context.Context, cfg config.Config) {
 	}
 	d.mu.Lock()
 	d.voice = eng
-	// Honor a stop or enable that arrived while the voice engine loaded.
-	eng.SetAlwaysOn(d.status.AlwaysOn)
 	d.mu.Unlock()
+	stt := statusSTT(cfg, eng)
 	log.Printf("voice ready in %s (%s)", time.Since(t0).Round(time.Millisecond), eng.Provider())
-	d.setState("", func(s *ipc.Status) { s.STT = eng.Provider() })
-	if d.direct == nil && d.snapshot().State == "error" {
-		d.setState("idle", nil)
-		d.refreshReady()
-	}
+	d.setState("", func(s *ipc.Status) { s.STT = stt })
 	if d.direct != nil {
 		d.direct.voiceReady(eng)
 	}
@@ -499,47 +461,9 @@ func (d *Daemon) onVoice(ev voice.Event) {
 	switch ev.Type {
 	case voice.Level:
 		d.server.Publish(ipc.Event{Type: "level", Value: ev.Value})
-	case voice.Hearing:
-		on := ev.Value > 0
-		if !on {
-			d.cancelLive("nothing heard", "ambient")
-		}
-		d.setState("", func(s *ipc.Status) { s.Hearing = on && s.AlwaysOn })
-	case voice.Partial, voice.Heard:
-		if !d.snapshot().AlwaysOn {
-			return
-		}
-		final := ev.Type == voice.Heard
-		text := strings.TrimSpace(ev.Text)
-		if final {
-			d.setState("", func(s *ipc.Status) { s.Hearing = false })
-			if agent.IsStop(text) {
-				d.stopTask(errors.New("stopped"))
-				d.setState("idle", nil)
-				return
-			}
-			if text == "" {
-				d.cancelLive("nothing heard", "ambient")
-				return
-			}
-		}
-		if text == "" {
-			return
-		}
-		if !d.cfg.LiveLoop {
-			if final {
-				go d.runTask(text, "ambient")
-			}
-			return
-		}
-		// Feed the first words directly to the desktop model. Subsequent
-		// partials and the final transcript belong to the same session.
-		s := d.currentLive("ambient")
-		if s == nil {
-			s = d.startLive("ambient")
-		}
-		if s != nil {
-			d.hear(s, text, final)
+	case voice.Hearing, voice.Partial, voice.Heard:
+		if d.direct != nil {
+			d.direct.onVoice(ev)
 		}
 	case voice.Error:
 		if ev.Err != nil {
@@ -548,128 +472,13 @@ func (d *Daemon) onVoice(ev voice.Event) {
 	}
 }
 
-func (d *Daemon) setAlwaysOn(on bool) {
-	d.mu.Lock()
-	d.status.AlwaysOn = on
-	if !on {
-		d.status.Hearing = false
-	}
-	if d.voice != nil {
-		d.voice.SetAlwaysOn(on)
-	}
-	d.mu.Unlock()
-	if !on {
-		d.stopTask(errors.New("stopped"))
-		d.setState("idle", nil)
-	} else {
-		d.setState("", nil)
-	}
-}
-
 // ---- tasks ----
-
-func (d *Daemon) stopTask(cause error) {
-	d.mu.Lock()
-	cancel := d.taskCancel
-	d.taskCancel = nil
-	d.mu.Unlock()
-	if cancel != nil {
-		cancel(cause)
-	}
-}
 
 func (d *Daemon) stopAll() {
 	if d.direct != nil {
 		off := false
 		d.direct.live(&off)
-		return
 	}
-	d.setAlwaysOn(false)
-}
-
-func (d *Daemon) runTask(text, source string) {
-	if d.agent == nil {
-		d.fail("still starting up")
-		return
-	}
-	if hint := d.setupHint(); hint != "" {
-		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
-		d.fail(hint)
-		return
-	}
-	if d.cfg.LiveLoop {
-		if s := d.startLive(source); s != nil {
-			d.hear(s, text, true)
-		}
-		return
-	}
-	d.mu.Lock()
-	if source == "ambient" && !d.status.AlwaysOn {
-		d.mu.Unlock()
-		return
-	}
-	if d.taskCancel != nil {
-		d.taskCancel(errors.New("replaced by a new request"))
-	}
-	ctx, cancel := context.WithCancelCause(context.Background())
-	d.taskID++
-	id := d.taskID
-	d.taskCancel = cancel
-	d.lastUse = time.Now()
-	d.mu.Unlock()
-	defer func() {
-		cancel(nil)
-		d.mu.Lock()
-		if d.taskID == id {
-			d.taskCancel = nil
-		}
-		d.mu.Unlock()
-	}()
-
-	d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
-	d.setState("thinking", func(s *ipc.Status) { s.Transcript = text; s.Reply = ""; s.Step = 0; s.Model = d.cfg.Model })
-	t0 := time.Now()
-
-	if d.cfg.StopOnMouseMove {
-		d.hands.Rebaseline()
-		go d.watchMouse(ctx, cancel)
-	}
-
-	var res agent.Result
-	var err error
-	kind, act := agent.MatchLocal(text, d.hands.Apps)
-	switch kind {
-	case agent.LocalStop:
-		d.stopAll()
-		return
-	case agent.LocalAction:
-		res, err = d.agent.RunLocal(ctx, text, act)
-	default:
-		res, err = d.agent.Run(ctx, text, nil)
-	}
-	log.Printf("task: %d steps in %s, err=%v", res.Steps, time.Since(t0).Round(time.Millisecond), err)
-
-	d.mu.Lock()
-	current := d.taskID == id
-	d.mu.Unlock()
-	if !current {
-		return // a newer task took over; it owns the state
-	}
-	d.endDrive()
-	if err != nil {
-		cause := context.Cause(ctx)
-		if cause != nil && !errors.Is(cause, context.Canceled) {
-			err = cause
-		}
-		if errors.Is(err, agent.ErrUserMoved) || strings.HasPrefix(err.Error(), "stopped") || strings.HasPrefix(err.Error(), "interrupted") {
-			d.setState("idle", func(s *ipc.Status) { s.Reply = err.Error() })
-			d.server.Publish(ipc.Event{Type: "reply", Text: err.Error()})
-			return
-		}
-		d.fail(friendly(err))
-		return
-	}
-	d.setState("idle", func(s *ipc.Status) { s.Reply = res.Say })
 }
 
 func (d *Daemon) openPointers(ctx context.Context, fast bool) (<-chan struct{}, int, int) {
@@ -870,9 +679,6 @@ func (d *Daemon) watchCursor(ctx context.Context, cancel context.CancelCauseFunc
 func (d *Daemon) onAgentEvent(e agent.Event) {
 	switch e.Kind {
 	case "state":
-		if e.State == "acting" {
-			d.armMouse()
-		}
 		d.setState(e.State, func(s *ipc.Status) { s.Step = e.Step })
 	case "step":
 		d.setState("", func(s *ipc.Status) { s.Step = e.Step; s.Model = e.Model })
@@ -886,106 +692,9 @@ func (d *Daemon) onAgentEvent(e agent.Event) {
 	}
 }
 
-// ---- desktop helpers ----
-
-func (d *Daemon) shoot(ctx context.Context) (*screen.Shot, error) {
-	mon, err := d.hypr.FocusedMonitor()
-	if err != nil {
-		return nil, err
-	}
-	shot, err := screen.Capture(ctx, mon, d.shotOpts)
-	if err != nil && ctx.Err() == nil {
-		// grim occasionally returns nothing under load; one retry is cheap.
-		log.Printf("screenshot: %v (retrying)", err)
-		shot, err = screen.Capture(ctx, mon, d.shotOpts)
-	}
-	return shot, err
-}
-
-func (d *Daemon) describe(ctx context.Context) agent.Env {
-	var env agent.Env
-	if w, err := d.hypr.ActiveWindow(); err == nil && w != nil {
-		env.ActiveWindow = clip(w.Class+" — "+w.Title, 120)
-	}
-	bctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
-	env.Browser = d.cdp.Available(bctx)
-	cancel()
-	return env
-}
-
 // friendly turns provider errors into something a user can act on.
 func friendly(err error) string {
-	var ae *llm.APIError
-	if errors.As(err, &ae) {
-		switch ae.Status {
-		case 401, 403:
-			return "OpenRouter rejected the API key: run `omadive setup`"
-		case 402:
-			return "OpenRouter says the account is out of credits"
-		case 429:
-			return "OpenRouter rate limit hit; try again in a moment"
-		}
-		if ae.Status >= 500 {
-			return fmt.Sprintf("OpenRouter is having trouble (HTTP %d); try again", ae.Status)
-		}
-	}
 	return err.Error()
-}
-
-func clip(s string, n int) string {
-	if len([]rune(s)) <= n {
-		return s
-	}
-	return string([]rune(s)[:n]) + "…"
-}
-
-// ---- warm connections ----
-
-func (d *Daemon) warmLLM(ctx context.Context) {
-	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	info, err := d.llm.Warm(wctx)
-	cancel()
-	if err != nil {
-		var ae *llm.APIError
-		if errors.As(err, &ae) && (ae.Status == 401 || ae.Status == 403) {
-			d.fail("OpenRouter rejected the API key: run `omadive setup`")
-		} else {
-			log.Printf("openrouter warmup: %v", err)
-		}
-	} else {
-		log.Printf("openrouter connection warm (key %q)", info.Label)
-	}
-	d.llm.KeepWarm(ctx, 50*time.Second)
-}
-
-// keepCacheWarm primes the prompt cache (system prompt + tools) at startup
-// and keeps it alive while Omadive is in active use, so the first request of a
-// task reads the long prefix from cache instead of re-processing it.
-func (d *Daemon) keepCacheWarm(ctx context.Context) {
-	prime := func() {
-		pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		if err := d.agent.Prime(pctx); err != nil {
-			log.Printf("cache prime: %v", err)
-		}
-	}
-	time.Sleep(2 * time.Second)
-	prime()
-	t := time.NewTicker(4*time.Minute + 30*time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			d.mu.Lock()
-			active := time.Since(d.lastUse) < 30*time.Minute && d.taskCancel == nil
-			d.mu.Unlock()
-			if active {
-				prime()
-			}
-		}
-	}
 }
 
 // ---- Hyprland binds (runtime only; nothing is written to the user's config) ----

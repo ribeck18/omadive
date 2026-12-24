@@ -2,10 +2,12 @@ package daemon
 
 import (
 	"context"
+	"image"
 	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -399,4 +401,29 @@ func nearWarpTarget(x, y float64, w *hypr.Window, m *hypr.Monitor) bool {
 		}
 	}
 	return false
+}
+
+// companionOn returns where the floating companion sits on m: it animates
+// while listening, which must not count as the screen changing.
+func (d *Daemon) companionOn(m hypr.Monitor) []image.Rectangle {
+	d.mu.Lock()
+	enabled, pos := d.cfg.PillEnabled, d.cfg.PillPosition
+	d.mu.Unlock()
+	if !enabled {
+		return nil
+	}
+	lw, lh := m.LogicalSize()
+	const bw, bh = 220, 112 // Pill.qml boxW/boxH
+	x := m.X + int(lw-bw)/2
+	y := m.Y + int(lh) - bh
+	if strings.HasPrefix(pos, "top") {
+		y = m.Y
+	}
+	switch {
+	case strings.HasSuffix(pos, "left"):
+		x = m.X
+	case strings.HasSuffix(pos, "right"):
+		x = m.X + int(lw) - bw
+	}
+	return []image.Rectangle{image.Rect(x, y, x+bw, y+bh)}
 }

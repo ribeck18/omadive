@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -72,6 +73,12 @@ func decisionLine(provider string, m stream.DecisionTiming) string {
 	if m.Effort != "" {
 		fmt.Fprintf(&b, " effort=%s", safeLogField(m.Effort))
 	}
+	if m.Model != "" {
+		fmt.Fprintf(&b, " model=%s", safeModelField(m.Model))
+	}
+	if m.Provider != "" {
+		fmt.Fprintf(&b, " provider=%q", safeBoundedText(m.Provider, 64))
+	}
 	// Unmarked usage that arrives late belongs to a cancelled look.
 	if m.DrainCause == "failed" {
 		b.WriteString(" drain_for=failed")
@@ -83,6 +90,7 @@ func decisionLine(provider string, m stream.DecisionTiming) string {
 	appendTokenField(&b, "cache_write", m.CacheWriteTokens)
 	appendTokenField(&b, "reasoning", m.ReasoningTokens)
 	appendTokenField(&b, "total", m.TotalTokens)
+	appendCostField(&b, m.CostUSD)
 	fmt.Fprintf(&b, " calls=%q words=%q", strings.Join(m.Calls, ","), lastWords(m.Words))
 	return b.String()
 }
@@ -96,11 +104,45 @@ func safeLogField(s string) string {
 	return s
 }
 
+func safeModelField(s string) string {
+	if len(s) == 0 || len(s) > 128 {
+		return "unspecified"
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == '/' || r == ':') {
+			return "unspecified"
+		}
+	}
+	return s
+}
+
+func safeBoundedText(s string, limit int) string {
+	var clean []rune
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		clean = append(clean, r)
+	}
+	trimmed := strings.TrimSpace(string(clean))
+	if r := []rune(trimmed); len(r) > limit {
+		return string(r[:limit]) + "…"
+	}
+	return trimmed
+}
+
 func appendTokenField(b *strings.Builder, name string, n *int) {
 	if n == nil || *n < 0 {
 		return
 	}
 	fmt.Fprintf(b, " %s=%d", name, *n)
+}
+
+func appendCostField(b *strings.Builder, usd *float64) {
+	if usd == nil || math.IsNaN(*usd) || math.IsInf(*usd, 0) || *usd < 0 || *usd > 1e6 {
+		return
+	}
+	fmt.Fprintf(b, " cost_usd=%.6f", *usd)
 }
 
 // The heard lines have the whole request. The end of it is enough to tell

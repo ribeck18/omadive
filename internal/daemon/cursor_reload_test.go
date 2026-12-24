@@ -253,7 +253,7 @@ func TestCursorReloadUpdatesHandsAndPointerPacingLive(t *testing.T) {
 	}
 }
 
-func TestCursorReloadPreservesOpenRouterPacing(t *testing.T) {
+func TestCursorReloadUpdatesOpenRouterFastPacing(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	c := config.Default()
 	c.Provider = "openrouter"
@@ -280,20 +280,10 @@ func TestCursorReloadPreservesOpenRouterPacing(t *testing.T) {
 	}
 	d.started.Store(true)
 
-	// Reload config with fast_cursor=true (and even provider="openai" pending restart):
-	// an active OpenRouter daemon must keep slow OpenRouter pacing and glides.
-	c.FastCursor = true
-	c.Provider = "openai"
-	if err := config.Save(c); err != nil {
-		t.Fatal(err)
-	}
-	if rep := d.handle(ipc.Request{Cmd: "config_reload"}); !rep.OK {
-		t.Fatalf("config_reload: %+v", rep)
-	}
+	// Starts with fast_cursor=false: animated glide and non-fast pacing.
 	if d.fastPacing() {
-		t.Fatal("OpenRouter daemon enabled fast pacing after config_reload")
+		t.Fatal("OpenRouter daemon enabled fast pacing while fast_cursor=false")
 	}
-
 	shot := testDaemonShot()
 	click := agent.Action{Op: "click", X: f64(600), Y: f64(400)}
 	if _, err := d.hands.Exec(t.Context(), click, shot); err != nil {
@@ -304,13 +294,47 @@ func TestCursorReloadPreservesOpenRouterPacing(t *testing.T) {
 	}
 	moves, lastMoveAt := hc.resetMoves()
 	if moves < 2 {
-		t.Fatalf("OpenRouter daemon sent %d cursor moves, want animated glide (>=2)", moves)
+		t.Fatalf("OpenRouter daemon with fast_cursor=false sent %d cursor moves, want animated glide (>=2)", moves)
 	}
 	if got := kb.takeFasts(); !slices.Equal(got, []bool{false, false}) {
 		t.Fatalf("OpenRouter Commands fast = %v, want [false false]", got)
 	}
 	if gap := kb.lastClickAt().Sub(lastMoveAt); gap < 10*time.Millisecond {
 		t.Fatalf("OpenRouter click fired only %s after move, expected ~12ms settle", gap)
+	}
+
+	// Reload config with fast_cursor=true: OpenRouter uses the same direct fast
+	// loop and picks up fast_cursor live without adopting a pending provider switch.
+	c.FastCursor = true
+	c.Provider = "openai"
+	if err := config.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	if rep := d.handle(ipc.Request{Cmd: "config_reload"}); !rep.OK {
+		t.Fatalf("config_reload: %+v", rep)
+	}
+	if !d.fastPacing() {
+		t.Fatal("OpenRouter daemon did not enable fast pacing after config_reload")
+	}
+	d.mu.Lock()
+	gotProvider := d.cfg.Provider
+	d.mu.Unlock()
+	if gotProvider != "openrouter" {
+		t.Fatalf("provider changed during config_reload: got %q, want openrouter", gotProvider)
+	}
+
+	if _, err := d.hands.Exec(t.Context(), click, shot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.hands.Exec(t.Context(), agent.Action{Op: "key", Keys: "ctrl+l"}, shot); err != nil {
+		t.Fatal(err)
+	}
+	moves, _ = hc.resetMoves()
+	if moves != 1 {
+		t.Fatalf("OpenRouter daemon with reloaded fast_cursor=true sent %d cursor moves, want 1 warp", moves)
+	}
+	if got := kb.takeFasts(); !slices.Equal(got, []bool{true, true}) {
+		t.Fatalf("reloaded OpenRouter Commands fast = %v, want [true true]", got)
 	}
 }
 
