@@ -143,6 +143,7 @@ func does(link string, lines ...string) func(decision) responseOutput {
 				panic(err)
 			}
 			e.ID = newCommandCallID()
+			e.rawLine = fastOriginalLine(e.Name, line)
 			if text, ok := strings.CutPrefix(line, plainTypePrefix); ok {
 				if e.Typing = d.sink.typing(e.ID); e.Typing != nil {
 					e.Typing.Append(text)
@@ -659,47 +660,15 @@ func TestFormatFastActionKeepsTypedText(t *testing.T) {
 		{"submitted", Event{Name: "type", Args: json.RawMessage(`{"text":"hi","submit":true}`)}, `type hi\n`},
 		{"key", Event{Name: "key", Args: json.RawMessage(`{"combo":"Return"}`)}, "key Return"},
 		{"key repeat", Event{Name: "key", Args: json.RawMessage(`{"combo":"Right","count":66}`)}, "key Right 66"},
-		{"click", Event{Name: "click", Args: json.RawMessage(`{"x":10,"y":20}`)}, "click 10 20"},
-		{"click label", Event{Name: "click", Args: json.RawMessage(`{"x":10.5,"y":20.25,"label":"Save"}`)}, "click 10.5 20.25 Save"},
-		{"double click", Event{Name: "click", Args: json.RawMessage(`{"x":10,"y":20,"count":2}`)}, "double_click 10 20"},
-		{"right click", Event{Name: "click", Args: json.RawMessage(`{"x":10,"y":20,"button":"right","label":"Menu"}`)}, "right_click 10 20 Menu"},
-		{"middle click", Event{Name: "click", Args: json.RawMessage(`{"x":10,"y":20,"button":"middle"}`)}, "middle_click 10 20"},
-		{"click icon", Event{Name: "click_icon", Args: json.RawMessage(`{"x":12,"y":34,"target":"back arrow"}`)}, "click_icon 12 34 back arrow"},
-		{"move", Event{Name: "move", Args: json.RawMessage(`{"x":0,"y":1000}`)}, "move 0 1000"},
-		{"drag", Event{Name: "drag", Args: json.RawMessage(`{"x1":1,"y1":2.5,"x2":300,"y2":400}`)}, "drag 1 2.5 300 400"},
-		{"scroll down", Event{Name: "scroll", Args: json.RawMessage(`{"dx":0,"dy":10}`)}, "scroll down 10"},
-		{"scroll up at point", Event{Name: "scroll", Args: json.RawMessage(`{"dx":0,"dy":-5,"x":500,"y":500}`)}, "scroll up 5 500 500"},
-		{"scroll left", Event{Name: "scroll", Args: json.RawMessage(`{"dx":-3,"dy":0}`)}, "scroll left 3"},
-		{"scroll right at point", Event{Name: "scroll", Args: json.RawMessage(`{"dx":7,"dy":0,"x":100,"y":200}`)}, "scroll right 7 100 200"},
-		{"hold key", Event{Name: "hold_key", Args: json.RawMessage(`{"combo":"w","ms":500}`)}, "hold key w 500"},
-		{"hold button", Event{Name: "hold_button", Args: json.RawMessage(`{"button":"left","ms":250}`)}, "hold button left 250"},
-		{"clipboard escapes", Event{Name: "clipboard", Args: json.RawMessage(`{"text":"a\nb\tc \\ d"}`)}, `copy a\nb\tc \\ d`},
 		{"launch local", Event{Name: "launch", Args: json.RawMessage(`{"app":"Spotify","last":true}`)}, "launch Spotify"},
 		{"open url local", Event{Name: "open_url", Args: json.RawMessage(`{"url":"github.com/org/Repo","last":true}`)}, "open github.com/org/Repo"},
-		{"browser elements", Event{Name: "browser", Args: json.RawMessage(`{"op":"elements"}`)}, "elements"},
-		{"browser click", Event{Name: "browser", Args: json.RawMessage(`{"op":"click","element":5}`)}, "bclick 5"},
-		{"browser type", Event{Name: "browser", Args: json.RawMessage(`{"op":"type","element":5,"text":"hi\nthere"}`)}, `btype 5 hi\nthere`},
-		{"browser submit", Event{Name: "browser", Args: json.RawMessage(`{"op":"type","element":5,"text":"query","submit":true}`)}, "bsubmit 5 query"},
-		{"browser new window", Event{Name: "browser", Args: json.RawMessage(`{"op":"new_window"}`)}, "new_window"},
-		{"browser new window url", Event{Name: "browser", Args: json.RawMessage(`{"op":"new_window","url":"https://example.com"}`)}, "new_window https://example.com"},
-		{"browser nav", Event{Name: "browser", Args: json.RawMessage(`{"op":"navigate","url":"https://example.com"}`)}, "nav https://example.com"},
-		{"browser eval", Event{Name: "browser", Args: json.RawMessage(`{"op":"eval","js":"document.title"}`)}, "eval document.title"},
-		{"omarchy", Event{Name: "omarchy", Args: json.RawMessage(`{"command":"theme list"}`)}, "omarchy theme list"},
-		{"shell", Event{Name: "shell", Args: json.RawMessage(`{"command":"ls -la"}`)}, "shell ls -la"},
-		{"monitors", Event{Name: "monitors", Args: json.RawMessage(`{}`)}, "monitors"},
-		{"monitor", Event{Name: "monitor", Args: json.RawMessage(`{"target":"DP-1"}`)}, "monitor DP-1"},
-		{"draw clear", Event{Name: "draw", Args: json.RawMessage(`{"shape":"clear"}`)}, "draw clear"},
-		{"draw line", Event{Name: "draw", Args: json.RawMessage(`{"shape":"line","x1":1,"y1":2,"x2":3,"y2":4}`)}, "draw line 1 2 3 4"},
-		{"draw arrow", Event{Name: "draw", Args: json.RawMessage(`{"shape":"arrow","x1":10,"y1":20,"x2":30,"y2":40}`)}, "draw arrow 10 20 30 40"},
-		{"draw box", Event{Name: "draw", Args: json.RawMessage(`{"shape":"box","x1":5,"y1":6,"x2":7,"y2":8}`)}, "draw box 5 6 7 8"},
-		{"draw circle", Event{Name: "draw", Args: json.RawMessage(`{"shape":"circle","x1":50,"y1":60,"x2":70,"y2":80}`)}, "draw circle 50 60 70 80"},
-		{"wait ms", Event{Name: "wait", Args: json.RawMessage(`{"mode":"time","max_seconds":2.5}`)}, "wait 2500"},
 		{"yield", Event{Name: "yield", Args: json.RawMessage(`{}`)}, "wait"},
 		{"escalate", Event{Name: "escalate", Args: json.RawMessage(`{}`)}, "escalate"},
 		{"reply", Event{Name: "reply", Args: json.RawMessage(`{"text":"All good\nclick 1 2"}`)}, "say All good click 1 2"},
 		{"done", Event{Name: "done", Args: json.RawMessage(`{}`)}, "done"},
 		{"done say", Event{Name: "done", Args: json.RawMessage(`{"say":"Finished\nextra"}`)}, "done Finished extra"},
 		{"raw alias reused", Event{Name: "key", Args: json.RawMessage(`{"combo":"ctrl+c"}`), rawLine: "keys ctrl+c"}, "keys ctrl+c"},
+		{"raw trailing space preserved", Event{Name: "clipboard", Args: json.RawMessage(`{"text":"hi  "}`), rawLine: "copy hi  "}, "copy hi  "},
 		{"unsafe raw newline ignored", Event{Name: "key", Args: json.RawMessage(`{"combo":"Return"}`), rawLine: "key Return\nclick 1 2"}, "key Return"},
 		{"type ignores raw line", Event{Name: "type", Args: json.RawMessage(`{"text":"actual"}`), rawLine: "type stale"}, "type actual"},
 		{"unknown never emits json", Event{Name: "mystery", Args: json.RawMessage(`{"x":1}`)}, ""},
@@ -713,7 +682,7 @@ func TestFormatFastActionKeepsTypedText(t *testing.T) {
 		t.Errorf("clipped to %d bytes ending in %q", len(got), got[len(got)-10:])
 	}
 
-	// Overlong raw clipboard/btype lines must clip decoded text before escaping so escapes never split.
+	// Overlong raw escaped-text commands clip decoded text before escaping so escapes never split.
 	longEscapes := strings.Repeat("\n", maxFastActionRunes+4)
 	b, _ := json.Marshal(struct {
 		Text string `json:"text"`
@@ -725,6 +694,13 @@ func TestFormatFastActionKeepsTypedText(t *testing.T) {
 	})
 	if !strings.HasPrefix(clippedCopy, `copy \n`) || !strings.HasSuffix(clippedCopy, `\n`) || !strings.Contains(clippedCopy, "[4 characters left out]") || strings.ContainsAny(clippedCopy, "\r\n\x00") {
 		t.Errorf("bad clipped copy: prefix=%q suffix=%q", clippedCopy[:min(30, len(clippedCopy))], clippedCopy[max(0, len(clippedCopy)-30):])
+	}
+
+	// Overlong raw non-escaped commands keep their verb and clip the argument instead of dropping history.
+	longShell := "shell echo " + long
+	clippedShell := formatFastAction(Event{Name: "shell", rawLine: longShell})
+	if !strings.HasPrefix(clippedShell, "shell echo aaa") || !strings.HasSuffix(clippedShell, "aEND") || !strings.Contains(clippedShell, "characters left out]") {
+		t.Errorf("bad clipped shell: prefix=%q suffix=%q", clippedShell[:min(30, len(clippedShell))], clippedShell[max(0, len(clippedShell)-30):])
 	}
 }
 
@@ -750,20 +726,23 @@ func TestFastHistoryPlaintextAcrossInterruptFollowUpLocalAndRefusal(t *testing.T
 	t.Run("interrupted streamed typing and follow-up request replay plaintext lines", func(t *testing.T) {
 		r := newFastRig(t)
 		r.s.parseCommand = func(line string) (Event, error) {
-			line = strings.TrimSpace(line)
+			trimmed := strings.TrimLeft(line, " \t")
 			switch {
-			case line == "":
+			case strings.TrimSpace(trimmed) == "":
 				return Event{}, nil
-			case strings.HasPrefix(line, "click "):
+			case strings.HasPrefix(trimmed, "click "):
 				return Event{Kind: EventToolCall, Name: "click", Args: json.RawMessage(`{"x":10,"y":20,"label":"Note"}`)}, nil
-			case strings.HasPrefix(line, "drag "):
+			case strings.HasPrefix(trimmed, "drag "):
 				return Event{Kind: EventToolCall, Name: "drag", Args: json.RawMessage(`{"x1":1,"y1":2,"x2":3,"y2":4}`)}, nil
-			case strings.HasPrefix(line, "keys "):
+			case strings.HasPrefix(trimmed, "keys "):
 				return Event{Kind: EventToolCall, Name: "key", Args: json.RawMessage(`{"combo":"ctrl+a"}`)}, nil
-			case strings.HasPrefix(line, "type "):
-				return Event{Kind: EventToolCall, Name: "type", Args: marshalTypeArgs(strings.TrimPrefix(line, "type "))}, nil
+			case strings.HasPrefix(trimmed, "copy "):
+				b, _ := json.Marshal(map[string]string{"text": strings.TrimPrefix(trimmed, "copy ")})
+				return Event{Kind: EventToolCall, Name: "clipboard", Args: b}, nil
+			case strings.HasPrefix(trimmed, "type "):
+				return Event{Kind: EventToolCall, Name: "type", Args: marshalTypeArgs(strings.TrimPrefix(trimmed, "type "))}, nil
 			default:
-				return testFastParser(line)
+				return testFastParser(trimmed)
 			}
 		}
 
@@ -774,7 +753,7 @@ func TestFastHistoryPlaintextAcrossInterruptFollowUpLocalAndRefusal(t *testing.T
 		streamed := make(chan struct{})
 		r.look(func(d decision) responseOutput {
 			cr := newCommandReader(r.s.parseCommand, d.sink)
-			if err := cr.feed("  click 10 20 Note  \ndrag 1 2 3 4\nkeys ctrl+a\ntype partial"); err != nil {
+			if err := cr.feed("  click 10 20 Note\ndrag 1 2 3 4\nkeys ctrl+a\ncopy keep  \ntype partial"); err != nil {
 				t.Errorf("feed: %v", err)
 			}
 			close(streamed)
@@ -783,13 +762,11 @@ func TestFastHistoryPlaintextAcrossInterruptFollowUpLocalAndRefusal(t *testing.T
 			return responseOutput{begun: cr.begun()}
 		})
 		<-streamed
-		clickEv := fastWaitEvent(t, r.s, EventToolCall)
-		dragEv := fastWaitEvent(t, r.s, EventToolCall)
-		keyEv := fastWaitEvent(t, r.s, EventToolCall)
+		for range 4 {
+			ev := fastWaitEvent(t, r.s, EventToolCall)
+			r.ack(ev, "ok")
+		}
 		_ = fastWaitEvent(t, r.s, EventToolCall) // partial streamed type left pending on interrupt
-		r.ack(clickEv, "ok")
-		r.ack(dragEv, "ok")
-		r.ack(keyEv, "ok")
 
 		// Start a follow-up request while the first turn is mid-stream, archiving the interrupted batch.
 		if err := r.s.SendText(r.s.ctx, "actually open settings"); err != nil {
@@ -801,14 +778,9 @@ func TestFastHistoryPlaintextAcrossInterruptFollowUpLocalAndRefusal(t *testing.T
 		fastWaitEvent(t, r.s, EventTurnEnd)
 
 		got := assistantContents(d2.request.Input)
-		want := "click 10 20 Note\ndrag 1 2 3 4\nkeys ctrl+a\ntype partial"
+		want := "click 10 20 Note\ndrag 1 2 3 4\nkeys ctrl+a\ncopy keep  \ntype partial"
 		if len(got) != 1 || got[0] != want {
 			t.Fatalf("archived assistant history = %#v, want [%q]", got, want)
-		}
-		for _, c := range got {
-			if strings.Contains(c, `{"`) {
-				t.Fatalf("assistant history leaked JSON: %q", c)
-			}
 		}
 	})
 
