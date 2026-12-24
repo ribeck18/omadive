@@ -249,8 +249,10 @@ func NewProvider(name string) (Provider, error) {
 	}
 }
 
-// Validate checks both authentication and model setup without sending media.
-// OpenAI is checked by OpenAI.Validate; OpenRouter by OpenRouter.Validate.
+// Validate checks provider access without sending media.
+// OpenAI checks transcription and Responses model setup via OpenAI.Validate.
+// OpenRouter checks API key authentication via OpenRouter.Validate (GET /key),
+// not Inworld realtime or model access.
 func Validate(ctx context.Context, name string, cfg SessionConfig) error {
 	p, err := NewProvider(name)
 	if err != nil {

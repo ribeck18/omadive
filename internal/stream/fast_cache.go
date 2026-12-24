@@ -14,7 +14,7 @@ var explicitCache = map[string]string{"mode": "explicit"}
 func (req *responseRequest) addFastPrefix(prompt string, memory *Memory) (hasPast bool, version uint64) {
 	if prompt != "" {
 		if req.openRouter {
-			req.Input = append(req.Input, openRouterDeveloperMessage(prompt))
+			req.Input = append(req.Input, openRouterDeveloperMessage(req.Model, prompt))
 		} else {
 			req.Input = append(req.Input, fastDeveloperMessage(prompt))
 			if req.Model == terraModel {

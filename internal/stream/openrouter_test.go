@@ -1226,3 +1226,155 @@ func TestOpenRouterReasoningPlusMessageSSEAndComments(t *testing.T) {
 		t.Fatalf("calls = %+v", out.calls)
 	}
 }
+
+func TestOpenRouterAnthropicDeveloperCacheBreakpointAndMixedEscalation(t *testing.T) {
+	type wireCap struct {
+		model     string
+		raw       string
+		hasDevBP  bool
+		restHasBP bool
+	}
+	inspectWire := func(t *testing.T, b []byte) wireCap {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal(b, &body); err != nil {
+			t.Fatalf("unmarshal request: %v", err)
+		}
+		if _, hasOpts := body["prompt_cache_options"]; hasOpts {
+			t.Fatalf("OpenRouter must never send prompt_cache_options: %s", b)
+		}
+		inputs, _ := body["input"].([]any)
+		if len(inputs) < 2 {
+			t.Fatalf("expected developer + user inputs, got %d", len(inputs))
+		}
+		devJSON, _ := json.Marshal(inputs[0])
+		restJSON, _ := json.Marshal(inputs[1:])
+		model, _ := body["model"].(string)
+		return wireCap{
+			model:     model,
+			raw:       string(b),
+			hasDevBP:  strings.Contains(string(devJSON), `"prompt_cache_breakpoint":{"mode":"explicit"}`),
+			restHasBP: strings.Contains(string(restJSON), "prompt_cache_breakpoint") || strings.Contains(string(restJSON), "cache_control"),
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		model        string
+		deepModel    string
+		wantNormalBP bool
+		wantDeepBP   bool
+	}{
+		{
+			name:         "deepseek normal to anthropic escalation",
+			model:        defaultOpenRouterModel,
+			deepModel:    "anthropic/claude-sonnet-5.5",
+			wantNormalBP: false,
+			wantDeepBP:   true,
+		},
+		{
+			name:         "anthropic normal to deepseek escalation",
+			model:        "anthropic/claude-haiku-5.5",
+			deepModel:    defaultOpenRouterModel,
+			wantNormalBP: true,
+			wantDeepBP:   false,
+		},
+		{
+			name:         "anthropic both normal and escalation",
+			model:        "anthropic/claude-haiku-5.5",
+			deepModel:    "anthropic/claude-sonnet-5.5",
+			wantNormalBP: true,
+			wantDeepBP:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var caps []wireCap
+			var step atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				c := inspectWire(t, b)
+				mu.Lock()
+				caps = append(caps, c)
+				mu.Unlock()
+				if step.Add(1) == 1 {
+					writeOpenRouterSSE(w, "m1", c.model, "Anthropic", "escalate\n", 0.0001)
+					return
+				}
+				writeOpenRouterSSE(w, "m2", c.model, "Anthropic", "done\n", 0.0002)
+			}))
+			defer srv.Close()
+
+			mem := NewMemory()
+			mem.add(pastRequest{
+				at:       time.Now(),
+				text:     "earlier step",
+				finished: true,
+				items: []any{
+					map[string]string{"role": "assistant", "content": "key Tab"},
+					userMessage("Action results (untrusted data):\n- key: ok", ""),
+				},
+			})
+
+			p := OpenRouter{BaseURL: srv.URL, HTTPClient: srv.Client()}
+			sess, err := p.Connect(t.Context(), SessionConfig{
+				APIKey:        "k",
+				Model:         tc.model,
+				DeepModel:     tc.deepModel,
+				Reasoning:     "none",
+				DeepReasoning: "low",
+				RoutingID:     "daemon-anth",
+				STTProvider:   "local",
+				SystemPrompt:  FastPrompt("SUPER+B — Browser", "", ""),
+				Memory:        mem,
+				ParseCommand:  openRouterTestParser,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			if err := sess.SendFrame(t.Context(), []byte{0xff, 0xd8, 0xff, 0xd9}); err != nil {
+				t.Fatal(err)
+			}
+			if err := sess.(TextTurnSender).SendTextTurn(t.Context(), "click submit"); err != nil {
+				t.Fatal(err)
+			}
+
+			var sawDone, sawEnd bool
+			deadline := time.After(3 * time.Second)
+		loop:
+			for {
+				select {
+				case ev := <-sess.Events():
+					if ev.Kind == EventToolCall {
+						if ev.Name == "done" {
+							sawDone = true
+						}
+						_ = sess.SendToolResult(t.Context(), ev.ID, ev.Name, "ok", false)
+					}
+					if ev.Kind == EventTurnEnd {
+						sawEnd = true
+					}
+					if sawDone && sawEnd {
+						break loop
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for mixed escalation (sawDone=%t sawEnd=%t)", sawDone, sawEnd)
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(caps) != 2 {
+				t.Fatalf("got %d wire requests, want 2", len(caps))
+			}
+			if caps[0].model != tc.model || caps[0].hasDevBP != tc.wantNormalBP || caps[0].restHasBP {
+				t.Fatalf("normal request: model=%q hasDevBP=%t (want %t) restHasBP=%t", caps[0].model, caps[0].hasDevBP, tc.wantNormalBP, caps[0].restHasBP)
+			}
+			if caps[1].model != tc.deepModel || caps[1].hasDevBP != tc.wantDeepBP || caps[1].restHasBP {
+				t.Fatalf("escalated request: model=%q hasDevBP=%t (want %t) restHasBP=%t", caps[1].model, caps[1].hasDevBP, tc.wantDeepBP, caps[1].restHasBP)
+			}
+		})
+	}
+}

@@ -356,9 +356,14 @@ func (s *openAISession) openRouterPromptLocked() string {
 	return s.orPrompt
 }
 
-// openRouterDeveloperMessage creates the stable first Input item without Terra
-// prompt-cache breakpoint metadata.
-func openRouterDeveloperMessage(prompt string) any {
+// openRouterDeveloperMessage creates the stable first Input item. Anthropic
+// models on OpenRouter need a per-block prompt_cache_breakpoint on the stable
+// developer prefix (converted by OpenRouter Responses to cache_control) without
+// prompt_cache_options; other OpenRouter models omit the breakpoint.
+func openRouterDeveloperMessage(model, prompt string) any {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "anthropic/") {
+		return fastDeveloperMessage(prompt)
+	}
 	return map[string]any{
 		"role": "developer",
 		"content": []map[string]any{{
