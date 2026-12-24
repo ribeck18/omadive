@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +26,7 @@ type liveResponses struct {
 	retry      time.Time
 	noSteering bool
 	lanes      *fastLanes // concurrent looks, nil unless this is a fast session
+	prefix     warmPrefix // under openAISession.mu
 }
 
 type responseConn struct {
@@ -424,7 +424,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 	depth := 1
 	if p := d.parent; p.id != "" && p.id == w.lastID && p.depth < maxLiveChain && (len(p.results) > 0 || len(d.delta) > 0) {
 		create.Previous = p.id
-		create.Input = append(slices.Clone(p.results), d.delta...)
+		create.Input = d.linkedInput()
 		depth += p.depth
 	}
 	calls := newCallReader(d.sink)

@@ -13,11 +13,12 @@ func fastPrefillRig(t *testing.T) (*laneRig, *openAISession, laneRequest) {
 	s.live = r.w
 	s.client = r.s.client
 	s.live.ready = closedChan()
-	s.memory.add(pastRequest{at: time.Now(), text: "past-memory", id: "prev"})
+	// The transcript of an earlier request is still missing.
+	s.memory.add(pastRequest{at: time.Now(), id: "prev"})
 	fastSpeakStart(t, s, "a")
 	fastWaitEvent(t, s, EventSpeechStart)
 	p := r.nextLook()
-	if p.Generate == nil || *p.Generate || p.Stream == "" || p.Previous != "" || !strings.Contains(p.raw, "my prompt") || !strings.Contains(p.raw, "past-memory") || !strings.Contains(p.raw, "prompt_cache_breakpoint") || strings.Contains(p.raw, "tools") || strings.Contains(p.raw, "image") {
+	if p.Generate == nil || *p.Generate || p.Stream == "" || p.Previous != "" || !strings.Contains(p.raw, "my prompt") || !strings.Contains(p.raw, "prompt_cache_breakpoint") || strings.Contains(p.raw, "tools") || strings.Contains(p.raw, "image") {
 		t.Fatalf("bad prefill %s", p.raw)
 	}
 	return r, s, p
@@ -77,6 +78,7 @@ func TestPrefillRequiresCurrentContext(t *testing.T) {
 			case "memory":
 				s.memory.amend("prev", "updated-memory")
 			case "expiry":
+				s.memory.amend("prev", "past-memory")
 				s.memory.mu.Lock()
 				s.memory.entries[0].at = time.Now().Add(-31 * time.Minute)
 				s.memory.mu.Unlock()
@@ -95,7 +97,7 @@ func TestPrefillRequiresCurrentContext(t *testing.T) {
 				t.Fatalf("missing current request %s", d.raw)
 			}
 			if mode == "ready" {
-				if d.Previous != "warm" || strings.Contains(d.raw, "my prompt") || strings.Contains(d.raw, "past-memory") {
+				if d.Previous != "warm" || strings.Contains(d.raw, "my prompt") {
 					t.Fatal(d.raw)
 				}
 			} else {
@@ -220,15 +222,65 @@ func TestPrefillUsesCurrentMemoryAfterHandshake(t *testing.T) {
 	s.live, s.client = r.w, r.s.client
 	ready := make(chan struct{})
 	s.live.ready = ready
-	s.memory.add(pastRequest{at: time.Now(), text: "old words", id: "prev"})
+	s.memory.add(pastRequest{at: time.Now(), text: "old words"})
 	fastSpeakStart(t, s, "a")
 	fastWaitEvent(t, s, EventSpeechStart)
-	s.memory.amend("prev", "corrected words")
+	s.memory.mu.Lock()
+	s.memory.entries[0].at = time.Now().Add(-31 * time.Minute)
+	s.memory.mu.Unlock()
 	close(ready)
 	p := r.nextLook()
-	if strings.Contains(p.raw, "old words") || !strings.Contains(p.raw, "corrected words") {
+	if strings.Contains(p.raw, "old words") {
 		t.Fatalf("stale prefix: %s", p.raw)
 	}
 	r.say(p.Stream, completedWith("warm"))
 	s.workers.Wait()
+}
+
+func TestPrefillSkippedWithHistory(t *testing.T) {
+	r := newLaneRig(t)
+	s := newFastTestSession(t, SessionConfig{SystemPrompt: "rules"})
+	s.live, s.client = r.w, r.s.client
+	s.live.ready = closedChan()
+	s.memory.add(pastRequest{at: time.Now(), text: "past-memory"})
+	fastSpeakStart(t, s, "a")
+	fastWaitEvent(t, s, EventSpeechStart)
+	s.workers.Wait()
+	// The first thing sent is the look itself, complete and marked.
+	sendPrefillCaption(t, s, 1, "click the third line")
+	d := r.nextLook()
+	if d.Generate != nil || d.Previous != "" || !strings.Contains(d.raw, "third line") {
+		t.Fatalf("want a full look: %s", d.raw)
+	}
+	wantMarks(t, d.raw, "rules", "past-memory")
+}
+
+func TestUnusedPrefillServesNextSpeech(t *testing.T) {
+	for _, mode := range []string{"same", "prompt"} {
+		t.Run(mode, func(t *testing.T) {
+			r, s, p := fastPrefillRig(t)
+			r.say(p.Stream, completedWith("warm"))
+			s.workers.Wait()
+			s.mu.Lock()
+			s.turn.finished = true // a noise, nothing was asked
+			s.mu.Unlock()
+			if mode == "prompt" {
+				r.must(s.UpdateContext(s.ctx, "updated prompt"))
+			}
+			fastSpeakStart(t, s, "b")
+			fastWaitEvent(t, s, EventSpeechStart)
+			if mode == "prompt" {
+				if p := r.nextLook(); p.Generate == nil || p.Previous != "" || !strings.Contains(p.raw, "updated prompt") {
+					t.Fatalf("want a new prefill: %s", p.raw)
+				}
+				return
+			}
+			s.workers.Wait()
+			s.heardLive("b", "click the third line")
+			r.must(s.RespondLive(s.ctx, LiveRequest{ID: "b", Revision: 1, Text: "click the third line"}))
+			if d := r.nextLook(); d.Generate != nil || d.Previous != "warm" || strings.Contains(d.raw, "my prompt") {
+				t.Fatalf("want a look on the unused prefill: %s", d.raw)
+			}
+		})
+	}
 }

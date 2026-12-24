@@ -516,7 +516,7 @@ func (w *liveResponses) respondLane(ctx context.Context, d decision) (out respon
 	depth := 1
 	if call.parent != nil {
 		create.Previous = call.parentID
-		create.Input = append(slices.Clone(d.parent.results), d.delta...)
+		create.Input = d.linkedInput()
 		depth += d.parent.depth
 	}
 	c.mu.Lock()

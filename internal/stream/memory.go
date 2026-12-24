@@ -156,16 +156,22 @@ func (m *Memory) amend(id, text string) {
 
 // items renders the requests that are still recent, oldest first.
 func (m *Memory) items() ([]any, uint64) {
+	out, _, version := m.render()
+	return out, version
+}
+
+// render also returns where the newest request starts.
+func (m *Memory) render() (out []any, last int, version uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.evictExpiredLocked(time.Now()) {
 		m.version++
 	}
-	var out []any
 	for _, p := range m.entries {
 		if !p.visible() {
 			continue // no words yet
 		}
+		last = len(out)
 		state := "finished"
 		if !p.finished {
 			state = "interrupted before it finished"
@@ -173,7 +179,7 @@ func (m *Memory) items() ([]any, uint64) {
 		out = append(out, userMessage(fmt.Sprintf("[Earlier request at %s, %s] %q", clock(p.at), state, p.text), ""))
 		out = append(out, p.items...)
 	}
-	return out, m.version
+	return out, last, m.version
 }
 
 func clock(t time.Time) string { return t.Format("15:04:05") }

@@ -1024,17 +1024,18 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge
 	// Top-level reasoning.effort stays "none", top-level instructions stays
 	// empty (developer message is item 0), and no JSON tools are offered.
 	req := client.request("", fastEffortNone, nil)
-	if prompt != "" {
-		req.Input = append(req.Input, fastDeveloperMessage(prompt))
-	}
-	past, memory := s.memory.items()
-	req.Input = append(req.Input, past...)
+	hasPast, memory := req.addFastPrefix(prompt, s.memory)
 
 	words, focus := r.asked, r.focus
-	opening, update := t.requestText(r, len(past) != 0)
+	opening, update := t.requestText(r, hasPast)
 	req.Input = append(req.Input, userMessage(opening, ""))
+	history := len(req.Input)
 	for _, x := range t.history {
 		req.Input = append(req.Input, x.items...)
+	}
+	if r.revision == 0 {
+		// While speech goes on, the opening before it changes with every look.
+		req.markEnd(req.Input[history:])
 	}
 
 	// Reapply / switch effective effort before changed user content on full input.
@@ -2074,8 +2075,11 @@ func (s *openAISession) onFastFinalTranscript(t *desktopTurn, finalWords string)
 	return nil
 }
 
-// Under s.mu. Prefills the warm WS prefix using the fast-loop developer message
-// with explicit cache breakpoint, effort "none", and no JSON tools.
+// Under s.mu. Prefills the rules while the first words are transcribed, so the
+// first look continues from them. A prefill is billed as plain input and is
+// not cached. Once there are earlier requests, their looks have cached the
+// rules and the history, so the next look reads those instead. A prefill that
+// went unused, such as after a noise, serves the next speech.
 func (s *openAISession) prefillFast(t *desktopTurn) {
 	if s.live == nil || s.ctx.Err() != nil {
 		return
@@ -2103,16 +2107,20 @@ func (s *openAISession) prefillFast(t *desktopTurn) {
 			s.mu.Unlock()
 			return
 		}
-		prompt := s.prompt
 		req := s.requestClient().request("", fastEffortNone, nil)
-		s.mu.Unlock()
-
 		// Memory may have been corrected or expired during the handshake.
-		if prompt != "" {
-			req.Input = append(req.Input, fastDeveloperMessage(prompt))
+		hasPast, memory := req.addFastPrefix(s.prompt, s.memory)
+		warm := s.live.prefix
+		reuse := !hasPast && warm.link.id != "" && warm.link.memory == memory && warm.promptVer == promptVer
+		if reuse {
+			// If the server no longer has it, the look sends everything.
+			t.link, t.linkEffort, t.linkPromptVer = warm.link, fastEffortNone, promptVer
 		}
-		past, memory := s.memory.items()
-		req.Input = append(req.Input, past...)
+		s.mu.Unlock()
+		if hasPast || reuse {
+			return
+		}
+
 		req.Input = append(req.Input, userMessage("A spoken request is starting.", ""))
 		out, err := s.live.respond(ctx, decision{request: req, prefill: true, memory: memory})
 		if err != nil || len(out.items) != 0 {
@@ -2120,6 +2128,7 @@ func (s *openAISession) prefillFast(t *desktopTurn) {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		s.live.prefix = warmPrefix{out.link, promptVer}
 		if pending() {
 			t.link = out.link
 			t.linkEffort = fastEffortNone

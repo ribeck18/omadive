@@ -66,6 +66,8 @@ type responseRequest struct {
 	ToolChoice   string            `json:"tool_choice,omitempty"`
 	Include      []string          `json:"include,omitempty"`
 	Store        bool              `json:"store"`
+
+	PromptCacheOptions map[string]string `json:"prompt_cache_options,omitempty"`
 }
 
 func (c responsesClient) request(prompt, effort string, tools []ToolDecl) responseRequest {
