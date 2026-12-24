@@ -178,6 +178,9 @@ separate 384 × 224 close-up. An unlabeled point can inherit the risk
 from the instruction. The crop is sent to an isolated verifier that
 cannot take desktop actions. Another local check catches changes during
 verification. Ordinary Save and OK buttons use the local check alone.
+A harmless icon in the focused window is hovered first, so one close-up
+covers its hover styling. Icons that may be irreversible are checked at rest
+before the pointer moves, and again if hovering changes them.
 The compatibility path for label-only calls retains DevTools, AT-SPI and
 local text recognition.
 

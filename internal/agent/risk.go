@@ -132,6 +132,32 @@ func pointNeedsVerify(a Action, instruction string) bool {
 	return irreversibleInstruction(instruction)
 }
 
+// Symbols that commonly send, delete, buy or shut down.
+var irreversibleSymbols = wordSet(`
+	plane airplane bin garbage rubbish dustbin wastebasket recycle recycling
+	cart basket bag card power`)
+
+// iconHoverFirst reports whether an icon may be hovered before its close-up.
+// Anything that might be irreversible, or that the English word lists can't
+// judge, is confirmed at rest first and again if hovering changes it.
+func iconHoverFirst(a Action, instruction string) bool {
+	if a.Icon == "" || irreversibleLabel(a.Icon) || irreversibleInstruction(instruction) {
+		return false
+	}
+	for _, c := range a.Icon + instruction {
+		if c > unicode.MaxASCII && unicode.IsLetter(c) {
+			return false
+		}
+	}
+	words := strings.FieldsFunc(strings.ToLower(a.Icon), func(c rune) bool { return !unicode.IsLetter(c) })
+	for _, w := range words {
+		if irreversibleSymbols[w] || irreversibleSymbols[strings.TrimSuffix(w, "s")] {
+			return false
+		}
+	}
+	return len(words) > 0
+}
+
 // riskyLabel errs on the side of a check on the legacy OCR-fallback path.
 // Labels that aren't plain English text can't be judged by a word list, so
 // they count as risky.

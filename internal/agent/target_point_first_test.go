@@ -343,7 +343,8 @@ func TestPointFirstIrreversibleAndIconRequireCloseupAndRecheck(t *testing.T) {
 		{"delete-label", "click", `{"label":"Delete","x":250,"y":500}`, "", "point-check", "Delete"},
 		{"buy-label", "click", `{"label":"Buy now","x":250,"y":500}`, "", "point-check", "Buy now"},
 		{"bare-irreversible-instruction", "click", `{"x":512,"y":340}`, "send the email", "point-check", "send the email"},
-		{"click-icon", "click_icon", `{"target":"pencil","x":500,"y":500}`, "", "icon", "pencil"},
+		{"irreversible-icon", "click_icon", `{"target":"trash can","x":500,"y":500}`, "", "icon", "trash can"},
+		{"icon-for-irreversible-instruction", "click_icon", `{"target":"pencil","x":500,"y":500}`, "send the email", "icon", "pencil"},
 	}
 
 	for _, tc := range cases {
@@ -444,7 +445,7 @@ func TestPointFirstHoverChecksOnVerifiedClick(t *testing.T) {
 					return cloneShotWithTime(hovered, time.Now()), nil
 				}
 			}
-			a, _ := ParseStreamTool("click_icon", []byte(`{"target":"pencil","x":500,"y":500}`))
+			a, _ := ParseStreamTool("click_icon", []byte(`{"target":"trash can","x":500,"y":500}`))
 			d := newDesktopRequest(t.Context())
 			defer d.cancel()
 			run := streamRun{StreamSession: &r.s}
