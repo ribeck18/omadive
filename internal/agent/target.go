@@ -326,9 +326,17 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if r.underOverlay(saw, gx, gy) || outside && (pinned || w != nil && w.Monitor != saw.Monitor.ID) {
 		return "", errOutsideWindow
 	}
-	needsCheck := pointNeedsVerify(a, j.instruction)
+	var needsCheck bool
 	switch {
-	case a.Icon != "":
+	case !r.fastLoop():
+		needsCheck = pointNeedsVerify(a, j.instruction)
+	case outside:
+		needsCheck = fastPointNeedsVerify(a, j.instruction, nil)
+	default:
+		needsCheck = fastPointNeedsVerify(a, j.instruction, w)
+	}
+	switch {
+	case a.Icon != "" && needsCheck:
 		j.timing.Targeting = "icon"
 	case needsCheck:
 		j.timing.Targeting = "point-check"
@@ -398,7 +406,7 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	}
 	// A close-up of the resting icon is wasted once hover restyles it. Check
 	// the hovered control instead, unless even a hover needs prior approval.
-	hoverFirst := w != nil && !outside && iconHoverFirst(a, j.instruction)
+	hoverFirst := needsCheck && w != nil && !outside && iconHoverFirst(a, j.instruction)
 	if needsCheck && !hoverFirst {
 		verifyStart := time.Now()
 		if err := verifyControl(ctx, verifier, before, x, y, a, j.instruction); err != nil {

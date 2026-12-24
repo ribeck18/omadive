@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/ribeck18/omadive/internal/hypr"
 )
 
 // Narrow irreversible actions that send, spend, permanently delete, publish,
@@ -130,6 +133,120 @@ func pointNeedsVerify(a Action, instruction string) bool {
 		return irreversibleLabel(a.Label)
 	}
 	return irreversibleInstruction(instruction)
+}
+
+// fastPointNeedsVerify is pointNeedsVerify for the fast loop. It skips two more
+// close-ups that can't help: a bare point on a canvas shows no control to
+// confirm, and a plainly described navigation icon does nothing irreversible.
+// w is the focused window, or nil if the point is outside it.
+func fastPointNeedsVerify(a Action, instruction string, w *hypr.Window) bool {
+	switch {
+	case a.Icon != "":
+		return !navigationIcon(a.Icon, w)
+	case a.Label != "":
+		return irreversibleLabel(a.Label)
+	}
+	return irreversibleInstruction(instruction) && !(eraseThenDraws(instruction) && showsCanvas(w))
+}
+
+var (
+	navIconWords = wordSet(`
+		back newer older next previous search magnifying glass
+		to inbox message messages email emails mail conversation conversations thread threads
+		arrow chevron left right pointing top corner toolbar gmail
+		icon button bar box field in the a an of for go`)
+	navIconCores = []string{
+		"back", "newer", "older", "search", "magnifying glass",
+		"next message", "next email", "next conversation", "next thread",
+		"previous message", "previous email", "previous conversation", "previous thread",
+	}
+)
+
+// navigationIcon reports whether a description names back, newer, older or
+// search and nothing else. Every word must be known, so "search and delete",
+// "back up" or an emoji keep the close-up. Other arrows do too, as they often
+// mean send. In Gmail a left arrow is its way back.
+func navigationIcon(desc string, w *hypr.Window) bool {
+	for _, c := range desc {
+		if !(c <= unicode.MaxASCII && unicode.IsLetter(c)) && !strings.ContainsRune(" -,.()'\"", c) {
+			return false
+		}
+	}
+	words := strings.FieldsFunc(strings.ToLower(desc), func(c rune) bool { return !unicode.IsLetter(c) })
+	for _, w := range words {
+		if !navIconWords[w] {
+			return false
+		}
+	}
+	joined := " " + strings.Join(words, " ") + " "
+	for _, core := range navIconCores {
+		if strings.Contains(joined, " "+core+" ") {
+			return true
+		}
+	}
+	return (strings.Contains(joined, " left arrow ") || strings.Contains(joined, " left pointing arrow ")) && showsGmail(w)
+}
+
+// eraseBeforeDrawing matches an erase of everything, "this" or the drawing
+// itself that leads straight into an instruction to draw. Named things, as in
+// "delete this file and draw", don't match.
+var eraseBeforeDrawing = regexp.MustCompile(`(?i)\b(?:erase|delete|remove|wipe)\s+` +
+	`(?:(?:all|everything|this|that|it)(?:\s+(?:of\s+)?(?:this|that|it))?|` +
+	`(?:all\s+(?:of\s+)?)?(?:the|this|that|my)\s+(?:\w+\s+)?(?:canvas|whiteboard|drawing|diagram|sketch))` +
+	`(?:\s+(?:on|from)\s+(?:the|this)\s+(?:canvas|whiteboard))?` +
+	`[\s,.;]+(?:and|then)\s+(?:(?:then|now|instead)\s+)?` +
+	`(?:(?:re)?draw|sketch|(?:make|create)\s+(?:\w+\s+){1,3}?(?:diagram|flowchart|drawing|sketch))\b`)
+
+var (
+	negated = regexp.MustCompile(`(?i)\b(?:don['’]?t|not|never)\b`)
+	// "Draw from my account", "draw up a contract" and any mention of money. A
+	// number alone is fine: "draw 3 branches of government".
+	drawsOther = regexp.MustCompile(`(?i)^\s+(?:from|up|down)\b|\p{Sc}|` +
+		`\b(?:money|cash|funds|dollars?|euros?|pounds?|bucks|cents?|usd|eur|gbp|salary|wages)\b|` +
+		`\bfrom\s+(?:\w+\s+){0,3}(?:bank|account|checking|savings)\b`)
+)
+
+// eraseThenDraws reports whether the only irreversible part of a request is
+// erasing a drawing to make room for the next one. The caller must know that
+// the click is on a canvas: the words alone could be about an inbox.
+func eraseThenDraws(text string) bool {
+	m := eraseBeforeDrawing.FindStringIndex(text)
+	return m != nil && !negated.MatchString(text[:m[0]]) && !drawsOther.MatchString(text[m[1]:]) &&
+		!hasIrreversibleText(text[:m[0]]) && !hasIrreversibleText(text[m[1]:])
+}
+
+var (
+	browserTitleSuffix = regexp.MustCompile(`\s[-—]\s[^-—]*(?:chromium|chrome|brave|vivaldi|edge|firefox)[^-—]*$`)
+	canvasTitle        = regexp.MustCompile(`(?:^|\s[-—|•]\s)(?:excalidraw(?:\+| whiteboard)?|tldraw)$`)
+	// Full titles that put the app name first.
+	canvasTaglines = map[string]bool{
+		"excalidraw | hand-drawn look & feel • collaborative • secure": true,
+		"excalidraw — collaborative whiteboarding made easy":           true,
+		"tldraw • very good free whiteboard":                           true,
+	}
+)
+
+// pageTitle is the lowercase title of the page a browser window shows, or ""
+// for any other window: a file manager can show a folder named Excalidraw.
+//
+// Pages choose their titles, so a match is a hint and never enough to skip a
+// check by itself. An app name counts only at the end, after any document
+// name, email subject or search.
+func pageTitle(w *hypr.Window) string {
+	if w == nil || !browserWindow(w) && !strings.Contains(strings.ToLower(w.Class), "firefox") {
+		return ""
+	}
+	return strings.TrimSpace(browserTitleSuffix.ReplaceAllString(strings.ToLower(w.Title), ""))
+}
+
+func showsCanvas(w *hypr.Window) bool {
+	title := pageTitle(w)
+	return canvasTitle.MatchString(title) || canvasTaglines[title]
+}
+
+func showsGmail(w *hypr.Window) bool {
+	title := pageTitle(w)
+	return title == "gmail" || strings.HasSuffix(title, " - gmail")
 }
 
 // Symbols that commonly send, delete, buy or shut down.
