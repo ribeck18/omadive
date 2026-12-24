@@ -21,6 +21,16 @@ const (
 	inworldChannels       = 1
 )
 
+var (
+	// Tunable in tests.
+	// inworldStopWait bounds how long an open Inworld segment waits after
+	// speechStopped before discarding noise or falling back on partial speech.
+	inworldStopWait = 2 * time.Second
+	// inworldQuarantineWait bounds how long a typed-replaced Inworld cumulative
+	// utterance stays quarantined if its isFinal frame never arrives.
+	inworldQuarantineWait = 5 * time.Second
+)
+
 type inworldConfigMsg struct {
 	TranscribeConfig inworldTranscribeConfig `json:"transcribeConfig"`
 }
@@ -198,11 +208,15 @@ func (s *openAISession) handleInworld(b []byte) error {
 		return nil
 	}
 	if inworldFlagPresent(msg.Result.SpeechStarted) {
-		if err := s.routerSpeechStart(); err != nil {
+		if err := s.routerSpeechStart(true); err != nil {
 			return err
 		}
 	}
-	// result.speechStopped is informational only (silence does NOT finalize).
+	if inworldFlagPresent(msg.Result.SpeechStopped) {
+		if err := s.routerSpeechStopped(); err != nil {
+			return err
+		}
+	}
 	if tr := msg.Result.Transcription; tr != nil {
 		if tr.IsFinal {
 			return s.routerSpeechFinal(tr.Transcript, true)

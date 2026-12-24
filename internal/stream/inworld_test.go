@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -573,4 +575,497 @@ func TestInworldTypedSupersessionProtectsTypedTurn(t *testing.T) {
 	if nextStart.ID == "" || nextStart.ID == start.ID {
 		t.Fatalf("expected fresh segment ID after typed turn, got %+v", nextStart)
 	}
+}
+
+func TestInworldNoiseDuringRunningActionDiscardsAndResumesTask(t *testing.T) {
+	shorten(t, &inworldStopWait, 45*time.Millisecond)
+	s := newFastTestSession(t, SessionConfig{})
+	s.inworld = true
+	s.externalSpeech = true
+
+	var step atomic.Int32
+	asked := make(chan string, 4)
+	s.inferFn = func(_ context.Context, _ *desktopTurn, _ uint64, d decision) (responseOutput, error) {
+		asked <- d.words
+		n := step.Add(1)
+		if n == 1 {
+			call := Event{Kind: EventToolCall, ID: "c1", Name: "click", Args: json.RawMessage(`{"label":"Report"}`)}
+			d.sink.call(call)
+			return responseOutput{calls: []Event{call}, begun: []Event{call}}, nil
+		}
+		call := Event{Kind: EventToolCall, ID: "c2", Name: "done", Args: json.RawMessage(`{}`)}
+		d.sink.call(call)
+		return responseOutput{calls: []Event{call}, begun: []Event{call}}, nil
+	}
+
+	// Start task "open the report and email it" and begin executing step 1.
+	if err := s.SendText(s.ctx, "open the report and email it"); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-asked; got != "open the report and email it" {
+		t.Fatalf("step 1 asked %q", got)
+	}
+	c1 := fastWaitEvent(t, s, EventToolCall)
+	fastWaitEvent(t, s, EventTurnEnd)
+
+	// While c1 is running, background noise triggers speechStarted then speechStopped without isFinal.
+	if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	noiseStart := fastWaitEvent(t, s, EventSpeechStart)
+	if !noiseStart.Continues || noiseStart.Words != "open the report and email it" {
+		t.Fatalf("unexpected noise start: %+v", noiseStart)
+	}
+	if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// speechStopped must NOT finalize immediately on silence.
+	fastAssertNoEvent(t, s, 10*time.Millisecond)
+	s.mu.Lock()
+	committedEarly := s.turn.committed
+	s.mu.Unlock()
+	if committedEarly {
+		t.Fatal("speechStopped finalized immediately instead of waiting for bounded watchdog")
+	}
+
+	// Action c1 completes while the noise segment is still open.
+	if err := s.SendToolResult(s.ctx, c1.ID, c1.Name, "ok", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bounded watchdog discards the empty noise segment cleanly.
+	end := fastWaitEvent(t, s, EventSpeechEnd)
+	if end.ID != noiseStart.ID {
+		t.Fatalf("EventSpeechEnd ID = %q, want %q", end.ID, noiseStart.ID)
+	}
+	final := fastWaitEvent(t, s, EventTranscript)
+	if !final.Final || final.ID != noiseStart.ID || final.Text != "" || final.Words != "open the report and email it" {
+		t.Fatalf("unexpected discard transcript: %+v", final)
+	}
+
+	// Handoff resumes the interrupted previous task and completes step 2.
+	if err := s.FinalizeSpeech(s.ctx, noiseStart.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-asked; got != "open the report and email it" {
+		t.Fatalf("resumed step 2 asked %q, want open the report and email it", got)
+	}
+	c2 := fastWaitEvent(t, s, EventToolCall)
+	if c2.Name != "done" {
+		t.Fatalf("step 2 call = %+v, want done", c2)
+	}
+	fastWaitEvent(t, s, EventTurnEnd)
+	if err := s.SendToolResult(s.ctx, c2.ID, c2.Name, "ok", true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInworldQuickPauseCancelsStopWatchdog(t *testing.T) {
+	shorten(t, &inworldStopWait, 50*time.Millisecond)
+	s := newFastTestSession(t, SessionConfig{})
+	s.inworld = true
+	s.externalSpeech = true
+
+	if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	start := fastWaitEvent(t, s, EventSpeechStart)
+	if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"open the report","isFinal":false}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	fastWaitEvent(t, s, EventLiveTranscript)
+
+	// Brief pause (speechStopped), then user resumes within inworldStopWait.
+	if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait past original inworldStopWait; cancelled watchdog must NOT commit.
+	fastAssertNoEvent(t, s, 70*time.Millisecond)
+	s.mu.Lock()
+	committed := s.turn.committed
+	s.mu.Unlock()
+	if committed {
+		t.Fatal("quick pause was prematurely committed by cancelled watchdog")
+	}
+
+	if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"open the report and email it","isFinal":false}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	live2 := fastWaitEvent(t, s, EventLiveTranscript)
+	if live2.ID != start.ID || live2.Text != "open the report and email it" {
+		t.Fatalf("unexpected resumed partial: %+v", live2)
+	}
+	if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"open the report and email it","isFinal":true}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	end := fastWaitEvent(t, s, EventSpeechEnd)
+	final := fastWaitEvent(t, s, EventTranscript)
+	if end.ID != start.ID || !final.Final || final.Words != "open the report and email it" {
+		t.Fatalf("unexpected final after quick pause: end=%+v final=%+v", end, final)
+	}
+}
+
+func TestInworldLostFinalAfterPartialAndLatePartialRearm(t *testing.T) {
+	t.Run("late partial after speechStopped rearms watchdog and falls back via liveStandsIn", func(t *testing.T) {
+		shorten(t, &inworldStopWait, 45*time.Millisecond)
+		shorten(t, &finalTranscriptWait, 45*time.Millisecond)
+		var looks atomic.Int32
+		s := newFastTestSession(t, SessionConfig{})
+		s.inworld = true
+		s.externalSpeech = true
+		s.inferFn = doneAfterTab(&looks)
+
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		start := fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Late partial arrives after speechStopped and must rearm the watchdog.
+		time.Sleep(20 * time.Millisecond)
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"press Tab","isFinal":false}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventLiveTranscript)
+
+		// Rearmed watchdog commits on silence; provisional fast-loop acts once.
+		end := fastWaitEvent(t, s, EventSpeechEnd)
+		if end.ID != start.ID {
+			t.Fatalf("EventSpeechEnd ID = %q, want %q", end.ID, start.ID)
+		}
+		if err := s.FinalizeSpeech(s.ctx, start.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		done := fastWaitEvent(t, s, EventToolCall)
+		fastWaitEvent(t, s, EventTurnEnd)
+		if err := s.SendToolResult(s.ctx, done.ID, done.Name, "ok", true); err != nil {
+			t.Fatal(err)
+		}
+
+		// finalTranscriptWait expires -> liveStandsIn settles "press Tab" as final once.
+		settledOnLiveWords(t, s, &looks, "press Tab")
+	})
+
+	t.Run("unusable partial with lost final reports timeout error", func(t *testing.T) {
+		shorten(t, &inworldStopWait, 30*time.Millisecond)
+		shorten(t, &finalTranscriptWait, 30*time.Millisecond)
+		s := newFastTestSession(t, SessionConfig{})
+		s.inworld = true
+		s.externalSpeech = true
+
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"Open my","isFinal":false}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventLiveTranscript)
+		if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechEnd)
+		errEv := fastWaitEvent(t, s, EventError)
+		if errEv.Err == nil || !strings.Contains(errEv.Err.Error(), "timed out") {
+			t.Fatalf("got %+v, want final transcription timed out error", errEv)
+		}
+	})
+
+	t.Run("late real isFinal after stop-watchdog commit reconciles without duplicate SpeechEnd", func(t *testing.T) {
+		shorten(t, &inworldStopWait, 30*time.Millisecond)
+		shorten(t, &finalTranscriptWait, 500*time.Millisecond)
+		s := newFastTestSession(t, SessionConfig{})
+		s.inworld = true
+		s.externalSpeech = true
+
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		start := fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"email Jane","isFinal":false}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventLiveTranscript)
+		if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechEnd)
+
+		// Real isFinal arrives before finalTranscriptWait with corrected wording.
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"email Jake","isFinal":true}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		ev := nextEvent(t, s)
+		if ev.Kind != EventTranscript || !ev.Final || ev.ID != start.ID || ev.Words != "email Jake" {
+			t.Fatalf("expected direct EventTranscript without duplicate EventSpeechEnd, got %+v", ev)
+		}
+	})
+}
+
+func TestInworldQuarantineAcrossVADRestartAndRelease(t *testing.T) {
+	t.Run("typed replacement quarantines speechStopped + speechStarted + final and releases for fresh speech", func(t *testing.T) {
+		heard := make(chan Heard, 8)
+		s := newFastTestSession(t, SessionConfig{
+			OnHeard: func(h Heard) { heard <- h },
+		})
+		s.inworld = true
+		s.externalSpeech = true
+
+		asked := make(chan string, 4)
+		s.inferFn = func(_ context.Context, _ *desktopTurn, _ uint64, d decision) (responseOutput, error) {
+			asked <- d.words
+			call := Event{Kind: EventToolCall, ID: "done-" + d.words, Name: "done", Args: json.RawMessage(`{}`)}
+			d.sink.call(call)
+			return responseOutput{calls: []Event{call}, begun: []Event{call}}, nil
+		}
+
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		oldStart := fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"delete everything","isFinal":false}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventLiveTranscript)
+
+		// Typed turn replaces active Inworld utterance.
+		if err := s.SendTextTurn(s.ctx, "open settings"); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventTextStart)
+		if got := <-asked; got != "open settings" {
+			t.Fatalf("typed turn asked %q", got)
+		}
+		typedCall := fastWaitEvent(t, s, EventToolCall)
+		fastWaitEvent(t, s, EventTurnEnd)
+
+		// Exact bug #2 sequence while typed turn is still open:
+		// speechStopped -> speechStarted (VAD restart!) -> final "delete everything now".
+		for _, msg := range []string{
+			`{"result":{"speechStopped":{}}}`,
+			`{"result":{"speechStarted":{}}}`,
+			`{"result":{"transcription":{"transcript":"delete everything now","isFinal":false}}}`,
+			`{"result":{"transcription":{"transcript":"delete everything now","isFinal":true}}}`,
+		} {
+			if err := s.handleInworld([]byte(msg)); err != nil {
+				t.Fatalf("handleInworld(%s): %v", msg, err)
+			}
+		}
+
+		// Nothing from the quarantined utterance may merge into "open settings".
+		fastAssertNoEvent(t, s, 40*time.Millisecond)
+		s.mu.Lock()
+		curID, curInstr := s.turn.id, s.turn.instruction
+		s.mu.Unlock()
+		if curID != "" || curInstr != "open settings" {
+			t.Fatalf("quarantined speech merged into typed turn: id=%q instruction=%q", curID, curInstr)
+		}
+
+		// Finish typed turn cleanly.
+		if err := s.SendToolResult(s.ctx, typedCall.ID, typedCall.Name, "ok", true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Quarantine was released by the replaced utterance's isFinal: a fresh
+		// voice request must now start and execute normally.
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fresh := fastWaitEvent(t, s, EventSpeechStart)
+		if fresh.ID == "" || fresh.ID == oldStart.ID || fresh.Continues {
+			t.Fatalf("unexpected fresh start after quarantine release: %+v", fresh)
+		}
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"scroll down","isFinal":true}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechEnd)
+		finalFresh := fastWaitEvent(t, s, EventTranscript)
+		if !finalFresh.Final || finalFresh.Words != "scroll down" {
+			t.Fatalf("unexpected fresh final: %+v", finalFresh)
+		}
+		if err := s.FinalizeSpeech(s.ctx, fresh.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-asked; got != "scroll down" {
+			t.Fatalf("fresh voice request asked %q, want scroll down", got)
+		}
+		freshCall := fastWaitEvent(t, s, EventToolCall)
+		fastWaitEvent(t, s, EventTurnEnd)
+		if err := s.SendToolResult(s.ctx, freshCall.ID, freshCall.Name, "ok", true); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("quarantine releases on bounded timeout when superseded final never arrives", func(t *testing.T) {
+		shorten(t, &inworldQuarantineWait, 45*time.Millisecond)
+		s := newFastTestSession(t, SessionConfig{})
+		s.inworld = true
+		s.externalSpeech = true
+		s.inferFn = func(_ context.Context, _ *desktopTurn, _ uint64, d decision) (responseOutput, error) {
+			call := Event{Kind: EventToolCall, ID: "done-" + d.words, Name: "done", Args: json.RawMessage(`{}`)}
+			d.sink.call(call)
+			return responseOutput{calls: []Event{call}, begun: []Event{call}}, nil
+		}
+
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		oldStart := fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"delete everything","isFinal":false}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventLiveTranscript)
+
+		if err := s.SendTextTurn(s.ctx, "open settings"); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventTextStart)
+		typedCall := fastWaitEvent(t, s, EventToolCall)
+		fastWaitEvent(t, s, EventTurnEnd)
+		if err := s.SendToolResult(s.ctx, typedCall.ID, typedCall.Name, "ok", true); err != nil {
+			t.Fatal(err)
+		}
+
+		// VAD restart during quarantine is ignored even without isFinal.
+		if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastAssertNoEvent(t, s, 15*time.Millisecond)
+
+		// After bounded quarantine timeout, fresh speech is accepted again.
+		time.Sleep(55 * time.Millisecond)
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fresh := fastWaitEvent(t, s, EventSpeechStart)
+		if fresh.ID == "" || fresh.ID == oldStart.ID || fresh.Continues {
+			t.Fatalf("expected fresh start after quarantine timeout, got %+v", fresh)
+		}
+	})
+
+	t.Run("stale stop watchdog timer cannot execute obsolete partial after typed turn or close", func(t *testing.T) {
+		shorten(t, &inworldStopWait, 30*time.Millisecond)
+		shorten(t, &finalTranscriptWait, 30*time.Millisecond)
+		asked := make(chan string, 4)
+		s := newFastTestSession(t, SessionConfig{})
+		s.inworld = true
+		s.externalSpeech = true
+		s.inferFn = func(ctx context.Context, _ *desktopTurn, _ uint64, d decision) (responseOutput, error) {
+			asked <- d.words
+			<-ctx.Done()
+			return responseOutput{}, ctx.Err()
+		}
+
+		if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"delete everything","isFinal":false}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventLiveTranscript)
+		if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Replace with typed turn before watchdog fires.
+		if err := s.SendTextTurn(s.ctx, "open settings"); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventTextStart)
+		if got := <-asked; got != "open settings" {
+			t.Fatalf("asked %q, want open settings", got)
+		}
+
+		// Wait past both inworldStopWait and finalTranscriptWait.
+		fastAssertNoEvent(t, s, 90*time.Millisecond)
+		select {
+		case extra := <-asked:
+			t.Fatalf("stale watchdog executed obsolete wording %q", extra)
+		default:
+		}
+		s.mu.Lock()
+		curID, curInstr := s.turn.id, s.turn.instruction
+		s.mu.Unlock()
+		if curID != "" || curInstr != "open settings" {
+			t.Fatalf("typed turn mutated by stale timer: id=%q instr=%q", curID, curInstr)
+		}
+
+		// Shutdown with armed timers leaves no late events.
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s.closeSpeech()
+		time.Sleep(50 * time.Millisecond)
+	})
+}
+
+func TestInworldWatchdogAndQuarantineConcurrentRaces(t *testing.T) {
+	shorten(t, &inworldStopWait, 5*time.Millisecond)
+	shorten(t, &inworldQuarantineWait, 8*time.Millisecond)
+	shorten(t, &finalTranscriptWait, 8*time.Millisecond)
+
+	s := newFastTestSession(t, SessionConfig{})
+	s.inworld = true
+	s.externalSpeech = true
+	s.inferFn = func(ctx context.Context, _ *desktopTurn, _ uint64, _ decision) (responseOutput, error) {
+		<-ctx.Done()
+		return responseOutput{}, ctx.Err()
+	}
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			select {
+			case e := <-s.Events():
+				if e.Kind == EventSpeechEnd {
+					_ = s.FinalizeSpeech(s.ctx, e.ID, "", "")
+				}
+			case <-s.ctx.Done():
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 25 {
+			_ = s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`))
+			if i%2 == 0 {
+				_ = s.handleInworld([]byte(fmt.Sprintf(`{"result":{"transcription":{"transcript":"open item %d","isFinal":false}}}`, i)))
+			}
+			_ = s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`))
+			if i%3 == 0 {
+				time.Sleep(2 * time.Millisecond)
+				_ = s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`))
+			}
+			if i%4 != 0 {
+				_ = s.handleInworld([]byte(fmt.Sprintf(`{"result":{"transcription":{"transcript":"open item %d final","isFinal":true}}}`, i)))
+			} else {
+				time.Sleep(7 * time.Millisecond)
+			}
+		}
+	})
+	wg.Go(func() {
+		for i := range 20 {
+			_ = s.SendTextTurn(s.ctx, fmt.Sprintf("typed %d", i))
+			time.Sleep(3 * time.Millisecond)
+		}
+	})
+	wg.Wait()
+	_ = s.Close()
+	s.closeSpeech()
+	<-drainDone
 }

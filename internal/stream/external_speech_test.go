@@ -494,13 +494,22 @@ func TestTranscriptSenderTypedSupersessionAndConcurrentRaces(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// A fresh EventSpeechStart works cleanly after the typed turn.
+		// A fresh EventSpeechStart works immediately after the typed turn
+		// (normal local/Deepgram generation isolation, never quarantined).
 		if err := s.SendTranscript(s.ctx, EventSpeechStart, ""); err != nil {
 			t.Fatal(err)
 		}
 		next := fastWaitEvent(t, s, EventSpeechStart)
 		if next.ID == "" || next.ID == start.ID || next.Continues {
 			t.Fatalf("unexpected fresh start after typed turn: %+v", next)
+		}
+		if err := s.SendTranscript(s.ctx, EventTranscript, "scroll down"); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechEnd)
+		nextFinal := fastWaitEvent(t, s, EventTranscript)
+		if !nextFinal.Final || nextFinal.Words != "scroll down" {
+			t.Fatalf("unexpected fresh local final after typed turn: %+v", nextFinal)
 		}
 	})
 
