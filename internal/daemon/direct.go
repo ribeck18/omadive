@@ -241,9 +241,17 @@ func redactSecret(msg, key string) string {
 	return strings.ReplaceAll(msg, key, "[redacted]")
 }
 
+// Under mu. An idle listener is not active, nor is a task the user paused by
+// taking the pointer.
+func (c *directController) syncUsageLocked() {
+	r := c.current
+	c.d.usage.setActive(r != nil && !r.ready && !r.paused && r.ctx.Err() == nil, time.Now())
+}
+
 func (c *directController) stop(cause error) {
 	if r := c.current; r != nil {
 		r.cancel(cause)
+		c.syncUsageLocked()
 		if c.mic != nil {
 			c.mic.AudioTap(nil)
 		}
@@ -299,6 +307,7 @@ func (c *directController) begin(text string) ipc.Reply {
 		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
 		if prev != nil && prev.continuous && prev.ready && len(prev.text) == 0 && prev.ctx.Err() == nil && d.snapshot().StreamConnected {
 			prev.ready = false
+			c.syncUsageLocked()
 			prev.lastActivity = time.Now()
 			if prev.armTask != nil {
 				prev.armTask()
@@ -317,6 +326,7 @@ func (c *directController) begin(text string) ipc.Reply {
 		text: make(chan string, 1), audio: make(chan agent.AudioChunk, 400),
 	}
 	c.current = r
+	c.syncUsageLocked()
 	state := "listening"
 	if text != "" {
 		state = "thinking"
@@ -400,6 +410,7 @@ func (r *directRun) run(prev *directRun) {
 		return
 	}
 	r.current = nil
+	r.syncUsageLocked()
 	if r.mic != nil {
 		r.mic.AudioTap(nil)
 	}
@@ -691,6 +702,7 @@ func (r *directRun) serve() error {
 		r.speaking, r.ready = false, len(r.text) == 0
 		r.paused, r.waiting = false, false
 		r.screen = nil
+		r.syncUsageLocked()
 		if time.Since(start) > 30*time.Second {
 			attempts = 0
 		}
@@ -763,9 +775,11 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		Memory:            r.memory,
 		OnDecision: func(m stream.DecisionTiming) {
 			live.decided(m)
+			r.d.usage.decision(m)
 			logged(m)
 		},
-		OnHeard: logHeard(cfg.Provider),
+		OnHeard:       logHeard(cfg.Provider),
+		OnSpeechUsage: r.d.usage.speech,
 	}
 	if r.fastLoop {
 		scfg.ParseCommand = agent.ParseFastCommand
@@ -788,7 +802,17 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		}
 		return false, err
 	}
-	defer s.Close()
+	defer func() {
+		s.Close()
+		// The last charges can follow. Nothing waits for them, but status
+		// has no ticker once a run has ended.
+		if w, ok := s.(interface{ WaitClosed() }); ok {
+			go func() {
+				w.WaitClosed()
+				r.d.setState("", nil)
+			}()
+		}
+	}()
 	r.mu.Lock()
 	r.session, r.progress = s, live
 	r.applyFastModeLocked(s) // the latest setting, not the one read before dialing
@@ -923,6 +947,9 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 				return
 			}
 			r.paused = paused
+			if !r.ready { // or a resumed task, which never pauses here
+				r.syncUsageLocked()
+			}
 			r.lastActivity = time.Now()
 			speaking, ready := r.speaking, r.ready
 			r.mu.Unlock()
@@ -950,6 +977,9 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		r.mu.Lock()
 		r.armTask = arm
 		taskActive := !r.ready || len(r.text) > 0 || loop.ResumeActive
+		if taskActive && r.current == r && ctx.Err() == nil {
+			r.d.usage.setActive(true, time.Now()) // a resumed task may be marked ready
+		}
 		r.mu.Unlock()
 		defer func() {
 			r.mu.Lock()
@@ -995,6 +1025,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			if e.Kind == stream.EventSpeechStart {
 				r.mu.Lock()
 				r.speaking, r.ready, r.lastActivity = true, false, time.Now()
+				r.syncUsageLocked()
 				paused := r.paused
 				r.mu.Unlock()
 				if fastSession {
@@ -1021,6 +1052,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			r.mu.Lock()
 			if !r.ready || e.ID == "" && !e.Final {
 				r.ready, r.lastActivity = false, time.Now()
+				r.syncUsageLocked()
 			}
 			active := !r.ready
 			r.mu.Unlock()
@@ -1068,6 +1100,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 			// then watch; the watch callback only cancels the context.
 			r.ready = true
 			r.paused = false
+			r.syncUsageLocked()
 			r.waiting = false
 			disarm()
 			r.d.setState("idle", nil)

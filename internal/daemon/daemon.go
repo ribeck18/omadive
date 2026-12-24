@@ -40,6 +40,7 @@ type Daemon struct {
 	hands  *agent.Hands
 	voice  *voice.Engine
 	server *ipc.Server
+	usage  *usageMeter // nil unless OpenAI
 
 	mu         sync.Mutex
 	status     ipc.Status
@@ -84,6 +85,9 @@ func Run(ctx context.Context) error {
 	d := &Daemon{cfg: cfg, quit: quit}
 	d.exe, _ = os.Executable()
 	d.status = ipc.Status{State: "idle", AlwaysOn: cfg.AlwaysOn && !cfg.Direct(), Provider: cfg.Provider, Model: cfg.ProviderModel(), Since: nowMS(), Pill: pillOf(cfg)}
+	if cfg.Provider == "openai" {
+		d.usage = newUsageMeter(cfg.ProviderModel(), time.Now())
+	}
 	if cfg.Direct() {
 		d.direct = newDirectController(ctx, d)
 	}
@@ -252,7 +256,13 @@ func (d *Daemon) fastPacing() bool {
 func (d *Daemon) snapshot() ipc.Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.status
+	return d.statusLocked()
+}
+
+func (d *Daemon) statusLocked() ipc.Status {
+	st := d.status
+	st.Usage = d.usage.report(time.Now())
+	return st
 }
 
 func (d *Daemon) setState(state string, mut func(s *ipc.Status)) {
@@ -267,7 +277,7 @@ func (d *Daemon) setState(state string, mut func(s *ipc.Status)) {
 	if mut != nil {
 		mut(&d.status)
 	}
-	st := d.status
+	st := d.statusLocked()
 	d.mu.Unlock()
 	d.server.Publish(ipc.Event{Type: "status", Status: &st})
 }

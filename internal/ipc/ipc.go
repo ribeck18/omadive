@@ -53,6 +53,25 @@ type Status struct {
 	AlwaysOn        bool    `json:"always_on"` // OpenRouter listening enabled
 	Hearing         bool    `json:"hearing"`   // speech in progress
 	Pill            Pill    `json:"pill"`
+	Usage           *Usage  `json:"usage,omitempty"` // OpenAI only
+}
+
+// Usage estimates OpenAI charges in USD since the daemon started.
+type Usage struct {
+	SessionUSD       float64 `json:"session_usd"`
+	ActivePerMin     float64 `json:"active_per_min"` // unavailable (zero) while active_seconds is zero
+	ActiveSeconds    float64 `json:"active_seconds"` // while a task was running
+	SessionSeconds   float64 `json:"session_seconds"`
+	InputTokens      int64   `json:"input_tokens"` // includes cached and cache_write
+	CachedTokens     int64   `json:"cached_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	CanceledUSD      float64 `json:"canceled_usd"` // part of session_usd
+	SpeechUSD        float64 `json:"speech_usd"`   // part of session_usd
+	Decisions        int     `json:"decisions"`
+	Incomplete       bool    `json:"incomplete"` // some charges are unknown, so amounts are too low
+	Missing          int     `json:"missing"`    // reports without a known charge
+	Effort           string  `json:"effort"`     // of the last completed decision, empty if unknown
+	Tier             string  `json:"tier"`
 }
 
 // Pill is the floating on-screen companion's appearance (from config.toml).
