@@ -254,13 +254,47 @@ ShellRoot {
           || Math.abs(pill._toX - 900) > 0.5 || Math.abs(pill._toY - 500) > 0.5)
         throw new Error("pill did not enter drive mode: drive=" + pill.drive + " working=" + pill.working)
 
+      // Accelerating into a short landing must never carry the tip past
+      // the button. Input may already have arrived before the next frame.
+      pill.onCursor(0, 0, 0)
+      pill.onCursor(500, 0, 70)
+      pill.step(pill._lastFrame + 35)
+      if (Math.abs(pill.orbX - 250) > 0.01) throw new Error("missing intermediate frame")
+      pill.flyTo(260, 0, 20)
+      client.handleLine(JSON.stringify({ type: "action", op: "click", x: 260, y: 0 }))
+      for (let t = 0; t < 19; t++) {
+        let prev = pill.orbX
+        pill.step(pill._lastFrame + 1)
+        if (pill.orbX < prev || pill.orbX > 260 || pill.rings.length)
+          throw new Error("overshoot or early click feedback")
+      }
+      pill.step(pill._lastFrame + 1)
+      if (pill.orbX !== 260 || pill.flying || pill.rings.length !== 1 || pill.rings[0].x !== 260)
+        throw new Error("click feedback did not land with the tip")
+
+      // Back-to-back cursor events must leave feedback at the click.
+      pill.onCursor(270, 0, 18)
+      pill.onAction("click", true, 270, 0)
+      pill.onCursor(260, 0, 0)
+      if (pill._clickOnArrival || pill._ringList.length !== 2 || pill._ringList[1].x !== 270)
+        throw new Error("rapid redirect misplaced click feedback")
+
+      // A reversal must immediately move toward the new target.
+      pill.onCursor(900, 500, 100)
+      pill.step(pill._lastFrame + 30)
+      let fromX = pill.orbX
+      pill.flyTo(10, 500, 36)
+      pill.step(pill._lastFrame + 5)
+      if (pill.orbX >= fromX) throw new Error("reversal moved away from the new target")
+      pill.onAction("click", true, 10, 500)
+
       // Physical pointer takeover sends state "paused": must endDrive() promptly, not linger.
       client.applyStatus({
         provider: "openai", ready: true, state: "paused",
         always_live: true, stream_connected: true, stream_fps: 2.0,
         pill: { enabled: true, character: "pill", palette: "aurora", position: "bottom-center" }
       })
-      if (pill.drive) throw new Error("pill stayed in drive mode during pointer pause")
+      if (pill.drive || pill._clickOnArrival) throw new Error("pill stayed in drive mode during pointer pause")
       if (pill.working) throw new Error("pill reported working during pointer pause")
       if (Math.abs(pill._toX - pill.homeX) > 0.5 || Math.abs(pill._toY - pill.homeY) > 0.5
           || (!pill.flying && (Math.abs(pill.orbX - pill.homeX) > 0.5 || Math.abs(pill.orbY - pill.homeY) > 0.5)))

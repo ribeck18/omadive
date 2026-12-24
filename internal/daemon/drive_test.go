@@ -78,11 +78,14 @@ func TestFastPointerWarpsOnce(t *testing.T) {
 
 func TestFlightTiming(t *testing.T) {
 	for _, c := range []struct {
-		dist        float64
-		least, want int
-	}{{0, landingMs, 90}, {100, landingMs, 107}, {100, approachMs, 180}, {1000, approachMs, 260}, {3000, landingMs, 350}} {
-		if got := flightMs(c.dist, c.least); got != c.want {
-			t.Errorf("flightMs(%v, %d) = %d, want %d", c.dist, c.least, got, c.want)
+		dist       float64
+		move, land int
+	}{{0, 0, 0}, {2, 35, 18}, {100, 42, 20}, {500, 70, 30}, {1000, 105, 42}, {3000, 120, 48}} {
+		if got := flightMsFor(c.dist, "normal", false); got != c.move {
+			t.Errorf("move %v px: got %d ms, want %d", c.dist, got, c.move)
+		}
+		if got := flightMsFor(c.dist, "normal", true); got != c.land {
+			t.Errorf("landing %v px: got %d ms, want %d", c.dist, got, c.land)
 		}
 	}
 	start := time.Now()
@@ -104,11 +107,11 @@ func TestNoFlightWithoutOverlay(t *testing.T) {
 }
 
 func TestPointerSpeedPresets(t *testing.T) {
-	instant := flightMsFor(500, landingMs, "instant")
-	fast := flightMsFor(500, landingMs, "fast")
-	normal := flightMsFor(500, landingMs, "normal")
-	slow := flightMsFor(500, landingMs, "slow")
-	if instant != 0 || normal != flightMs(500, landingMs) || !(instant < fast && fast < normal && normal < slow) {
+	instant := flightMsFor(500, "instant", true)
+	fast := flightMsFor(500, "fast", true)
+	normal := flightMsFor(500, "normal", true)
+	slow := flightMsFor(500, "slow", true)
+	if instant != 0 || normal != 30 || !(instant < fast && fast < normal && normal < slow) {
 		t.Fatalf("flightMsFor ordering: instant=%d fast=%d normal=%d slow=%d", instant, fast, normal, slow)
 	}
 
@@ -171,11 +174,20 @@ func TestShowPositionDoesNotBlockWithOverlay(t *testing.T) {
 		d.cfg.PointerSpeed = preset
 		d.mu.Unlock()
 		x := float64(400 * (i + 1))
+		if preset == "instant" {
+			g.Approach(x, 300, 90)
+			if !g.flight.start.IsZero() {
+				t.Fatal("instant mode published an intermediate move")
+			}
+		}
 		if wait := g.ShowPosition(x, 300); wait != 0 {
 			t.Fatalf("preset %q blocked checked click for %s", preset, wait)
 		}
 		select {
 		case ev := <-cursors:
+			if ev.X == nil || *ev.X != x {
+				t.Fatalf("unexpected cursor event for %s: %+v", preset, ev)
+			}
 			gotMs[preset] = ev.Ms
 		case <-time.After(2 * time.Second):
 			t.Fatalf("preset %q did not publish cursor event", preset)

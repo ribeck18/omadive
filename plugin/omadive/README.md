@@ -89,8 +89,10 @@ Drive mode starts with the first `cursor` event while the state is `thinking`
 or `acting`. The companion turns into its pointer, whose click point is exactly
 the event's `x`,`y` (global logical layout coordinates; each monitor subtracts
 its own origin, and only the monitor holding the point draws it). It glides
-there over `ms`, speeding up and slowing down smoothly. An `action` with `x`,`y` adds a ripple and
-squashes the pointer; other actions pulse it. When the state returns to `idle`
+there over `ms`. During click verification the pointer can start moving
+toward the control, then accelerate into a short final glide. A matching click
+starts its ripple and pointer squash on arrival. The actual input can arrive
+earlier because the daemon never waits for the animation. When the state returns to `idle`
 or `error` the pointer flies home and becomes the companion again. After a request without a
 reply it first waits 1.5 s in case another one follows.
 Per-frame work only runs while the pointer moves or a ripple fades; each window

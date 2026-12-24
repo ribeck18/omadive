@@ -277,6 +277,18 @@ func (r *streamRun) underOverlay(s *screen.Shot, gx, gy float64) bool {
 	return false
 }
 
+const controlWidth, controlHeight = 384, 224
+
+// Keep the drawn tip and glow out of the exact comparison patch. A
+// close-up covers more pixels, especially on downsampled screenshots.
+func approachClearance(s *screen.Shot, closeup bool) float64 {
+	if !closeup {
+		return 90
+	}
+	w, h := s.Monitor.LogicalSize()
+	return 90 + math.Hypot(controlWidth*w/(2*float64(s.Width)), controlHeight*h/(2*float64(s.Height)))
+}
+
 func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) {
 	ctx, a := j.ctx, j.action
 	if err := context.Cause(ctx); err != nil {
@@ -391,6 +403,20 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	// Decode the model's frame while the fresh one is being captured.
 	spot := grounding.NewSpot(x, y)
 	go spot.Decode(saw)
+	drawn, _ := r.Hands.Pointer.(deferredCursor)
+	if drawn != nil {
+		// Move only the drawing until the fresh frame confirms the point.
+		if err := context.Cause(ctx); err != nil {
+			return "", err
+		}
+		if err := j.abortedErr(); err != nil {
+			return "", err
+		}
+		if j.superseded() {
+			return "", errSpeechChanged
+		}
+		drawn.Approach(gx, gy, approachClearance(saw, needsCheck))
+	}
 	before, err := r.pointFrame(ctx, saw, nil, time.Time{})
 	if err != nil {
 		return "", err
@@ -498,7 +524,6 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 			after = still
 		}
 	}
-	drawn, _ := r.Hands.Pointer.(deferredCursor)
 	beforePress := func() error {
 		switch {
 		case hoverFirst:
@@ -647,7 +672,8 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 	if !validPoint(hintX, hintY) || !reachable(*hintX, *hintY) {
 		hintX, hintY = nil, nil
 	} else if drawn != nil {
-		drawn.Approach(before.ToGlobalNorm(*hintX, *hintY))
+		gx, gy := before.ToGlobalNorm(*hintX, *hintY)
+		drawn.Approach(gx, gy, approachClearance(before, true))
 	}
 	verifier, canVerify := r.Session.(stream.Previewer)
 	var x, y float64
@@ -868,7 +894,7 @@ func controlCrop(shot *screen.Shot, x, y float64) ([]byte, error) {
 	if err != nil || src.Bounds().Dx() != shot.Width || src.Bounds().Dy() != shot.Height {
 		return nil, errTargetChanged
 	}
-	const w, h = 384, 224
+	const w, h = controlWidth, controlHeight
 	cx := min(int(x*float64(shot.Width)/1000), shot.Width-1)
 	cy := min(int(y*float64(shot.Height)/1000), shot.Height-1)
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))

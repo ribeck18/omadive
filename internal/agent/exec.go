@@ -470,7 +470,7 @@ type deferredCursor interface {
 	MoveUnpublished(x, y float64) error
 	// Approach starts drawing the pointer toward a likely target and stops
 	// just short of it, leaving the control visible to a capture.
-	Approach(x, y float64)
+	Approach(x, y, clearance float64)
 	// ShowPosition finishes the drawn move and returns how long it takes.
 	ShowPosition(x, y float64) time.Duration
 }

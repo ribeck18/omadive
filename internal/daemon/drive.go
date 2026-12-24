@@ -26,7 +26,7 @@ type glidePointer struct {
 	flight flight // what the overlay is drawing, in global logical coordinates
 }
 
-// flight mirrors the overlay's animation closely enough to time a press.
+// flight estimates the remaining distance when a move is redirected.
 type flight struct {
 	fromX, fromY, toX, toY float64
 	start                  time.Time
@@ -42,19 +42,6 @@ func (f flight) at(now time.Time) (float64, float64) {
 	return f.fromX + (f.toX-f.fromX)*e, f.fromY + (f.toY-f.fromY)*e
 }
 
-const (
-	// Far enough that the drawn pointer and its glow can't cover the pixels
-	// compared around a target before the press.
-	standoff   = 90
-	approachMs = 180
-	landingMs  = 90
-	maxFlight  = 350
-)
-
-func flightMs(dist float64, least int) int {
-	return int(min(maxFlight, max(float64(least), 90+0.17*dist)))
-}
-
 func pointerSpeedScale(speed string) float64 {
 	switch speed {
 	case "instant":
@@ -68,12 +55,17 @@ func pointerSpeedScale(speed string) float64 {
 	}
 }
 
-func flightMsFor(dist float64, least int, speed string) int {
-	scale := pointerSpeedScale(speed)
-	if scale == 0 {
+// Once verification finishes, shorten the remaining trip instead of
+// starting another full glide. Keep input independent of the animation.
+func flightMsFor(dist float64, speed string, landing bool) int {
+	if dist < 2 {
 		return 0
 	}
-	return int(math.Round(float64(flightMs(dist, least)) * scale))
+	ms := min(120, 35+0.07*dist)
+	if landing {
+		ms = min(48, 18+0.024*dist)
+	}
+	return int(math.Round(ms * pointerSpeedScale(speed)))
 }
 
 func glideMsFor(dist float64, maxMs int, speed string) int {
@@ -115,43 +107,42 @@ func (g *glidePointer) position(now time.Time) (float64, float64) {
 	return g.flight.toX, g.flight.toY
 }
 
-// fly animates the drawn pointer, stopping short of the target if asked, and
-// returns the time until it arrives. The overlay redirects a flight smoothly.
-func (g *glidePointer) fly(x, y, short float64, least int) time.Duration {
+// fly redirects the overlay, leaving clearance for upcoming captures.
+func (g *glidePointer) fly(x, y, short float64, landing bool) {
 	if !g.d.drawing() {
-		return 0
+		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.d.mu.Lock()
+	speed := g.d.cfg.PointerSpeedName()
+	g.d.mu.Unlock()
+	if short > 0 && speed == "instant" {
+		return // only publish the final position
+	}
 	now := time.Now()
 	fx, fy := g.position(now)
 	dist := math.Hypot(x-fx, y-fy)
 	if short > 0 {
 		if dist <= short {
-			return 0
+			return
 		}
+		// Don't hide the real pointer for a skipped approach.
+		g.d.beginDrive()
 		k := (dist - short) / dist
 		x, y, dist = fx+(x-fx)*k, fy+(y-fy)*k, dist-short
 	}
-	g.d.mu.Lock()
-	speed := g.d.cfg.PointerSpeedName()
-	g.d.mu.Unlock()
-	ms := flightMsFor(dist, least, speed)
-	if dist < 2 {
-		ms = 0
-	}
+	ms := flightMsFor(dist, speed, landing)
 	g.d.cursorMu.Lock()
 	g.d.driving = true
 	g.d.cursorMu.Unlock()
-	g.flight = flight{fromX: fx, fromY: fy, toX: x, toY: y, start: now, length: time.Duration(ms) * time.Millisecond}
+	g.flight = flight{fromX: fx, fromY: fy, toX: x, toY: y, start: time.Now(), length: time.Duration(ms) * time.Millisecond}
 	g.d.publishCursor(x, y, ms)
-	return g.flight.length
 }
 
 // Approach heads for a likely target while its exact position is looked up.
-func (g *glidePointer) Approach(x, y float64) {
-	g.d.beginDrive()
-	g.fly(x, y, standoff, approachMs)
+func (g *glidePointer) Approach(x, y, clearance float64) {
+	g.fly(x, y, clearance, false)
 }
 
 func (g *glidePointer) CursorPos() (float64, float64, error) { return g.h.CursorPos() }
@@ -166,7 +157,7 @@ func (g *glidePointer) MoveUnpublished(x, y float64) error {
 // ShowPosition animates the drawn pointer onto the target without blocking
 // checked clicks on the overlay animation.
 func (g *glidePointer) ShowPosition(x, y float64) time.Duration {
-	g.fly(x, y, 0, landingMs)
+	g.fly(x, y, 0, true)
 	return 0
 }
 
@@ -194,7 +185,7 @@ func (g *glidePointer) MoveCursorContext(ctx context.Context, x, y float64) erro
 		if err := g.h.MoveCursor(x, y); err != nil {
 			return err
 		}
-		g.fly(x, y, 0, landingMs)
+		g.fly(x, y, 0, false)
 		return nil
 	}
 	fx, fy, err := g.h.CursorPos()
