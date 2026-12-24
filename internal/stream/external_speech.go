@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -20,20 +21,21 @@ var _ TranscriptSender = (*openAISession)(nil)
 // (Inworld STT-1.5 or local/Deepgram via TranscriptSender) without OpenAI's
 // second live-ASR socket. Protected by s.audioMu.
 type routerSpeech struct {
-	seq             uint64 // monotonic segment ID counter
-	activeID        string // currently open (uncommitted) speech segment, "" when idle
-	pendingFinalID  string // Inworld segment committed on stop-watchdog, awaiting late isFinal
-	revision        uint64 // last accepted RespondLive revision for activeID
-	stopped         bool   // speechStopped observed for activeID; rearm watchdog on late partial
-	watchdog        *time.Timer
-	watchdogGen     uint64
-	superseded      bool   // active speech was replaced by SendText; ignore late interims/finals until next start
-	supersededID    string // ID of that replaced segment, for late memory/OnHeard recording
-	quarantined     bool   // Inworld cumulative utterance replaced by typed turn; ignore VAD restarts until final or timeout
-	quarantineTimer *time.Timer
-	quarantineGen   uint64
-	finalizedLast   bool   // previous segment ended with a final transcript (guards duplicate isFinal)
-	lastFinalText   string // text of that final transcript
+	seq                uint64 // monotonic segment ID counter
+	activeID           string // currently open (uncommitted) speech segment, "" when idle
+	revision           uint64 // last accepted RespondLive revision for activeID
+	stopped            bool   // speechStopped observed for activeID; rearm watchdog on late partial
+	watchdog           *time.Timer
+	watchdogGen        uint64
+	superseded         bool   // active speech was replaced by SendText; ignore late interims/finals until next start
+	supersededID       string // ID of that replaced segment, for late memory/OnHeard recording
+	stalePrefix        string // prior words of replaced Inworld utterance; guards late replay after quarantine timeout
+	quarantined        bool   // Inworld cumulative utterance with words replaced by typed turn
+	quarantineSawStart bool   // fresh speechStarted seen during quarantine; allows safe post-timeout final
+	quarantineTimer    *time.Timer
+	quarantineGen      uint64
+	finalizedLast      bool   // previous segment ended with a final or timeout (guards duplicate/late replay)
+	lastFinalText      string // text of that final transcript
 }
 
 func (r *routerSpeech) stopWatchdogLocked() {
@@ -59,8 +61,9 @@ func (r *routerSpeech) shutdown() {
 	r.stopWatchdogLocked()
 	r.stopQuarantineLocked()
 	r.activeID = ""
-	r.pendingFinalID = ""
 	r.supersededID = ""
+	r.stalePrefix = ""
+	r.quarantineSawStart = false
 	r.superseded = true
 	r.revision = 0
 	r.finalizedLast = false
@@ -72,33 +75,53 @@ func (r *routerSpeech) nextID() string {
 	return fmt.Sprintf("stt-%d", r.seq)
 }
 
-// Under s.audioMu. Retires any open external/Inworld speech segment when a
-// typed turn replaces it. For Inworld, quarantines the replaced cumulative
-// utterance across VAD restarts until its final arrives or a bounded timeout
-// elapses, while keeping normal local/Deepgram generation isolation.
+func isStaleSupersededText(prefix, text string) bool {
+	if prefix == "" || text == "" {
+		return false
+	}
+	if fastWordsMatch(prefix, text) {
+		return true
+	}
+	_, startsWith := WordsAfter(prefix, text)
+	return startsWith
+}
+
+// Under s.audioMu and s.mu (called before s.newTurn("") in sendText).
+// Retires any open external/Inworld speech segment when a typed turn replaces
+// it. For Inworld segments that already have spoken words, quarantines the
+// cumulative utterance across VAD restarts until its final arrives or a
+// bounded timeout elapses. Empty noise segments are NOT quarantined so a fresh
+// spoken "stop" or new request is accepted immediately.
 func (s *openAISession) resetRouterSpeechLocked() {
 	r := &s.routerSpeech
 	r.stopWatchdogLocked()
 	retired := r.activeID
-	if retired == "" {
-		retired = r.pendingFinalID
-	}
 	r.activeID = ""
-	r.pendingFinalID = ""
 	r.revision = 0
 	r.superseded = true
 	r.finalizedLast = false
 	r.lastFinalText = ""
-	if retired != "" {
-		r.supersededID = retired
-		if s.inworld {
-			s.armQuarantineLocked()
+	if retired == "" {
+		return
+	}
+	r.supersededID = retired
+	var priorWords string
+	if s.turn != nil {
+		if part := s.turn.segment(retired); part != nil {
+			priorWords = strings.TrimSpace(part.text)
 		}
+	}
+	if s.inworld && priorWords != "" {
+		r.stalePrefix = priorWords
+		r.quarantineSawStart = false
+		s.armQuarantineLocked()
 	}
 }
 
-// Under s.audioMu.
-func (s *openAISession) armWatchdogLocked(id string, expectedTurn *desktopTurn) {
+// Under s.audioMu. Uses the short inworldStopWait only for empty/noise
+// segments; speech with words gets finalTranscriptWait so a single live ID
+// stays open across pauses > 2s until the real final or timeout.
+func (s *openAISession) armWatchdogLocked(id string, expectedTurn *desktopTurn, hasWords bool) {
 	r := &s.routerSpeech
 	if r.watchdog != nil {
 		r.watchdog.Stop()
@@ -106,6 +129,9 @@ func (s *openAISession) armWatchdogLocked(id string, expectedTurn *desktopTurn) 
 	r.watchdogGen++
 	gen := r.watchdogGen
 	wait := inworldStopWait
+	if hasWords {
+		wait = finalTranscriptWait
+	}
 	r.watchdog = time.AfterFunc(wait, func() {
 		s.onInworldStopTimeout(id, gen, expectedTurn)
 	})
@@ -134,6 +160,7 @@ func (s *openAISession) onInworldQuarantineTimeout(gen uint64) {
 		return
 	}
 	r.quarantined = false
+	r.superseded = false
 	r.supersededID = ""
 	r.quarantineTimer = nil
 }
@@ -172,20 +199,23 @@ func (s *openAISession) routerSpeechStart(inworld bool) error {
 	r := &s.routerSpeech
 	if inworld && r.quarantined {
 		// Ignore Inworld VAD restarts while a typed-replaced cumulative
-		// utterance is still draining.
+		// utterance with words is still draining, but note that a start was
+		// observed so a safe fresh final arriving after timeout can run.
+		r.quarantineSawStart = true
 		return nil
 	}
 	r.stopQuarantineLocked()
 	r.stopWatchdogLocked()
 	r.superseded = false
 	r.supersededID = ""
-	r.pendingFinalID = ""
+	r.stalePrefix = ""
+	r.quarantineSawStart = false
 	r.finalizedLast = false
 	r.lastFinalText = ""
 	if r.activeID != "" {
-		// Speech segment is already open (e.g. Inworld quick pause:
-		// speechStopped followed by speechStarted before isFinal). Keep the
-		// same segment; its stop watchdog was just cancelled above.
+		// Speech segment is already open (e.g. Inworld pause: speechStopped
+		// followed by speechStarted before isFinal). Keep the same live ID so
+		// cumulative interims/final replace prior words instead of duplicating.
 		return nil
 	}
 	id := r.nextID()
@@ -198,9 +228,9 @@ func (s *openAISession) routerSpeechStart(inworld bool) error {
 }
 
 // routerSpeechStopped handles Inworld's silence boundary. It never finalizes
-// immediately on silence; instead it arms a bounded per-segment watchdog so
-// noise without isFinal cannot strand a running task, and partial speech with
-// a lost final falls back through OpenAI's finalTranscriptWait / liveStandsIn.
+// immediately on silence; instead it arms inworldStopWait for empty/noise
+// segments or finalTranscriptWait for segments with words, keeping one live ID
+// open until the real final or timeout.
 func (s *openAISession) routerSpeechStopped() error {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
@@ -214,13 +244,19 @@ func (s *openAISession) routerSpeechStopped() error {
 	id := r.activeID
 	s.mu.Lock()
 	t := s.turn
-	valid := t != nil && t.ctx.Err() == nil && t.id == id && !t.committed
+	var valid, hasWords bool
+	if t != nil && t.ctx.Err() == nil && t.id == id && !t.committed {
+		if part := t.segment(id); part != nil {
+			valid = true
+			hasWords = strings.TrimSpace(part.text) != ""
+		}
+	}
 	s.mu.Unlock()
 	if !valid {
 		return nil
 	}
 	r.stopped = true
-	s.armWatchdogLocked(id, t)
+	s.armWatchdogLocked(id, t, hasWords)
 	return nil
 }
 
@@ -246,7 +282,8 @@ func (s *openAISession) onInworldStopTimeout(id string, gen uint64, expectedTurn
 	}
 	r.activeID = ""
 	r.revision = 0
-	if strings.TrimSpace(part.text) == "" {
+	trimmed := strings.TrimSpace(part.text)
+	if trimmed == "" {
 		// Noise / empty speech without isFinal: discard via existing path so
 		// speaking clears and any interrupted previous task can resume.
 		r.finalizedLast = false
@@ -254,11 +291,17 @@ func (s *openAISession) onInworldStopTimeout(id string, gen uint64, expectedTurn
 		_ = s.discardSpeechTurnLocked(t, part)
 		return
 	}
-	// Partial speech with no isFinal after speechStopped: commit now and follow
-	// OpenAI's finalTranscriptWait -> liveStandsIn / timeout error behavior.
-	r.pendingFinalID = id
+	// Partial speech whose finalTranscriptWait expired: commit and resolve via
+	// liveStandsIn (or report timeout error) in one step, and guard against
+	// late replay of the expired words.
+	r.finalizedLast = true
+	r.lastFinalText = trimmed
 	s.commitSpeechTurnLocked(t)
-	s.startFinalTranscriptWaitLocked(t, id)
+	if ok, err := s.liveStandsIn(t, part); !ok {
+		s.post(t, Event{Kind: EventError, Err: errors.New("final transcription timed out")})
+	} else if err != nil {
+		s.post(t, Event{Kind: EventError, Err: err})
+	}
 }
 
 func (s *openAISession) routerSpeechPartial(text string, autoStart bool) error {
@@ -267,25 +310,41 @@ func (s *openAISession) routerSpeechPartial(text string, autoStart bool) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	r := &s.routerSpeech
-	if r.superseded || r.quarantined {
-		return nil
-	}
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
+	}
+	r := &s.routerSpeech
+	isStop := fastStopPhrase.MatchString(text)
+	if r.superseded || r.quarantined {
+		if !(autoStart && isStop) {
+			return nil
+		}
+		// Exact spoken stop phrase breaks through quarantine/supersession
+		// immediately without executing any stale wording.
+		r.stopQuarantineLocked()
+		r.superseded = false
+		r.supersededID = ""
+		r.stalePrefix = ""
+		r.quarantineSawStart = false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := r.activeID
 	if id == "" {
-		if !autoStart || r.pendingFinalID != "" {
+		if !autoStart {
 			return nil
 		}
-		// Never let an orphan interim hijack an active typed turn.
-		if s.turn != nil && s.turn.id == "" && !s.turn.finished {
+		if isStaleSupersededText(r.stalePrefix, text) {
 			return nil
 		}
+		// Never let an orphan interim hijack an active typed turn unless it is
+		// an exact stop phrase or part of an utterance started during quarantine.
+		if !isStop && !r.quarantineSawStart && s.turn != nil && s.turn.id == "" && !s.turn.finished {
+			return nil
+		}
+		r.stalePrefix = ""
+		r.quarantineSawStart = false
 		r.finalizedLast = false
 		r.lastFinalText = ""
 		id = r.nextID()
@@ -299,8 +358,8 @@ func (s *openAISession) routerSpeechPartial(text string, autoStart bool) error {
 	}
 	if r.stopped {
 		// A late partial arrived after speechStopped without a fresh start:
-		// rearm the watchdog so a missing final still recovers cleanly.
-		s.armWatchdogLocked(id, t)
+		// rearm with finalTranscriptWait so a missing final still resolves.
+		s.armWatchdogLocked(id, t, true)
 	}
 	// Always deliver cumulative interim updates in order so no correction is dropped.
 	s.post(t, Event{Kind: EventLiveTranscript, ID: id, Text: text, Words: words})
@@ -315,67 +374,80 @@ func (s *openAISession) routerSpeechFinal(text string, autoStart bool) error {
 	}
 	text = strings.TrimSpace(text)
 	r := &s.routerSpeech
-	if r.superseded {
-		r.stopWatchdogLocked()
-		// Late final from a speech segment replaced by SendText: never hijack
-		// the typed turn. Record late final for memory/OnHeard at most once
-		// and release any Inworld cumulative quarantine.
-		if id := r.supersededID; id != "" {
-			r.supersededID = ""
+	isStop := fastStopPhrase.MatchString(text)
+	if r.superseded || r.quarantined {
+		if autoStart && isStop {
+			// Exact spoken stop phrase breaks through quarantine/supersession
+			// immediately without executing any stale wording.
 			r.stopQuarantineLocked()
-			r.finalizedLast = true
-			r.lastFinalText = text
-			s.mu.Lock()
-			_ = s.applyFinalTranscriptLocked(id, text, true, nil)
-			s.mu.Unlock()
+			r.stopWatchdogLocked()
+			r.superseded = false
+			r.supersededID = ""
+			r.stalePrefix = ""
+			r.quarantineSawStart = false
+		} else {
+			r.stopWatchdogLocked()
+			// Late final from a speech segment replaced by SendText: never
+			// hijack the typed turn. Record late final for memory/OnHeard at
+			// most once and release any Inworld cumulative quarantine.
+			if id := r.supersededID; id != "" {
+				r.supersededID = ""
+				r.stalePrefix = ""
+				r.quarantineSawStart = false
+				r.stopQuarantineLocked()
+				r.finalizedLast = true
+				r.lastFinalText = text
+				s.mu.Lock()
+				_ = s.applyFinalTranscriptLocked(id, text, true, nil)
+				s.mu.Unlock()
+			}
+			return nil
 		}
-		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := r.activeID
-	alreadyCommitted := false
-	if id == "" && r.pendingFinalID != "" {
-		id = r.pendingFinalID
-		r.pendingFinalID = ""
-		alreadyCommitted = true
-	}
 	if id == "" {
 		if !autoStart || text == "" {
 			return nil
 		}
-		// Guard against duplicate isFinal:true frames after commit.
+		if isStaleSupersededText(r.stalePrefix, text) {
+			r.stalePrefix = ""
+			r.quarantineSawStart = false
+			r.finalizedLast = true
+			r.lastFinalText = text
+			return nil
+		}
+		// Guard against duplicate isFinal:true frames or late replay after timeout.
 		if r.finalizedLast && fastWordsMatch(r.lastFinalText, text) {
 			return nil
 		}
-		// Never let an orphan final hijack an active typed turn.
-		if s.turn != nil && s.turn.id == "" && !s.turn.finished {
+		// Never let an unrelated orphan final hijack an active typed turn.
+		if !isStop && !r.quarantineSawStart && s.turn != nil && s.turn.id == "" && !s.turn.finished {
 			return nil
 		}
+		r.stalePrefix = ""
+		r.quarantineSawStart = false
 		id = r.nextID()
 		r.revision = 0
 		s.startSpeechTurnLocked(id)
 	} else {
 		r.activeID = ""
 		r.revision = 0
+		r.stalePrefix = ""
+		r.quarantineSawStart = false
 		r.stopWatchdogLocked()
 	}
 	r.finalizedLast = true
 	r.lastFinalText = text
 
 	t := s.turn
-	if t == nil || t.id != id {
-		return nil
-	}
-	if !alreadyCommitted && t.committed {
+	if t == nil || t.id != id || t.committed {
 		return nil
 	}
 	part := t.segment(id)
 	if part == nil {
 		return nil
-	}
-	if alreadyCommitted {
-		return s.applyFinalTranscriptLocked(id, text, true, nil)
 	}
 	if text == "" {
 		return s.discardSpeechTurnLocked(t, part)
@@ -397,7 +469,6 @@ func (s *openAISession) routerSpeechDiscard() error {
 		return nil
 	}
 	r.activeID = ""
-	r.pendingFinalID = ""
 	r.revision = 0
 	r.finalizedLast = false
 	r.lastFinalText = ""

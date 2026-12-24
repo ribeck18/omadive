@@ -253,9 +253,9 @@ func (s *openAISession) sendText(ctx context.Context, text string, ordered bool)
 	s.speech.reset()
 	s.speech.history.Reset()
 	s.speech.vadSince = s.speech.written
-	s.resetRouterSpeechLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.resetRouterSpeechLocked()
 	t := s.newTurn("")
 	if ordered {
 		// A second request can supersede this one even before the executor
@@ -484,45 +484,6 @@ func (s *openAISession) applyFinalTranscriptLocked(id, transcript string, comple
 	return s.settleTranscript(t, part, text)
 }
 
-// Under s.mu. Waits finalTranscriptWait for a committed segment's final
-// transcript; on timeout falls back to usable live words or reports an error.
-func (s *openAISession) startFinalTranscriptWaitLocked(t *desktopTurn, id string) {
-	wait := finalTranscriptWait
-	s.workers.Go(func() {
-		select {
-		case <-t.ctx.Done():
-			return
-		case <-time.After(wait):
-			s.audioMu.Lock()
-			clearPending := s.routerSpeech.pendingFinalID == id
-			if clearPending {
-				s.routerSpeech.pendingFinalID = ""
-			}
-			s.mu.Lock()
-			if s.ctx.Err() == nil && t == s.turn && t.ctx.Err() == nil && t.id == id && !t.transcribed {
-				part := t.segment(id)
-				var fallbackText string
-				if part != nil {
-					fallbackText = strings.TrimSpace(part.text)
-				}
-				if ok, err := s.liveStandsIn(t, part); !ok {
-					s.post(t, Event{Kind: EventError, Err: errors.New("final transcription timed out")})
-				} else {
-					if clearPending {
-						s.routerSpeech.finalizedLast = true
-						s.routerSpeech.lastFinalText = fallbackText
-					}
-					if err != nil {
-						s.post(t, Event{Kind: EventError, Err: err})
-					}
-				}
-			}
-			s.mu.Unlock()
-			s.audioMu.Unlock()
-		}
-	})
-}
-
 func (s *openAISession) handle(b []byte) error {
 	var e openAIEvent
 	if err := json.Unmarshal(b, &e); err != nil {
@@ -559,7 +520,23 @@ func (s *openAISession) handle(b []byte) error {
 			live.cancel()
 		}
 		s.commitSpeechTurnLocked(t)
-		s.startFinalTranscriptWaitLocked(t, e.ItemID)
+		wait := finalTranscriptWait
+		s.workers.Go(func() {
+			select {
+			case <-t.ctx.Done():
+				return
+			case <-time.After(wait):
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if t == s.turn && t.id == e.ItemID && !t.transcribed {
+					if ok, err := s.liveStandsIn(t, t.segment(e.ItemID)); !ok {
+						s.post(t, Event{Kind: EventError, Err: errors.New("final transcription timed out")})
+					} else if err != nil {
+						s.post(t, Event{Kind: EventError, Err: err})
+					}
+				}
+			}
+		})
 	case "conversation.item.input_audio_transcription.completed", "conversation.item.input_audio_transcription.failed":
 		s.mu.Lock()
 		defer s.mu.Unlock()
