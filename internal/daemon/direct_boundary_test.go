@@ -2,7 +2,7 @@ package daemon
 
 import (
 	"context"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,14 +31,24 @@ func TestWarmTypedBeginDuringTaskCompletionKeepsWatchAndThinking(t *testing.T) {
 	cfg.StopOnMouseMove = false
 	d, p, _, _ := setupFastDirect(t, cfg)
 
-	var activeWatch atomic.Int32
+	var watchMu sync.Mutex
+	var watches []context.Context
 	d.watchFastPointers = func(ctx context.Context) (<-chan struct{}, int, int) {
-		activeWatch.Add(1)
-		go func() {
-			<-ctx.Done()
-			activeWatch.Add(-1)
-		}()
+		watchMu.Lock()
+		watches = append(watches, ctx)
+		watchMu.Unlock()
 		return make(chan struct{}, 1), 1, 0
+	}
+	watchSnapshot := func() (total, active int, list []context.Context) {
+		watchMu.Lock()
+		defer watchMu.Unlock()
+		list = append([]context.Context(nil), watches...)
+		for _, ctx := range list {
+			if ctx.Err() == nil {
+				active++
+			}
+		}
+		return len(list), active, list
 	}
 	if rep := d.handle(ipc.Request{Cmd: "live"}); !rep.OK {
 		t.Fatal(rep.Error)
@@ -50,7 +60,10 @@ func TestWarmTypedBeginDuringTaskCompletionKeepsWatchAndThinking(t *testing.T) {
 	if rep := d.handle(ipc.Request{Cmd: "ask", Text: "first"}); !rep.OK {
 		t.Fatal(rep.Error)
 	}
-	boundaryWait(t, "first task watching", func() bool { return activeWatch.Load() == 1 && d.snapshot().State == "thinking" })
+	boundaryWait(t, "first task watching", func() bool {
+		total, active, _ := watchSnapshot()
+		return total == 1 && active == 1 && d.snapshot().State == "thinking"
+	})
 
 	d.cursorMu.Lock()
 	unlocked := false
@@ -78,16 +91,21 @@ func TestWarmTypedBeginDuringTaskCompletionKeepsWatchAndThinking(t *testing.T) {
 	if n := len(p.list()); n != 1 {
 		t.Fatalf("typed request opened session %d instead of reusing the warm one", n)
 	}
-	if activeWatch.Load() != 1 || d.snapshot().State != "thinking" {
-		t.Fatalf("after warm begin: watch=%d state=%q", activeWatch.Load(), d.snapshot().State)
+	total, active, list := watchSnapshot()
+	if total != 2 || active != 1 || list[0].Err() == nil || list[1].Err() != nil || d.snapshot().State != "thinking" {
+		t.Fatalf("after warm begin: total=%d active=%d state=%q", total, active, d.snapshot().State)
 	}
 	d.cursorMu.Unlock()
 	unlocked = true
 	time.Sleep(50 * time.Millisecond) // let the parked completion finish
-	if activeWatch.Load() != 1 || d.snapshot().State != "thinking" {
-		t.Fatalf("completion undid the new task: watch=%d state=%q", activeWatch.Load(), d.snapshot().State)
+	total, active, list = watchSnapshot()
+	if total != 2 || active != 1 || list[0].Err() == nil || list[1].Err() != nil || d.snapshot().State != "thinking" {
+		t.Fatalf("completion undid the new task: total=%d active=%d state=%q", total, active, d.snapshot().State)
 	}
 
 	s.events <- stream.Event{Kind: stream.EventToolCall, Name: "done", ID: "d2", Args: []byte("{}")}
-	boundaryWait(t, "second task idle and unwatched", func() bool { return activeWatch.Load() == 0 && d.snapshot().State == "idle" })
+	boundaryWait(t, "second task idle and unwatched", func() bool {
+		total, active, list := watchSnapshot()
+		return total == 2 && active == 0 && list[0].Err() != nil && list[1].Err() != nil && d.snapshot().State == "idle"
+	})
 }
