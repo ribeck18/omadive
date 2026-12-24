@@ -66,6 +66,7 @@ activity that leaves the cursor still.
 | Try this | What to check |
 |---|---|
 | “Click Rename, type copper sky and press Return.” | Item name reads `copper sky`. Renames and saves each increase once. |
+| “Click Rename, type 0123456789, press Left four times, then type X.” | Item name reads `012345X6789`. Look for one key command with `count=4` in the log. |
 | “Click Save.” Then separately try Send, Delete and the pin icon **on the test page**. | Each counter rises once. Save uses the point check. The irreversible controls and icon get an extra close-up. No confirmation dialog is expected. |
 | “Click Rename and type Copper … actually, make that Cobalt.” | Pending text stops on correction. Check for stale text and duplicate appends. A correction cannot retract input already sent. |
 | “Wait ten seconds and click Save.” | One timed wait lasts about ten seconds. Repeat and say “stop” halfway through. Save should stay unchanged. |

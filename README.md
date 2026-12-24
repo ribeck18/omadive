@@ -94,7 +94,8 @@ During a task, Omadive samples the screen locally at up to 30 frames per second.
 
 Terra starts with reasoning off. A failed step gets a low-effort retry. If the same step fails twice, Terra gets one medium-effort look to try another approach. After three failures of the same step, or six failures without progress, Omadive explains that it is stuck and stops the request. Progress or a correction resets recovery.
 
-- **Clicks** use the point Terra chose. Omadive compares the area there with the screenshot Terra saw. If it changed, Omadive looks again. Icons and controls identified as irreversible, such as Send, Delete and Buy, get a separate close-up check. Save and OK usually need only the local check. These checks cannot guarantee the model picked the right control.
+- **Clicks** use the point Terra chose. Omadive compares the area there with the screenshot Terra saw. If it changed, Omadive looks again. Clear navigation icons such as Back to inbox usually need only that local check. Ambiguous icons and controls identified as irreversible, such as Send, Delete and Buy, get a separate close-up. These checks cannot guarantee the model picked the right control.
+- **Repeated keys** can run from one command. For example, `key Right 66` presses Right 66 times and can be interrupted between presses. If a reply reaches 32 commands before the task finishes, Omadive takes another look and continues from the work it completed.
 - **Waiting** for a page or game costs no desktop steps. A bare `wait` reply is discarded. It can still cost tokens. For “wait ten seconds”, Omadive runs an interruptible timer. A timer can last up to one hour.
 - **Taking over** with the physical mouse or touchpad pauses the task and drops queued input. After two seconds of stillness, Omadive takes a fresh picture and continues. A keyboard key alone does not pause it. Use **Super + Ctrl + Escape** to stop completely.
 - **Desktop controls** include temporary arrows, lines, circles and boxes through the shell plugin, key or mouse-button holds up to 30 seconds, and switching monitors by name or direction. Omadive sees one focused monitor at a time.
@@ -192,7 +193,8 @@ These are the fields worth knowing.
 | `in`, `out`, `cached`, `cache_write`, `reasoning`, `total` | Token counts when reported. Cached and cache-write tokens are part of the input. Missing counts are unknown. |
 | `speech-to-action` and `during-speech` | Time from speech detection to starting an action and whether execution began before the speech-end event. |
 | `after-speech` | Time from the speech-end event to starting an action. |
-| `method` | `point` for local comparison, `point-check` with a close-up or `icon` for an unlabeled control. Scrolling reports `moved` or `unmoved`. |
+| `method` | `point` for local comparison alone, including recognized navigation icons. A close-up uses `point-check` or, for an unlabeled icon, `icon`. Scrolling reports `moved` or `unmoved`. |
+| `args` for repeated keys | `count` gives the planned number of presses. An interrupted sequence can also report the number completed as `pressed`. |
 | `wait`, `max`, `waited`, `ended` | A requested timer, its limit, its duration and how it ended. Discarded `yield` decisions never execute a timer. |
 | `failure` | A failure category such as `target-not-found`, `browser-focus` or `dependency-failed`. |
 | `duplicate=true` | Omadive recognized an earlier action and skipped repeating it. |

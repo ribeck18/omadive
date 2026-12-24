@@ -103,9 +103,15 @@ them to resolve references, never to resume them unasked.
    pointer pause can also interrupt execution before the next line.
    A [focus change](../internal/agent/stream_context.go) cuts off input
    into an unseen destination until a checked click, a predictable
-   focus shortcut or a new look. Predictable batches have no length cap.
-   The next step uses the results of completed actions. The default
-   `max_steps = 0` imposes no action count limit.
+   focus shortcut or a new look. Each reply can run up to 32 commands,
+   including `done`. Extra lines are discarded. When that happens, the
+   next look uses the recorded results and a fresh screen. Omadive drops
+   the response link so the model cannot mistake discarded lines for work
+   it completed. Reaching the limit alone does not trigger recovery.
+   A [repeated key](../internal/agent/key_repeat.go) such as `key Shift+Left 12`
+   takes one command slot and allows 1 to 100 presses. Each press counts
+   toward a configured step limit. The default `max_steps = 0` imposes
+   no action count limit.
 6. A changed frame after a visual action can trigger the next look
    immediately. A failed action, an unmoved scroll or 500 ms without
    a visible effect triggers [recovery](../internal/stream/fast_recovery.go).
@@ -184,12 +190,19 @@ causes a new decision. The normal path skips label lookup and never
 waits for the companion animation. A stable point can still be the wrong
 control.
 
-Icons and [irreversible labels](../internal/agent/risk.go) also require a
-separate 384 × 224 close-up. An unlabeled point can inherit the risk
-from the instruction. The crop is sent to an isolated verifier that
-cannot take desktop actions. Another local check catches changes during
-verification. Ordinary Save and OK buttons use the local check alone.
-A harmless icon in the focused window is hovered first, so one close-up
+Omadive requests a separate 384 × 224 close-up for
+[irreversible labels and ambiguous icons](../internal/agent/risk.go).
+Ordinary Save and OK buttons and clearly described navigation icons such
+as Back to inbox, Older and Search use the local check alone. A bare
+point can inherit risk from the instruction. When the focused browser
+title identifies Excalidraw or tldraw, a request to erase and then draw
+can place points inside that window without a close-up. A control
+labeled Delete still requires one. Titles and icon descriptions are
+hints and cannot establish what is under a point.
+
+An isolated verifier that cannot take desktop actions receives the crop.
+Another local check catches changes during verification.
+When a low-risk icon needs verification, Omadive hovers first so one close-up
 covers its hover styling. Icons that may be irreversible are checked at rest
 before the pointer moves, and again if hovering changes them.
 The compatibility path for label-only calls retains DevTools, AT-SPI and
