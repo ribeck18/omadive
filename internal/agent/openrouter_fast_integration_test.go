@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/screen"
@@ -53,7 +54,6 @@ var httpFastBackends = []httpFastBackend{
 func (b httpFastBackend) connect(ctx context.Context, serverURL string, cfg stream.SessionConfig) (stream.Session, error) {
 	cfg.APIKey = httpFastTestAPIKey
 	cfg.Model = b.model
-	cfg.LiveTranscription = false
 	cfg.ParseCommand = ParseFastCommand
 	if !b.openRouter {
 		return (stream.OpenAI{
@@ -141,12 +141,14 @@ type httpFastHarness struct {
 
 	server     *httptest.Server
 	requests   chan *httpFastReq
+	inworldWS  chan *inworldMockConn
 	reqCount   atomic.Int32
 	keyWarmups atomic.Int32
 
 	screen  *fastScreen
 	ptr     fakePointer
 	keys    *fastKeys
+	audio   chan AudioChunk
 	text    chan string
 	updates chan string
 
@@ -165,7 +167,32 @@ type httpFastHarness struct {
 	stopped bool
 }
 
+type inworldMockConn struct {
+	ctx        context.Context
+	conn       *websocket.Conn
+	audioReady chan struct{}
+	writeMu    sync.Mutex
+}
+
+func (c *inworldMockConn) send(t *testing.T, result map[string]any) {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"result": result})
+	if err != nil {
+		t.Fatalf("marshal inworld ws payload: %v", err)
+	}
+	c.writeMu.Lock()
+	err = c.conn.Write(c.ctx, websocket.MessageText, b)
+	c.writeMu.Unlock()
+	if err != nil {
+		t.Fatalf("write inworld ws event: %v", err)
+	}
+}
+
 func newHTTPFastHarness(t *testing.T, backend httpFastBackend) *httpFastHarness {
+	return newHTTPFastHarnessWithAudio(t, backend, false)
+}
+
+func newHTTPFastHarnessWithAudio(t *testing.T, backend httpFastBackend, liveTranscription bool) *httpFastHarness {
 	t.Helper()
 	ctx, cancel := context.WithCancelCause(t.Context())
 	h := &httpFastHarness{
@@ -175,8 +202,10 @@ func newHTTPFastHarness(t *testing.T, backend httpFastBackend) *httpFastHarness 
 		cancel:     cancel,
 		prompt:     stream.FastPrompt("", "", ""),
 		requests:   make(chan *httpFastReq, 64),
+		inworldWS:  make(chan *inworldMockConn, 4),
 		screen:     newFastScreen(),
 		keys:       newFastKeys(ctx),
+		audio:      make(chan AudioChunk, 16),
 		text:       make(chan string, 8),
 		updates:    make(chan string, 4),
 		typedCh:    make(chan string, 128),
@@ -238,6 +267,57 @@ func newHTTPFastHarness(t *testing.T, backend httpFastBackend) *httpFastHarness 
 			req.serve(ctx, w)
 			return
 
+		case liveTranscription && backend.openRouter && r.Method == http.MethodGet && r.URL.Path == "/api/alpha/realtime":
+			if got := r.URL.Query().Get("model"); got != "inworld/inworld-stt-1.5-realtime" {
+				t.Errorf("inworld ws model query = %q, want inworld/inworld-stt-1.5-realtime", got)
+				http.Error(w, "bad model", http.StatusBadRequest)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			conn.SetReadLimit(1 << 20)
+			_, rawCfg, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var setup struct {
+				TranscribeConfig struct {
+					ModelID          string `json:"modelId"`
+					AudioEncoding    string `json:"audioEncoding"`
+					SampleRateHertz  int    `json:"sampleRateHertz"`
+					NumberOfChannels int    `json:"numberOfChannels"`
+				} `json:"transcribeConfig"`
+			}
+			if err := json.Unmarshal(rawCfg, &setup); err != nil || setup.TranscribeConfig.ModelID != "inworld/inworld-stt-1.5" ||
+				setup.TranscribeConfig.AudioEncoding != "LINEAR16" || setup.TranscribeConfig.SampleRateHertz != 16000 || setup.TranscribeConfig.NumberOfChannels != 1 {
+				t.Errorf("unexpected inworld transcribeConfig: %s", rawCfg)
+				return
+			}
+			mc := &inworldMockConn{ctx: ctx, conn: conn, audioReady: make(chan struct{})}
+			select {
+			case h.inworldWS <- mc:
+			case <-ctx.Done():
+				return
+			}
+			var audioOnce sync.Once
+			for {
+				_, raw, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var chunk struct {
+					AudioChunk struct {
+						Content []byte `json:"content"`
+					} `json:"audioChunk"`
+				}
+				if json.Unmarshal(raw, &chunk) == nil && len(chunk.AudioChunk.Content) > 0 {
+					audioOnce.Do(func() { close(mc.audioReady) })
+				}
+			}
+
 		default:
 			t.Errorf("unexpected HTTP request %s %s", r.Method, r.URL.String())
 			http.Error(w, "not found", http.StatusNotFound)
@@ -246,7 +326,8 @@ func newHTTPFastHarness(t *testing.T, backend httpFastBackend) *httpFastHarness 
 
 	apps := []App{{ID: "example.desktop", Name: "Example"}}
 	sess, err := backend.connect(ctx, h.server.URL, stream.SessionConfig{
-		SystemPrompt: h.prompt,
+		SystemPrompt:      h.prompt,
+		LiveTranscription: liveTranscription,
 		LocalCommand: func(text string) (stream.Event, bool) {
 			return LocalFastCommand(text, apps)
 		},
@@ -291,6 +372,7 @@ func newHTTPFastHarness(t *testing.T, backend httpFastBackend) *httpFastHarness 
 		Session:       sess,
 		Screen:        h.screen,
 		Hands:         hands,
+		Audio:         h.audio,
 		Text:          h.text,
 		Updates:       h.updates,
 		FrameInterval: 10 * time.Millisecond,
@@ -779,6 +861,56 @@ func TestOpenRouterFastLoopNoDuplicateAfterDisconnectOrRetraction(t *testing.T) 
 				}
 			})
 		})
+	}
+}
+
+// TestOpenRouterInworldLiveSpeechInterimBeforeFinal exercises production
+// stream.NewProvider("openrouter").Connect with LiveTranscription:true and
+// STTProvider:"inworld" against one loopback server hosting both Inworld WS and
+// Responses SSE under the same API key, verifying spoken interim "Press Tab"
+// dispatches once before isFinal and matching final does not repeat it.
+func TestOpenRouterInworldLiveSpeechInterimBeforeFinal(t *testing.T) {
+	backend := httpFastBackends[1] // openrouter
+	h := newHTTPFastHarnessWithAudio(t, backend, true)
+	ws := streamRead(t, h.inworldWS)
+
+	h.audio <- AudioChunk{PCM: bytes.Repeat([]byte{1, 0}, 800)}
+	streamRead(t, ws.audioReady)
+
+	ws.send(t, map[string]any{"speechStarted": map[string]any{}})
+	h.waitStreamEvent(t, "EventSpeechStart", func(e stream.Event) bool { return e.Kind == stream.EventSpeechStart })
+
+	ws.send(t, map[string]any{"transcription": map[string]any{"transcript": "Press Tab", "isFinal": false}})
+	h.waitStreamEvent(t, "EventLiveTranscript Press Tab", func(e stream.Event) bool {
+		return e.Kind == stream.EventLiveTranscript && e.Text == "Press Tab"
+	})
+
+	req := h.nextReq(t)
+	req.assertWireContract(t, backend, h.prompt, backend.model, "Press Tab")
+	req.sendDeltas("key Tab\n", "done\n")
+
+	// Interim action must execute on fake desktop before Inworld sends isFinal.
+	h.waitKey(t, "Tab")
+	if tm := h.waitTiming(t, "key"); tm.Err != nil || tm.Replayed {
+		t.Fatalf("unexpected interim key timing: %+v", tm)
+	}
+	h.waitDecision(t)
+	h.assertNoPhantomDone(t, "before Inworld isFinal arrives")
+
+	// Matching final must settle without repeating Tab or making another request.
+	ws.send(t, map[string]any{"transcription": map[string]any{"transcript": "Press Tab.", "isFinal": true}})
+	h.waitStreamEvent(t, "final EventTranscript", func(e stream.Event) bool { return e.Kind == stream.EventTranscript && e.Final })
+	h.waitDone(t)
+	h.stop()
+
+	if got, want := h.keys.snapshot(), []string{"combo Tab"}; !slices.Equal(got, want) {
+		t.Fatalf("keys = %v, want %v", got, want)
+	}
+	if got := h.doneCount.Load(); got != 1 {
+		t.Fatalf("doneCount = %d, want 1", got)
+	}
+	if got := h.reqCount.Load(); got != 1 {
+		t.Fatalf("matching final triggered %d Responses requests, want 1", got)
 	}
 }
 
