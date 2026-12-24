@@ -36,6 +36,7 @@ var (
 	errPaused          = errors.New(stream.CutPaused)
 	errInvalidated     = errors.New(stream.CutSuperseded)
 	errMonitorChanged  = errors.New(stream.CutMonitor)
+	errContextChanged  = errors.New(stream.CutContext)
 	errMonitorMoved    = errors.New("screen changed monitors or is not ready")
 	errNoEffect        = errors.New(stream.CutNoEffect)
 	errUnrequestedWait = errors.New("timed wait or shell sleep is only allowed when the user explicitly requests a duration; do not wait for page readiness, use bare wait to yield")
@@ -158,6 +159,8 @@ type streamBatch struct {
 	visualAt time.Time
 	before   view      // the screen just before the last visual action
 	acted    time.Time // when that action ran
+
+	unseen bool // focus moved somewhere the model has not seen in this response
 
 	provisional bool // dispatch only: the response began before the final transcript
 }
@@ -1542,7 +1545,10 @@ func (r *streamRun) execute(ctx context.Context) error {
 					if j.request.finished() {
 						j.timing.Err = errors.New("wait for a user request")
 						j.terminal, j.complete = true, false
-					} else if j.batch.failed && j.timing.Err == nil {
+					} else if j.timing.Err == nil && (j.batch.failed || j.batch.unseen && blindInput(j.action)) {
+						if !j.batch.failed {
+							j.batch.failed, j.batch.dropErr = true, errContextChanged
+						}
 						// A terminal call in the same response was planned before the
 						// model knew the result. Return the error and let it recover.
 						j.timing.Err = j.batch.dropError()
@@ -1774,6 +1780,9 @@ func (r *streamRun) perform(j *streamJob) {
 				started = time.Now()
 			}
 			j.request.afterAction(j.ctx, r.Hands, a, origin)
+			if r.fastLoop() {
+				j.batch.trackContext(a)
+			}
 			j.batch.visualAt = started
 			if !j.pressed.IsZero() {
 				j.batch.acted = j.pressed // only later frames can show its effect

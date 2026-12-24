@@ -88,7 +88,7 @@ func failureReason(err error) string {
 		return "lookup-unavailable"
 	case errors.Is(err, accessibility.ErrActivation):
 		return "activation-uncertain"
-	case errors.Is(err, errBatchFailed):
+	case errors.Is(err, errBatchFailed), errors.Is(err, errContextChanged):
 		return "dependency-failed"
 	case errors.Is(err, errRecheck):
 		return "recheck"
