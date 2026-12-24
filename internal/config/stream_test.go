@@ -114,10 +114,10 @@ fast_cursor = false
 		`provider = "typo"`, `provider = ""`,
 		"provider = \"openai\"\nopenai_model = \" \"",
 		"provider = \"openrouter\"\nmodel = \" \"",
-		"provider = \"openrouter\"\nbase_url = \"\"",
 		"provider = \"openrouter\"\nbase_url = \"openrouter.ai/api/v1\"",
 		"provider = \"openrouter\"\nbase_url = \"ftp://openrouter.ai/api/v1\"",
-		`stt_provider = ""`, `stt_provider = "parakeet"`, `stt_provider = "inwrold"`,
+		`stt_provider = "parakeet"`, `stt_provider = "inwrold"`,
+		"provider = \"openrouter\"\nstt_provider = \"whisper\"",
 		"stream_fps_max = 0", "stream_fps_max = -1", "stream_fps_max = 31",
 		"stream_fps_max = nan", "stream_fps_idle = nan", "stream_fps_idle = inf",
 		"stream_fps_idle = -0.1", "stream_fps_idle = 30.1",
@@ -129,6 +129,123 @@ fast_cursor = false
 			t.Errorf("accepted %q", invalid)
 		}
 	}
+}
+
+func TestLegacyBlankAndUnknownSTTMigration(t *testing.T) {
+	t.Run("fresh install keeps Inworld default", func(t *testing.T) {
+		useDir(t)
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Provider != "openai" || c.STTProvider != "inworld" || c.STTProviderName() != "inworld" || c.BaseURL != "https://openrouter.ai/api/v1" {
+			t.Fatalf("unexpected fresh defaults: %+v", c)
+		}
+	})
+
+	t.Run("blank stt_provider and base_url normalize safely on decode and refresh", func(t *testing.T) {
+		p := useDir(t)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range []string{
+			"provider = \"openrouter\"\nstt_provider = \"\"\nbase_url = \"\"\n",
+			"provider = \"openrouter\"\nstt_provider = \"   \"\nbase_url = \"  \t \"\n",
+			"stt_provider = \" \"\nbase_url = \"\"\n",
+		} {
+			got, err := decode(text)
+			if err != nil {
+				t.Fatalf("decode(%q): %v", text, err)
+			}
+			if got.Provider != "openrouter" || got.STTProvider != "local" || got.STTProviderName() != "local" || got.BaseURL != Default().BaseURL {
+				t.Fatalf("decode(%q): got=%+v", text, got)
+			}
+		}
+
+		// Outdated generated template with blank stt_provider/base_url and explicit active model
+		// must refresh cleanly via Sync without opting into cloud STT or losing the model.
+		outdated := strings.Replace(oldTemplate, `provider = "openai"`, `provider = "openrouter"`, 1) + `
+model = "anthropic/claude-haiku-5.5"
+stt_provider = "  "
+base_url = ""
+`
+		if err := os.WriteFile(p, []byte(outdated), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.Provider != "openrouter" || before.Model != "anthropic/claude-haiku-5.5" || before.STTProvider != "local" || before.BaseURL != Default().BaseURL {
+			t.Fatalf("Load outdated blank fields: %+v", before)
+		}
+		msg, err := Sync()
+		if err != nil || !strings.Contains(msg, "cleaned up") {
+			t.Fatalf("Sync outdated blank fields: msg=%q err=%v", msg, err)
+		}
+		after, err := Load()
+		if err != nil || !reflect.DeepEqual(after, before) {
+			t.Fatalf("Sync round-trip mismatch:\n got %+v\nwant %+v (%v)", after, before, err)
+		}
+		if msg, err := Sync(); err != nil || msg != "" {
+			t.Fatalf("second Sync changed file: msg=%q err=%v", msg, err)
+		}
+	})
+
+	t.Run("openai loads with irrelevant unknown legacy stt_provider but switching to openrouter rejects it", func(t *testing.T) {
+		p := useDir(t)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw := oldTemplate + "\nstt_provider = \"whisper\"\nmodel = \"anthropic/claude-haiku-5.5\"\n"
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("OpenAI failed to load with unknown legacy stt_provider: %v", err)
+		}
+		if c.Provider != "openai" || c.STTProvider != "whisper" || c.STTProviderName() != "local" || c.Model != "anthropic/claude-haiku-5.5" {
+			t.Fatalf("unexpected OpenAI load with legacy STT: %+v", c)
+		}
+		// Sync/refresh preserves active model and legacy stt_provider while staying valid for OpenAI.
+		msg, err := Sync()
+		if err != nil || !strings.Contains(msg, "cleaned up") {
+			t.Fatalf("Sync OpenAI with legacy STT: msg=%q err=%v", msg, err)
+		}
+		afterSync, err := Load()
+		if err != nil || !reflect.DeepEqual(afterSync, c) {
+			t.Fatalf("OpenAI Sync round-trip mismatch:\n got %+v\nwant %+v (%v)", afterSync, c, err)
+		}
+		// Unrelated OpenAI Update succeeds and preserves active values.
+		afterSync.OpenAIFastMode = true
+		if err := Update(afterSync); err != nil {
+			t.Fatalf("OpenAI Update with legacy STT failed: %v", err)
+		}
+		reloaded, err := Load()
+		if err != nil || !reloaded.OpenAIFastMode || reloaded.STTProvider != "whisper" || reloaded.Model != "anthropic/claude-haiku-5.5" {
+			t.Fatalf("OpenAI Update altered legacy STT or model: %+v (%v)", reloaded, err)
+		}
+
+		// Switching to OpenRouter with that unknown STT must be rejected (cannot silently opt in to cloud STT).
+		switched := reloaded
+		switched.Provider = "openrouter"
+		if err := Update(switched); err == nil {
+			t.Fatal("Update allowed switching to OpenRouter with unknown stt_provider")
+		}
+		if err := Save(switched); err == nil {
+			t.Fatal("Save allowed switching to OpenRouter with unknown stt_provider")
+		}
+		// Explicitly choosing local (or inworld) allows switching while preserving active model.
+		switched.STTProvider = "local"
+		if err := Update(switched); err != nil {
+			t.Fatalf("Update to OpenRouter with explicit local failed: %v", err)
+		}
+		final, err := Load()
+		if err != nil || final.Provider != "openrouter" || final.STTProvider != "local" || final.Model != "anthropic/claude-haiku-5.5" {
+			t.Fatalf("explicit switch lost model or STT: %+v (%v)", final, err)
+		}
+	})
 }
 
 func TestOpenRouterModelsRoutingAndSTTRoundTrip(t *testing.T) {

@@ -267,12 +267,18 @@ func decode(text string) (Config, error) {
 	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
 	c.OpenAIModel = strings.TrimSpace(c.OpenAIModel)
 	c.BaseURL = strings.TrimSpace(c.BaseURL)
+	if c.BaseURL == "" {
+		c.BaseURL = Default().BaseURL
+	}
 	c.Model = strings.TrimSpace(c.Model)
 	c.DeepModel = strings.TrimSpace(c.DeepModel)
 	c.Reasoning = strings.ToLower(strings.TrimSpace(c.Reasoning))
 	c.DeepEffort = strings.ToLower(strings.TrimSpace(c.DeepEffort))
 	c.ProviderSort = strings.ToLower(strings.TrimSpace(c.ProviderSort))
 	c.STTProvider = strings.ToLower(strings.TrimSpace(c.STTProvider))
+	if c.STTProvider == "" {
+		c.STTProvider = fallbackSTTProvider
+	}
 	c.PointerSpeed = strings.ToLower(strings.TrimSpace(c.PointerSpeed))
 	// Previous versions wrote a conversational model into generated configs.
 	if strings.HasPrefix(c.OpenAIModel, "gpt-realtime") {
@@ -303,7 +309,7 @@ func (c Config) validate() error {
 		return errors.New("model must not be empty")
 	case c.Provider == "openrouter" && !validBaseURL(c.BaseURL):
 		return errors.New("base_url must be a valid http or https URL")
-	case !slices.Contains(STTProviders, strings.ToLower(strings.TrimSpace(c.STTProvider))):
+	case c.Provider == "openrouter" && !slices.Contains(STTProviders, strings.ToLower(strings.TrimSpace(c.STTProvider))):
 		return fmt.Errorf("stt_provider must be one of %s", strings.Join(STTProviders, ", "))
 	case !(c.StreamFPSMax >= 0.001 && c.StreamFPSMax <= 30):
 		return errors.New("stream_fps_max must be between 0.001 and 30")
