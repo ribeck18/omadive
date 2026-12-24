@@ -133,6 +133,9 @@ func (a Action) Summary() string {
 	case "type":
 		return "type " + clip(a.Text, 40)
 	case "key":
+		if a.Count > 1 {
+			return fmt.Sprintf("%s ×%d", a.Keys, a.Count)
+		}
 		return a.Keys
 	case "hold_key":
 		return fmt.Sprintf("hold %s (%d ms)", strings.TrimSpace(a.Keys), a.Ms)

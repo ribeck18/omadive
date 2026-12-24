@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/stream"
 )
 
@@ -222,7 +223,10 @@ func ParseFastCommand(line string) (stream.Event, error) {
 	case "draw":
 		return parseFastDraw(rest)
 
-	case "key", "keys", "press", "launch", "open", "open_url", "goto", "new_window", "nav", "navigate", "omarchy", "shell", "eval":
+	case "key", "keys", "press":
+		return parseFastKey(rest)
+
+	case "launch", "open", "open_url", "goto", "new_window", "nav", "navigate", "omarchy", "shell", "eval":
 		canonical := cmd
 		if rest != "" {
 			canonical += " " + rest
@@ -243,10 +247,6 @@ func ParseFastCommand(line string) (stream.Event, error) {
 
 func fastTextAction(a Action) (stream.Event, error) {
 	switch a.Op {
-	case "key":
-		return fastEvent("key", struct {
-			Combo string `json:"combo"`
-		}{Combo: a.Keys})
 	case "launch":
 		return fastEvent("launch", struct {
 			App string `json:"app"`
@@ -281,6 +281,74 @@ func fastTextAction(a Action) (stream.Event, error) {
 	default:
 		return stream.Event{}, fmt.Errorf("unsupported command op %q", a.Op)
 	}
+}
+
+func parseFastKey(rest string) (stream.Event, error) {
+	if rest == "" {
+		return stream.Event{}, fmt.Errorf("key needs a combo")
+	}
+	combo, rem := takeToken(rest)
+	if rem == "" {
+		return fastEvent("key", struct {
+			Combo string `json:"combo"`
+		}{Combo: combo})
+	}
+	prefix, last := splitLastToken(rest)
+	signedCount := len(last) > 1 && last[0] == '+' && func() bool {
+		_, err := parseStrictInt(last[1:], 0, math.MaxInt)
+		return err == nil && !allModifiers(prefix)
+	}()
+	if !signedCount {
+		if _, err := input.ParseCombo(rest); err == nil {
+			return fastEvent("key", struct {
+				Combo string `json:"combo"`
+			}{Combo: rest})
+		}
+	}
+	if _, err := input.ParseCombo(prefix); err != nil {
+		return stream.Event{}, fmt.Errorf("invalid key combo %q: %w", prefix, err)
+	}
+	count, err := parseStrictInt(last, 1, maxKeyRepeat)
+	if err != nil {
+		return stream.Event{}, fmt.Errorf("key count must be 1..%d: %w", maxKeyRepeat, err)
+	}
+	payload := struct {
+		Combo string `json:"combo"`
+		Count int    `json:"count,omitempty"`
+	}{Combo: prefix}
+	if count > 1 {
+		payload.Count = count
+	}
+	return fastEvent("key", payload)
+}
+
+func allModifiers(combo string) bool {
+	codes, err := input.ParseCombo(combo)
+	if err != nil || len(codes) == 0 {
+		return false
+	}
+	for _, code := range codes {
+		isMod := false
+		for _, name := range []string{"ctrl", "ctrl_r", "shift", "shift_r", "alt", "alt_r", "super", "super_r"} {
+			if mod, err := input.KeyCode(name); err == nil && code == mod {
+				isMod = true
+				break
+			}
+		}
+		if !isMod {
+			return false
+		}
+	}
+	return true
+}
+
+func splitLastToken(s string) (prefix, last string) {
+	s = strings.TrimRight(s, " \t")
+	i := strings.LastIndexAny(s, " \t")
+	if i < 0 {
+		return "", s
+	}
+	return strings.TrimRight(s[:i], " \t"), s[i+1:]
 }
 
 func parseFastScroll(rest string) (stream.Event, error) {

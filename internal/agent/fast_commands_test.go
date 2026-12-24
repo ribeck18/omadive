@@ -222,7 +222,7 @@ func TestParseFastCommandRoundTrip(t *testing.T) {
 			line: "key ctrl+shift+t",
 			name: "key",
 			check: func(t *testing.T, a Action) {
-				if a.Op != "key" || a.Keys != "ctrl+shift+t" {
+				if a.Op != "key" || a.Keys != "ctrl+shift+t" || a.Count != 0 {
 					t.Fatalf("got %+v", a)
 				}
 			},
@@ -591,6 +591,41 @@ func TestParseFastCommandRejectsMalformed(t *testing.T) {
 		"type ",
 		"type hello\nworld",
 		"key",
+		"keys",
+		"press",
+		"key   ",
+		"key bogus 5",
+		"key ctrl+bogus 5",
+		"key +ctrl 5",
+		"key ++ 5",
+		"key ctrl + bogus",
+		"key ctrl + a 0",
+		"key ctrl + a 101",
+		"key ctrl + a 2 3",
+		"key Right 0",
+		"key Right -1",
+		"key Right +0",
+		"key Right +5",
+		"key Shift+Left +5",
+		"key Ctrl+a +5",
+		"key Ctrl +12",
+		"key Right 101",
+		"key Right 99999999999999999999999",
+		"key Right 1.5",
+		"key Right 1.0",
+		"key Right 1e2",
+		"key Right 0x10",
+		"key Right 1_0",
+		"key Right 5x",
+		"key Right extra",
+		"key Right 2 3",
+		"key Right 2 extra",
+		"key Right 1 1",
+		"keys Right 0",
+		"press Right 101",
+		"key + 0",
+		"key ctrl++ 101",
+		"key + 2 3",
 		"copy",
 		"copy ",
 		"clipboard",
@@ -656,6 +691,65 @@ func TestParseFastCommandRejectsMalformed(t *testing.T) {
 	for _, line := range bad {
 		if ev, err := ParseFastCommand(line); err == nil {
 			t.Errorf("accepted malformed %q as %+v (%s)", line, ev, ev.Args)
+		}
+	}
+}
+
+func TestParseFastCommandKeyWireShape(t *testing.T) {
+	for _, tc := range []struct {
+		line      string
+		wantArgs  string
+		wantCombo string
+		wantCount int
+	}{
+		{"key Right", `{"combo":"Right"}`, "Right", 0},
+		{"keys super+space", `{"combo":"super+space"}`, "super+space", 0},
+		{"keys ctrl+shift+t", `{"combo":"ctrl+shift+t"}`, "ctrl+shift+t", 0},
+		{"press Escape", `{"combo":"Escape"}`, "Escape", 0},
+		{"press Return", `{"combo":"Return"}`, "Return", 0},
+		{"key +", `{"combo":"+"}`, "+", 0},
+		{"key ctrl++", `{"combo":"ctrl++"}`, "ctrl++", 0},
+		{"key ctrl + a", `{"combo":"ctrl + a"}`, "ctrl + a", 0},
+		{"key ctrl+ a", `{"combo":"ctrl+ a"}`, "ctrl+ a", 0},
+		{"key ctrl +a", `{"combo":"ctrl +a"}`, "ctrl +a", 0},
+		{"key ctrl+ 1", `{"combo":"ctrl+ 1"}`, "ctrl+ 1", 0},
+		{"key Ctrl +1", `{"combo":"Ctrl +1"}`, "Ctrl +1", 0},
+		{"key Control +1", `{"combo":"Control +1"}`, "Control +1", 0},
+		{"keys Ctrl +1", `{"combo":"Ctrl +1"}`, "Ctrl +1", 0},
+		{"press Ctrl +1", `{"combo":"Ctrl +1"}`, "Ctrl +1", 0},
+		{"key Super +2", `{"combo":"Super +2"}`, "Super +2", 0},
+		{"key Alt +3", `{"combo":"Alt +3"}`, "Alt +3", 0},
+		{"key Cmd +0", `{"combo":"Cmd +0"}`, "Cmd +0", 0},
+		{"key Ctrl+Shift +1", `{"combo":"Ctrl+Shift +1"}`, "Ctrl+Shift +1", 0},
+		{"key ctrl + shift + t", `{"combo":"ctrl + shift + t"}`, "ctrl + shift + t", 0},
+		{"key Right 1", `{"combo":"Right"}`, "Right", 0},
+		{"key Right 64", `{"combo":"Right","count":64}`, "Right", 64},
+		{"key Shift+Left 12", `{"combo":"Shift+Left","count":12}`, "Shift+Left", 12},
+		{"key BackSpace 100", `{"combo":"BackSpace","count":100}`, "BackSpace", 100},
+		{"key + 5", `{"combo":"+","count":5}`, "+", 5},
+		{"key ctrl++ 5", `{"combo":"ctrl++","count":5}`, "ctrl++", 5},
+		{"keys Tab 4", `{"combo":"Tab","count":4}`, "Tab", 4},
+		{"press Down 20", `{"combo":"Down","count":20}`, "Down", 20},
+		{"key 5 3", `{"combo":"5","count":3}`, "5", 3},
+		{"key super+code:10 2", `{"combo":"super+code:10","count":2}`, "super+code:10", 2},
+		{"key ctrl + a 12", `{"combo":"ctrl + a","count":12}`, "ctrl + a", 12},
+	} {
+		ev, err := ParseFastCommand(tc.line)
+		if err != nil {
+			t.Fatalf("ParseFastCommand(%q): %v", tc.line, err)
+		}
+		if ev.Kind != stream.EventToolCall || ev.Name != "key" || ev.ID != "" {
+			t.Fatalf("%q: unexpected event %+v", tc.line, ev)
+		}
+		if string(ev.Args) != tc.wantArgs {
+			t.Fatalf("%q: wire args = %s, want %s", tc.line, ev.Args, tc.wantArgs)
+		}
+		a, err := ParseStreamTool(ev.Name, ev.Args)
+		if err != nil {
+			t.Fatalf("%q: ParseStreamTool(%s): %v", tc.line, ev.Args, err)
+		}
+		if a.Op != "key" || a.Keys != tc.wantCombo || a.Count != tc.wantCount {
+			t.Fatalf("%q: decoded %+v, want combo=%q count=%d", tc.line, a, tc.wantCombo, tc.wantCount)
 		}
 	}
 }

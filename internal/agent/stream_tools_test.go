@@ -40,6 +40,80 @@ func TestParseStreamTool(t *testing.T) {
 		if tc.op == "browser_type" && (a.Element == nil || *a.Element != 0 || !a.Submit) {
 			t.Errorf("missing element/submit: %+v", a)
 		}
+		if tc.op == "key" && a.Count != 0 {
+			t.Errorf("ordinary key count = %d, want 0 (%+v)", a.Count, a)
+		}
+	}
+}
+
+func TestParseStreamToolKeyCount(t *testing.T) {
+	for _, tc := range []struct {
+		args      string
+		wantCombo string
+		wantCount int
+		wantLast  bool
+	}{
+		{`{"combo":"Right"}`, "Right", 0, false},
+		{`{"combo":"+"}`, "+", 0, false},
+		{`{"combo":"ctrl++"}`, "ctrl++", 0, false},
+		{`{"combo":"ctrl + a"}`, "ctrl + a", 0, false},
+		{`{"combo":"synthetic"}`, "synthetic", 0, false},
+		{`{"combo":"Right","count":1}`, "Right", 1, false},
+		{`{"combo":"Right","count":64}`, "Right", 64, false},
+		{`{"combo":"Shift+Left","count":12}`, "Shift+Left", 12, false},
+		{`{"combo":"Right","count":100}`, "Right", 100, false},
+		{`{"combo":"ctrl++","count":3}`, "ctrl++", 3, false},
+		{`{"combo":"ctrl + a","count":12}`, "ctrl + a", 12, false},
+		{`{"combo":"Right","count":12,"last":true}`, "Right", 12, true},
+	} {
+		a, err := ParseStreamTool("key", []byte(tc.args))
+		if err != nil {
+			t.Errorf("key(%s): unexpected error: %v", tc.args, err)
+			continue
+		}
+		if a.Op != "key" || a.Keys != tc.wantCombo || a.Count != tc.wantCount || a.last != tc.wantLast {
+			t.Errorf("key(%s) = %+v (last=%t), want combo=%q count=%d last=%t", tc.args, a, a.last, tc.wantCombo, tc.wantCount, tc.wantLast)
+		}
+	}
+
+	for _, tc := range []struct{ name, args string }{
+		{"key", `{"combo":"Right","count":0}`},
+		{"key", `{"combo":"Right","count":-1}`},
+		{"key", `{"combo":"Right","count":101}`},
+		{"key", `{"combo":"Right","count":99999999999999999999999}`},
+		{"key", `{"combo":"Right","count":null}`},
+		{"key", `{"combo":"Right","count":1.5}`},
+		{"key", `{"combo":"Right","count":1.0}`},
+		{"key", `{"combo":"Right","count":1e2}`},
+		{"key", `{"combo":"Right","count":"5"}`},
+		{"key", `{"combo":"Right","count":true}`},
+		{"key", `{"combo":"Right","count":[5]}`},
+		{"key", `{"combo":"Right","count":{}}`},
+		{"key", `{"combo":"Right","count":5,"extra":1}`},
+		{"key", `{"combo":"Right","app":"Firefox"}`},
+		{"key", `{"combo":"bogus","count":5}`},
+		{"key", `{"combo":"ctrl+bogus","count":5}`},
+		{"key", `{"combo":"a b","count":2}`},
+		{"key", `{"combo":"Right\n","count":2}`},
+		{"key", `{"combo":"Right\x00","count":2}`},
+		{"key", `{"combo":""}`},
+		{"key", `{"combo":" ","count":2}`},
+		{"key", `{"count":5}`},
+		// count must stay strictly on key (and click's existing 1..3), never other tools.
+		{"launch", `{"app":"Spotify","count":2}`},
+		{"open_url", `{"url":"https://example.org","count":2}`},
+		{"omarchy", `{"command":"theme list","count":2}`},
+		{"shell", `{"command":"pwd","count":2}`},
+		{"reply", `{"text":"hi","count":2}`},
+		{"done", `{"say":"ok","count":2}`},
+		{"type", `{"text":"hi","count":2}`},
+		{"hold_key", `{"combo":"w","ms":100,"count":2}`},
+		{"move", `{"x":10,"y":20,"count":2}`},
+		{"scroll", `{"dx":0,"dy":5,"count":2}`},
+	} {
+		if a, err := ParseStreamTool(tc.name, []byte(tc.args)); err == nil {
+			t.Errorf("accepted %s(%s) as %+v", tc.name, tc.args, a)
+		}
 	}
 }
 
