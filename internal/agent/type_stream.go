@@ -22,7 +22,7 @@ const typePiece = 64
 // typeStream types a text while the model is still writing it. Texts in done
 // were already typed for this request. As long as the new one could be a
 // repeat of any of them, it is held back.
-func (r *streamRun) typeStream(ctx context.Context, s *stream.TextStream, done []string) (typed string, end stream.TextEnd, err error) {
+func (r *streamRun) typeStream(ctx context.Context, s *stream.TextStream, done []string, stop *stopHold) (typed string, end stream.TextEnd, err error) {
 	// No window is a valid state too, e.g. a launcher on an empty workspace.
 	home, _ := r.window()
 	var all strings.Builder // normalized text so far
@@ -39,6 +39,13 @@ func (r *streamRun) typeStream(ctx context.Context, s *stream.TextStream, done [
 		for rest := []rune(all.String()[sent:]); len(rest) > 0; {
 			if err := context.Cause(ctx); err != nil {
 				return stopped(err)
+			}
+			// The caption can become "stop" in the middle of a long line.
+			// Recheck focus after a hold before delivering the next piece.
+			if stop.held() {
+				if err := stop.wait(ctx); err != nil {
+					return stopped(err)
+				}
 			}
 			if now, _ := r.window(); !sameWindow(home, now) {
 				return stopped(errors.New("another window took the focus"))

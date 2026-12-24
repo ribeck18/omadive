@@ -26,7 +26,7 @@ import (
 	"github.com/ribeck18/omadive/internal/voice"
 )
 
-const Version = "0.2.2"
+const Version = "0.3.0"
 
 // Daemon is the long-lived Omadive process.
 type Daemon struct {
@@ -58,6 +58,14 @@ type Daemon struct {
 	driving      bool          // the overlay is drawing the pointer away from its corner
 	settling     chan struct{} // closed to end a wait in settleDrive
 	mouseNote    string        // last logged mouse-watch mode (under mu)
+	cheats       string        // last Hyprland keybind cheatsheet (under mu)
+	haveCheats   bool          // whether cheats has been populated (under mu)
+
+	// Optional test hooks; nil uses production desktop/device implementations.
+	watchPointers     func(context.Context) (<-chan struct{}, int, int)
+	watchFastPointers func(context.Context) (<-chan struct{}, int, int)
+	focusedMon        func() (hypr.Monitor, error)
+	snapshotJPEGFn    func(context.Context, hypr.Monitor, screen.Options) (*screen.Shot, error)
 }
 
 // Run starts the daemon and blocks until ctx ends.
@@ -144,6 +152,7 @@ func Run(ctx context.Context) error {
 		FocusedWindow: d.hypr.ActiveWindow,
 		Windows:       d.hypr.Clients,
 		FastMode:      cfg.Direct() && cfg.FastCursor,
+		FastPacing:    d.fastPacing,
 		Keys:          deviceOrNil(d.dev),
 		TypeText:      input.TypeText,
 		Browser:       d.cdp,
@@ -157,6 +166,7 @@ func Run(ctx context.Context) error {
 			return strings.EqualFold(strings.TrimSpace(d.cfg.WindowWorkspace), "new")
 		},
 	}
+	d.configureDesktopActions()
 	d.agent = &agent.Agent{
 		LLM: d.llm,
 		Settings: agent.Settings{
@@ -229,6 +239,13 @@ func startDetached(name string, args ...string) error {
 }
 
 func nowMS() int64 { return time.Now().UnixMilli() }
+
+// fastPacing reports whether direct fast cursor and virtual input pacing is enabled.
+func (d *Daemon) fastPacing() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.Direct() && d.cfg.FastCursor
+}
 
 // ---- state ----
 
@@ -366,14 +383,32 @@ func (d *Daemon) handle(req ipc.Request) ipc.Reply {
 			d.mu.Lock()
 			d.cfg.PillEnabled, d.cfg.PillPosition = cfg.PillEnabled, cfg.PillPosition
 			d.cfg.Character, d.cfg.Palette = cfg.Character, cfg.Palette
+			d.cfg.PointerSpeed = cfg.PointerSpeed
+			d.cfg.FastCursor = cfg.FastCursor
 			d.cfg.CursorGlideMs, d.cfg.HideCursor = cfg.CursorGlideMs, cfg.HideCursor
+			d.cfg.OpenAIFastMode = cfg.OpenAIFastMode
 			d.cfg.WindowWorkspace = cfg.WindowWorkspace
 			d.cfg.DesktopContext = cfg.DesktopContext
 			d.mu.Unlock()
 			d.setState("", func(s *ipc.Status) { s.Pill = pillOf(cfg) })
+			if d.direct != nil {
+				d.direct.syncFastMode()
+			}
 		}
-		if b, err := d.hypr.Binds(); err == nil && d.agent != nil {
-			d.setPrompts(agent.Cheatsheet(b))
+		var cheats string
+		haveCheats := false
+		if d.hypr != nil {
+			if b, err := d.hypr.Binds(); err == nil {
+				cheats, haveCheats = agent.Cheatsheet(b), true
+			}
+		}
+		if !haveCheats {
+			d.mu.Lock()
+			cheats, haveCheats = d.cheats, d.haveCheats
+			d.mu.Unlock()
+		}
+		if haveCheats && (d.agent != nil || d.direct != nil) {
+			d.setPrompts(cheats)
 		}
 		return ipc.Reply{OK: true}
 	}
@@ -430,7 +465,7 @@ func (d *Daemon) startVoice(ctx context.Context, cfg config.Config) {
 	d.mu.Unlock()
 	log.Printf("voice ready in %s (%s)", time.Since(t0).Round(time.Millisecond), eng.Provider())
 	d.setState("", func(s *ipc.Status) { s.STT = eng.Provider() })
-	if d.snapshot().State == "error" {
+	if d.direct == nil && d.snapshot().State == "error" {
 		d.setState("idle", nil)
 		d.refreshReady()
 	}
@@ -627,6 +662,36 @@ func (d *Daemon) runTask(text, source string) {
 	d.setState("idle", func(s *ipc.Status) { s.Reply = res.Say })
 }
 
+func (d *Daemon) openPointers(ctx context.Context, fast bool) (<-chan struct{}, int, int) {
+	if fast && d.watchFastPointers != nil {
+		return d.watchFastPointers(ctx)
+	}
+	if d.watchPointers != nil {
+		return d.watchPointers(ctx)
+	}
+	if fast {
+		return input.WatchPointerActivity(ctx)
+	}
+	return input.WatchPointers(ctx)
+}
+
+func (d *Daemon) focusedMonitor() (hypr.Monitor, error) {
+	if d.focusedMon != nil {
+		return d.focusedMon()
+	}
+	if d.hypr == nil {
+		return hypr.Monitor{}, errors.New("hyprland client unavailable")
+	}
+	return d.hypr.FocusedMonitor()
+}
+
+func (d *Daemon) snapshotJPEG(ctx context.Context, mon hypr.Monitor, opt screen.Options) (*screen.Shot, error) {
+	if d.snapshotJPEGFn != nil {
+		return d.snapshotJPEGFn(ctx, mon, opt)
+	}
+	return screen.SnapshotJPEG(ctx, mon, opt)
+}
+
 // watchMouse stops the task when the user takes the mouse. It reads the
 // physical mice and touchpads directly, so the compositor moving the cursor
 // by itself (Hyprland warps it on focus and workspace changes) never counts.
@@ -634,9 +699,9 @@ func (d *Daemon) runTask(text, source string) {
 // its access hasn't been applied yet), it also falls back to watching the
 // cursor position.
 func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc) {
-	moved, readable, unreadable := input.WatchPointers(ctx)
+	moved, readable, unreadable := d.openPointers(ctx, false)
 	d.noteMouseWatch(readable, unreadable)
-	if readable == 0 || unreadable > 0 {
+	if (readable == 0 || unreadable > 0) && d.hands != nil && d.hands.Pointer != nil {
 		go func() {
 			if d.direct != nil {
 				d.hands.Rebaseline()
@@ -648,6 +713,94 @@ func (d *Daemon) watchMouse(ctx context.Context, cancel context.CancelCauseFunc)
 	case <-ctx.Done():
 	case <-moved:
 		cancel(agent.ErrUserMoved)
+	}
+}
+
+// watchPointerActivity reports coalesced repeated physical pointer activity for
+// fast sessions until ctx ends. When some pointer device can't be read directly
+// it also runs a cursor-position fallback that ignores Omadive's own moves and
+// Hyprland auto-warps.
+func (d *Daemon) watchPointerActivity(ctx context.Context) <-chan struct{} {
+	moved, readable, unreadable := d.openPointers(ctx, true)
+	d.noteMouseWatch(readable, unreadable)
+	if readable > 0 && unreadable == 0 {
+		return moved
+	}
+	out := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case out <- struct{}{}:
+		default:
+		}
+	}
+	if moved != nil {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case _, ok := <-moved:
+					if !ok {
+						return
+					}
+					notify()
+				}
+			}
+		}()
+	}
+	if d.hands != nil && d.hands.Pointer != nil {
+		go func() {
+			d.hands.Rebaseline()
+			d.watchCursorActivity(ctx, notify)
+		}()
+	}
+	return out
+}
+
+// watchCursorActivity is the repeated-activity cursor fallback when physical
+// evdev nodes are unreadable. It ignores Omadive's own moves and compositor
+// auto-warps to the focused window or monitor center.
+func (d *Daemon) watchCursorActivity(ctx context.Context, notify func()) {
+	const (
+		coldThreshold   = 40.0
+		activeThreshold = 8.0
+		activeWindow    = 2500 * time.Millisecond
+	)
+	t := time.NewTicker(60 * time.Millisecond)
+	defer t.Stop()
+	var lastActive time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		active := !lastActive.IsZero() && time.Since(lastActive) <= activeWindow
+		threshold := coldThreshold
+		if active {
+			threshold = activeThreshold
+		}
+		if !d.hands.UserMoved(threshold) {
+			continue
+		}
+		if !active {
+			// Look again shortly: ride out a move of our own that was starting.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(80 * time.Millisecond):
+			}
+			if !d.hands.UserMoved(threshold) {
+				continue
+			}
+		}
+		if d.atWarpTarget() {
+			d.hands.Rebaseline()
+			continue
+		}
+		d.hands.Rebaseline()
+		lastActive = time.Now()
+		notify()
 	}
 }
 

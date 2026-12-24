@@ -103,3 +103,52 @@ func TestDevToolsUpdateToolsAndPrompt(t *testing.T) {
 		t.Fatal("controller not updated")
 	}
 }
+
+type fastToolSession struct {
+	toolSession
+}
+
+func (*fastToolSession) FastLoop() bool { return true }
+
+func TestFastLoopIgnoresDevToolsToggle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Provider = "openai"
+		d := &Daemon{cfg: cfg, hands: &agent.Hands{}}
+		c := &directController{
+			d:        d,
+			fastLoop: true,
+			prompt:   stream.FastPrompt("SUPER+B — Browser", "theme list", ""),
+			render: func(up bool) string {
+				t.Errorf("fastLoop unexpectedly rebuilt prompt on DevTools=%t", up)
+				return "rebuilt"
+			},
+		}
+		initial := c.prompt
+		c.setDevTools(true)
+		c.setDevTools(false)
+		if c.prompt != initial {
+			t.Fatalf("fastLoop prompt changed on DevTools toggle: %q", c.prompt)
+		}
+
+		// watchDevTools must exit immediately without polling or updating tools.
+		s := &fastToolSession{toolSession: toolSession{tools: make(chan []stream.ToolDecl, 1)}}
+		r := &directRun{directController: c}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.watchDevTools(t.Context(), s, false)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("watchDevTools did not return immediately for fastLoop session")
+		}
+		select {
+		case tools := <-s.tools:
+			t.Fatalf("fastLoop unexpectedly churned tools: %v", tools)
+		default:
+		}
+	})
+}

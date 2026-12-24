@@ -86,20 +86,22 @@ Just speak. For example:
 
 A correction changes what happens next, but it can't undo finished work. Supervise anything sensitive.
 
-### How clicking works
+### How the OpenAI fast loop works
 
-Name what you see, such as “click Pull requests”. With OpenAI, Omadive looks for that label through Chromium DevTools, then the app's accessibility interface, then text recognition on your computer.
+Omadive acts on a clear live caption and can finish before the final transcript arrives. A correction cancels pending input. **A click or Enter key that already went through cannot be recalled.** Simple requests like “Open GitHub” can run locally without a desktop model decision. Spoken requests still use cloud transcription.
 
-When a label can't be read, it falls back to the model's own estimate:
+During a task, Omadive samples changed screens locally at up to 30 frames per second. While the screen keeps changing, it starts another look about every 300 ms, with up to five in flight. The first actionable response wins. Commands run one line at a time and long text streams into the focused field. Terra starts with reasoning off and can use low effort for recovery. This loop also works with the paid Fast tier turned off.
 
-- **Ordinary labels** are clicked at that estimate right away. This is fast, and it can occasionally miss.
-- **Risky labels**, such as Send, Delete, Buy or Save, need a close-up check first. So do unlabeled icons and labels that aren't plain English.
+- **Clicks** use the point Terra chose. Omadive compares the area there with the screenshot Terra saw. If it changed, Omadive looks again. Icons and controls identified as irreversible, such as Send, Delete and Buy, get a separate close-up check. Save and OK usually need only the local check. These checks cannot guarantee the model picked the right control.
+- **Waiting** for a page or game costs no desktop steps. A bare `wait` reply is discarded. It can still cost tokens. For “wait ten seconds”, Omadive runs an interruptible timer. A timer can last up to one hour.
+- **Taking over** with the physical mouse or touchpad pauses the task and drops queued input. After two seconds of stillness, Omadive takes a fresh picture and continues. A keyboard key alone does not pause it. Use **Super + Ctrl + Escape** to stop completely.
+- **Desktop controls** include temporary arrows, lines, circles and boxes through the shell plugin, key or mouse-button holds up to 30 seconds, and switching monitors by name or direction. Omadive sees one focused monitor at a time.
 
-Scrolling aims at the middle of the active window unless the model picks another spot. The model is told when nothing moved, so it can try another way.
+Scrolling aims at the middle of the active window unless the model picks another spot. The model gets feedback when nothing moved. OpenRouter continues to use screenshot positions without the OpenAI click checks.
 
-With OpenRouter, the model clicks positions it reads from the screenshot, without these checks.
+For browser control, Chromium can use a dedicated profile with `--remote-debugging-port=9222`. Omadive also supports keyboard and pointer control when DevTools is unavailable.
 
-For the most precise browser control, run Chromium with a dedicated profile and `--remote-debugging-port=9222`. Omadive works without it. With OpenAI or Gemini, the model is only offered the tools for reading and controlling a page through DevTools while that port is open. OpenAI sessions notice within a few seconds when it opens or closes, Gemini sessions when they connect.
+See the [measured results and limits](docs/FAST-LOOP-RESULTS.md). Try the [live test checklist](docs/FAST-LOOP.md) with the [offline test page](tools/fast-loop-check.html) before using a real inbox or game.
 
 ## What leaves your computer
 
@@ -107,8 +109,8 @@ For the most precise browser control, run Chromium with a dedicated profile and 
 
 - Microphone audio, continuously while listening is on, for speech detection and transcription.
 - With each request: up to 24 earlier requests from the last 30 minutes, including anything overheard, with their actions and results. These are kept in memory only and cleared when the daemon stops.
-- During a request: the transcript, screenshots of the focused monitor, the focused window title, recent actions and their results.
-- A 384 × 224 close-up of a control when Omadive needs to check a click. This happens for unlabeled icons, for risky labels it can't read, and when a control looks different once the pointer is over it.
+- During a request, the transcript, selected screenshots of the focused monitor, the focused window title, recent actions and their results. Changing screens can send several images per second, including images in requests that are later canceled.
+- A 384 × 224 close-up for icon checks and controls classified as irreversible.
 
 **With OpenRouter**
 
@@ -119,9 +121,9 @@ For the most precise browser control, run Chromium with a dedicated profile and 
 - Your shortcut descriptions, the Omarchy command catalog, tool results and anything in `desktop_context`.
 - Typed requests send text and screenshots even while listening is paused. The microphone stays out of those.
 
-The full-resolution images used for text recognition are processed on your computer. Continuous listening and repeated decisions add to your API bill.
+Continuous listening, overlapping decisions and close-ups add to your API bill. A mouse pause keeps listening active.
 
-Pausing stops sharing, but the daemon keeps its local microphone stream open. Use `omadive quit` to release it. To start paused every time, set `always_live = false` for OpenAI or `always_on = false` for OpenRouter.
+Turning listening off stops continuous audio sharing. The daemon keeps its local microphone stream open. Use `omadive quit` to release it. To start paused every time, set `always_live = false` for OpenAI or `always_on = false` for OpenRouter.
 
 ## What is kept on your computer
 
@@ -134,7 +136,7 @@ The memory of earlier requests described above is separate. It is never written 
 
 ## Settings
 
-Run `omadive config` to bring `~/.config/omadive/config.toml` up to date and print its path. Every setting is explained in the file. These are the ones people change most, with their defaults:
+Run `omadive config` to bring `~/.config/omadive/config.toml` up to date and print its path. Every setting is explained in the file. If an older version of Omadive generated yours, this also removes settings that no longer exist and refreshes the comments. Your active settings are kept and the old file is saved beside it as `config.toml.bak`, which is the only place comments you added yourself are kept. The same update runs when Omadive starts. These are the ones people change most, with their defaults:
 
 ```toml
 provider = "openai"
@@ -142,10 +144,12 @@ always_live = true             # start listening right away (OpenAI)
 always_on = true               # start listening right away (OpenRouter)
 desktop_context = ""           # e.g. "I use Gmail for webmail."
 window_workspace = "current"   # "new" opens windows on the next empty workspace
-stop_on_mouse_move = false     # true lets you interrupt by moving the mouse
+stop_on_mouse_move = false     # optional stop for OpenRouter
+stream_fps_max = 30            # local capture limit on a changing screen
 max_steps = 0                  # limit on actions per request, 0 for none
 openai_fast_mode = false       # faster decisions at a higher price
 fast_cursor = true             # move the real pointer in one step
+pointer_speed = "normal"       # instant, fast, normal or slow
 character = "pill"             # pill, raindrop, octagon or dots
 palette = "aurora"             # aurora, iris, signal, ember, bloom, moss or mono
 pill_position = "bottom-center"
@@ -153,7 +157,7 @@ pill_position = "bottom-center"
 
 - `desktop_context` is sent to the provider, so keep passwords and keys out of it.
 - `openai_fast_mode` requests OpenAI's [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode). See the [current rates](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
-- `omadive config-reload` applies changes to preferences, appearance, cursor and window placement. Restart after changing the provider, a model or a streaming setting.
+- `omadive config-reload` applies changes to `openai_fast_mode`, preferences, appearance, cursor and window placement. Restart after changing the provider, a model or the capture rate. Existing explicit frame limits are preserved.
 
 ## Diagnosing a task
 
@@ -179,15 +183,17 @@ These are the fields worth knowing.
 | `outcome` and `reason` | Whether a decision `completed`, was `cancelled` or `failed`, and why. |
 | `words` and `calls` | The end of what you had said when the decision was made, and the tools it called. |
 | `elapsed` and `first` | How long the decision took, and how long until its first call or typed text. |
-| `revision` and `transport` | Live revision (zero for typed or final work), and WebSocket, HTTP, fallback or prepared proposal. A prepared proposal can overlap execution. |
-| `depth`, `steered`, `tier` | Responses chain depth, whether OpenAI accepted an update during inference, and the actual service tier when reported. Acceptance can queue an update until the tool returns. |
-| `transport=skipped` | An action during speech completed the request, so no final decision was needed. |
-| `planning` | Whether a concurrent proposal was used, canceled, or missed the next decision. |
+| `revision` and `transport` | Speech revision, zero for typed or final work. Transports include WebSocket, HTTP fallback, `local` for a direct open and `preview` for a close-up. |
+| `depth`, `effort`, `tier` | Linked response count, requested reasoning level and service tier returned by OpenAI. |
+| `in`, `out`, `cached`, `cache_write`, `reasoning`, `total` | Token counts when reported. Cached and cache-write tokens are part of the input. Missing counts are unknown. |
 | `speech-to-action` and `during-speech` | Time from speech detection to starting an action and whether execution began before the speech-end event. |
 | `after-speech` | Time from the speech-end event to starting an action. |
-| `method` | For clicks: DevTools (`cdp`), accessibility (`atspi`), text recognition (`ocr`), the model's estimate for an unreadable label (`point`, or `point-check` with a close-up) or an unlabeled control (`icon`). For scrolling: whether the screen `moved` or stayed `unmoved`. |
+| `method` | `point` for local comparison, `point-check` with a close-up or `icon` for an unlabeled control. Scrolling reports `moved` or `unmoved`. |
+| `wait`, `max`, `waited`, `ended` | A requested timer, its limit, its duration and how it ended. Discarded `yield` decisions never execute a timer. |
 | `failure` | A failure category such as `target-not-found`, `browser-focus` or `dependency-failed`. |
 | `duplicate=true` | Omadive recognized an earlier action and skipped repeating it. |
+
+To summarize a trial without printing transcripts, pipe the relevant log lines into `go run ./cmd/loopstats`. The [checklist](docs/FAST-LOOP.md#read-the-results-without-sharing-your-transcript) has commands for checkout and packaged installs.
 
 ## Develop
 

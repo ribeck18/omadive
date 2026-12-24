@@ -8,9 +8,11 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/stream"
@@ -29,10 +31,16 @@ type desktopRequest struct {
 	failures           int
 	speechStarted      atomic.Int64 // Unix nanoseconds, zero for typed requests
 	handoffPending     atomic.Bool
+	handoffFollow      bool          // dispatch only
+	handoffText        string        // dispatch only
 	moreSpeech         atomic.Bool   // extra words arrived since the active decision
 	invalidLive        atomic.Uint64 // superseded through this revision
+	heard              atomic.Uint64 // counts anything new the user said
 	speechEnded        atomic.Int64  // Unix nanoseconds, zero while speaking
-	changedSinceSpeech bool
+	changedSinceSpeech bool          // an action decided on the final words has run
+	provisional        string        // wording of the last action decided before those
+	provisionalBatch   *streamBatch  // and the response it came from
+	refused            *streamBatch  // last response that was told not to repeat something
 	part               atomic.Uint64 // speech items so far, counting on after a pause
 	completed          atomic.Uint64 // part+1 once the request is finished
 	progressPart       uint64        // executor only
@@ -44,6 +52,11 @@ type desktopRequest struct {
 	origin             *hypr.Window
 	browserWindow      *hypr.Window
 	browserTab         tabSelection
+	paused             atomic.Bool   // paused while the user is moving the physical pointer
+	pauseGen           atomic.Uint64 // incremented on every physical-pointer pause
+	doneEmitted        atomic.Uint64 // part+1 once Event{Kind:"done"} has been emitted
+	stopHold           stopHold      // pauses fast-loop pending work during a live stop caption
+	waitSpent          atomic.Int64  // fast loop: nanoseconds already waited as asked
 }
 
 func newDesktopRequest(parent context.Context) *desktopRequest {
@@ -66,6 +79,8 @@ type speechTurn struct {
 	stopActions                []context.CancelFunc
 	called                     bool // the current revision has produced an action
 	typing                     bool // and is writing text
+	localSettled               bool // a local fast-loop shortcut settled the words so far
+	stop                       bool // latest live caption is an exact stop phrase
 }
 
 // Interrupt preflight and any cancellable input already in progress. The
@@ -95,7 +110,7 @@ func (t *speechTurn) corrected(text string) bool {
 	if t.typing {
 		// Text already being written can be edited afterwards. Only stop it
 		// if the user takes the request back.
-		return stream.Retracts(t.sent, text)
+		return stream.RetractsExplicit(t.sent, text)
 	}
 	if t.called {
 		return !stream.StillAsks(t.sent, text)
@@ -106,11 +121,40 @@ func (t *speechTurn) corrected(text string) bool {
 	return !same || stream.Retracts(t.sent, text)
 }
 
+// correctedFinal reports whether a final transcript contradicts work started
+// from provisional live words. Harmless formatting or minor transcriber
+// disagreements are tolerated by StillAsks, while changed targets or
+// retractions invalidate pending actions even after speech commit.
+func (t *speechTurn) correctedFinal(text string) bool {
+	if t.sent == "" || strings.TrimSpace(text) == "" {
+		return false
+	}
+	if t.typing {
+		return stream.RetractsExplicit(t.sent, text)
+	}
+	return !stream.StillAsks(t.sent, text)
+}
+
+func correctedInstruction(instruction, text string, typing bool) bool {
+	if instruction == "" || strings.TrimSpace(text) == "" {
+		return false
+	}
+	if typing {
+		return stream.RetractsExplicit(instruction, text)
+	}
+	return !stream.StillAsks(instruction, text)
+}
+
 // resumeSpeech continues an unfinished request after a pause. The decision
 // in flight and every queued or running action stay valid.
 func (r *streamRun) resumeSpeech(e stream.Event) {
 	d := r.request
+	handoffFollow, handoffText := d.handoffFollow, d.handoffText
+	d.handoffFollow, d.handoffText = false, ""
 	d.part.Add(1)
+	if !r.fastLoop() { // there, a start with no words is noise until captions say otherwise
+		d.heard.Add(1)
+	}
 	d.handoffPending.Store(false)
 	d.speechEnded.Store(0)
 	r.steps = 0
@@ -122,6 +166,10 @@ func (r *streamRun) resumeSpeech(e stream.Event) {
 	}
 	t.before, t.text = e.Words, e.Words
 	if old == nil {
+		if e.NeedsHandoff {
+			t.follow = handoffFollow
+			t.dirty = t.text != "" && !IsStop(t.text) && !stream.SameWords(handoffText, t.text)
+		}
 		return
 	}
 	t.revision, t.sent, t.frame, t.updated, t.updates = old.revision, old.sent, old.frame, old.updated, old.updates
@@ -146,14 +194,21 @@ func (d *desktopRequest) typedBefore(j *streamJob) []string {
 		return nil
 	}
 	for _, a := range slices.Backward(d.progress) {
-		if a.Op == "type" {
+		if a.Op == "type" && !d.mayRepeat(j, a) {
 			out = append(out, a.Text)
 		}
-		if navigationAction(a) || switchesWindow(a) || switchesTab(a) {
+		if navigationAction(a) || switchesWindow(a) || switchesTab(a) || movesField(a) {
 			break
 		}
 	}
 	return out
+}
+
+// movesField reports whether a takes the cursor to another field, where typing
+// the same text again is not a repeat: "type it, press Tab and put the same
+// value into the next field".
+func movesField(a Action) bool {
+	return a.Op == "key" && strings.EqualFold(a.Keys[strings.LastIndexByte(a.Keys, '+')+1:], "tab")
 }
 
 func (r *streamRun) beginSpeech(id string) {
@@ -174,11 +229,12 @@ func (t *speechTurn) partial(text string) {
 		return
 	}
 	// "Stop" can be the first word of "stop the music". Leave it to
-	// the final transcript to distinguish an isolated cancellation.
+	// speech end or the final transcript to confirm an isolated cancellation.
 	if IsStop(text) {
-		t.text, t.dirty = t.before, false
+		t.text, t.dirty, t.stop = t.before, false, true
 		return
 	}
+	t.stop = false
 	if text = joinWords(t.before, text); text == t.text {
 		return
 	}
@@ -196,6 +252,7 @@ type planRequest struct {
 }
 
 type planFailure struct {
+	id       string
 	revision uint64
 	err      error
 }
@@ -203,14 +260,17 @@ type planFailure struct {
 // Updates are advisory. Unlike an authorized revision, an update may be
 // replaced while a window lookup, model decision or action is still busy.
 func (r *streamRun) updateSpeech(t *speechTurn, frame *sentFrame, changed bool) {
-	if r.observed == nil || t.sent == "" || frame == nil || t.committed != "" {
+	if r.liveUpdater == nil || t.sent == "" || frame == nil || t.committed != "" {
 		return
 	}
 	invalid := r.revision <= r.request.invalidLive.Load()
-	if !invalid && !t.dirty && !changed {
+	// Fast sessions receive frames directly via SendFrame and send their own
+	// overlapping looks during the same revision.
+	frameUpdate := changed && !r.fastLoop()
+	if !invalid && !t.dirty && !frameUpdate {
 		return
 	}
-	req := stream.LiveRequest{ID: t.id, Revision: r.revision, Text: t.text, JPEG: frame.shot.JPEG, Superseded: invalid}
+	req := stream.LiveRequest{ID: t.id, Revision: r.revision, Text: t.text, JPEG: frame.shot.JPEG, Source: frame.source(), Superseded: invalid}
 	if u := t.updated; u != nil && u.Text == req.Text && u.Superseded == invalid && bytes.Equal(u.JPEG, req.JPEG) {
 		return
 	}
@@ -223,14 +283,19 @@ func (r *streamRun) updateSpeech(t *speechTurn, frame *sentFrame, changed bool) 
 }
 
 // A live yield can wake on a changed page as well as new words. Ignore
-// heartbeat frames and cap retries so animation cannot keep a task alive.
+// heartbeat frames and cap retries on non-fast sessions so animation cannot
+// keep a task alive.
 func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 	t := r.speech
 	if t == nil {
 		return nil
 	}
+	if r.request.paused.Load() || r.request.stopHold.held() {
+		return nil
+	}
 	frame := r.last.Load()
-	changed := frame != nil && t.frame != nil && frame != t.frame && !bytes.Equal(frame.shot.JPEG, t.frame.shot.JPEG)
+	changed := frame != nil && t.frame != nil && frame != t.frame &&
+		(!bytes.Equal(frame.shot.JPEG, t.frame.shot.JPEG) || r.fastLoop() && !sameFrameOutput(frame.shot, t.frame.shot))
 	if pending != 0 || t.revision != 0 {
 		r.updateSpeech(t, frame, changed)
 		return nil
@@ -243,9 +308,12 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		case <-r.request.ctx.Done():
 			return nil
 		}
+		r.request.handoffFollow = t.follow || t.dirty
+		r.request.handoffText = t.text
 		r.speech = nil
 		return nil
 	}
+	fast := r.fastLoop()
 	look := r.observed != nil && changed && t.looks > 0
 	if t.unavailable || t.text == "" || (!t.dirty && !t.follow && !look) || frame == nil || (r.MaxSteps > 0 && r.steps >= r.MaxSteps) {
 		return nil
@@ -257,22 +325,24 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 		// A first step can depend on an independently loading page. A
 		// silent yield must be able to see it arrive before any action.
 		t.looks = 2
-	} else if !t.follow {
+	} else if !t.follow && !fast {
 		t.looks--
 	}
 	r.revision++
-	t.stopActions, t.called, t.typing = nil, false, false
+	t.stopActions, t.called, t.typing, t.localSettled = nil, false, false, false
 	t.revision, t.frame, t.sent, t.updated = r.revision, frame, t.text, nil
 	t.dirty, t.follow = false, false
 	r.request.moreSpeech.Store(false)
-	req := stream.LiveRequest{Revision: t.revision, ID: t.id, Text: t.text, JPEG: frame.shot.JPEG}
+	req := stream.LiveRequest{Revision: t.revision, ID: t.id, Text: t.text, JPEG: frame.shot.JPEG, Source: frame.source()}
 	// Replace a queued write belonging to a superseded speech turn.
 	select {
 	case <-r.plans:
 	default:
 	}
-	if r.observed != nil {
+	if r.liveUpdater != nil {
 		t.updates = make(chan stream.LiveRequest, 1)
+	} else {
+		t.updates = nil
 	}
 	r.plans <- planRequest{r.request.ctx, req, t.updates}
 	return nil
@@ -305,12 +375,14 @@ func (r *streamRun) plan(ctx context.Context) error {
 			}
 		}
 		if update {
-			r.Session.(stream.LiveUpdater).UpdateLive(p.ctx, req)
+			if r.liveUpdater != nil {
+				r.liveUpdater.UpdateLive(p.ctx, req)
+			}
 			continue
 		}
 		if err := r.Session.(stream.LiveResponder).RespondLive(p.ctx, req); err != nil {
 			select {
-			case r.failures <- planFailure{req.Revision, err}:
+			case r.failures <- planFailure{req.ID, req.Revision, err}:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -328,7 +400,10 @@ func (r *streamRun) planFailed(p planFailure) error {
 	case errors.Is(p.err, stream.ErrLiveBusy):
 		t.dirty, t.ready = true, time.After(20*time.Millisecond)
 	case errors.Is(p.err, stream.ErrLiveStale):
-		t.unavailable = true // speech ended or a new turn won the race
+		t.follow = true // an unaccepted plan still needs a turn, possibly after a pause
+		if t.id == p.id {
+			t.unavailable = true
+		}
 	default:
 		return p.err
 	}
@@ -499,9 +574,128 @@ func (d *desktopRequest) alreadyPerformed(a Action) bool {
 			return true
 		}
 		// A label or typed value may be the same in two different tabs.
-		if navigationAction(done) || switchesWindow(done) || switchesTab(done) {
+		if navigationAction(done) || switchesWindow(done) || switchesTab(done) || movesField(done) {
 			break
 		}
 	}
 	return false
+}
+
+// mayRepeat reports whether j can do a again although it was done before the
+// final transcript. Captions are often complete by the end of speech, so an
+// action decided on them can be all that was asked for. The next response must
+// not carry it out twice, but a request can also need the same step repeatedly.
+func (d *desktopRequest) mayRepeat(j *streamJob, a Action) bool {
+	if d.provisional == "" {
+		return false // only live actions so far
+	}
+	if j.batch == d.provisionalBatch {
+		return true // ordered steps of one response
+	}
+	if _, ok := stream.WordsAfter(d.provisional, j.instruction); !ok || stream.Retracts(d.provisional, j.instruction) {
+		return true // a different target, e.g. Jane → Jake, needs its own steps
+	}
+	asks, named := d.asksForMore(j.instruction, a)
+	if asks {
+		return true
+	}
+	if named {
+		return false // asked for as often as it has been done
+	}
+	// Without a mention of it, it is one step after another: "go to the last field"
+	if stream.SameWords(d.provisional, j.instruction) && !slices.ContainsFunc(d.progress, literalAction) {
+		return true
+	}
+	// Insisting after a refusal is deliberate. Text still needs something else
+	// to happen first, such as a move to another field.
+	return !literalAction(a) && d.refused != nil && d.refused != j.batch
+}
+
+// asksForMore reports whether the wording calls for a more often than it has
+// been done, and whether the wording names a at all. Words such as "twice" or
+// "again" only count next to the name they belong to, so that "type hello twice
+// then press Enter" asks for one Return. An action the words do not name, like
+// the Tab of "fill in every field", can only be told apart by such words alone.
+func (d *desktopRequest) asksForMore(words string, a Action) (asks, named bool) {
+	var name string
+	switch a.Op {
+	case "type":
+		name = a.Text
+	case "click":
+		name = a.Label
+	case "key":
+		name = a.Keys[strings.LastIndexByte(a.Keys, '+')+1:]
+	}
+	said, nameWords, rest := plainWords(words), plainWords(name), []string(nil)
+	if a.Op == "key" {
+		for i, w := range said {
+			if w == "enter" {
+				said[i] = "return"
+			}
+		}
+		if len(nameWords) == 1 && nameWords[0] == "enter" {
+			nameWords[0] = "return"
+		}
+	}
+	expected := 0
+	for len(said) > 0 {
+		if len(nameWords) > 0 && len(said) >= len(nameWords) && slices.Equal(said[:len(nameWords)], nameWords) {
+			said = said[len(nameWords):]
+			n, used := repeatsAfter(said)
+			expected, said = expected+n, said[used:]
+			named = true
+			continue
+		}
+		rest, said = append(rest, said[0]), said[1:]
+	}
+	for _, done := range d.progress {
+		if sameEffect(a, done) {
+			expected--
+		}
+	}
+	if expected > 0 || repeatInstruction.MatchString(strings.Join(rest, " ")) {
+		return true, named
+	}
+	return !named && slices.ContainsFunc(rest, func(w string) bool { return repeatWords[w] }), named
+}
+
+// repeatsAfter reads how often the words just named are asked for, and how
+// many of the words that follow say so. Without a quantity, it is once.
+func repeatsAfter(words []string) (times, used int) {
+	if len(words) == 0 {
+		return 1, 0
+	}
+	switch words[0] {
+	case "twice", "again":
+		return 2, 1
+	case "thrice":
+		return 3, 1
+	case "until":
+		return 1 << 20, 1
+	case "once", "one":
+		if len(words) > 1 && words[1] == "more" {
+			return 2, 2
+		}
+	}
+	if n, ok := spokenCount(words[0]); ok && len(words) > 1 && (words[1] == "times" || words[1] == "time") {
+		return n, 2
+	}
+	return 1, 0
+}
+
+func spokenCount(w string) (int, bool) {
+	if n, err := strconv.Atoi(w); err == nil && n > 0 {
+		return n, true
+	}
+	n, ok := map[string]int{"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}[w]
+	return n, ok
+}
+
+// Words that ask for any step to be taken more than once, when the step
+// is not named: "fill in every field".
+var repeatWords = map[string]bool{"again": true, "twice": true, "thrice": true, "times": true, "another": true,
+	"each": true, "every": true, "until": true}
+
+func plainWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 }

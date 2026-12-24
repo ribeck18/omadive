@@ -1,0 +1,661 @@
+package stream
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fastRig answers every look from a script, one step at a time.
+type fastRig struct {
+	*testing.T
+	s         *openAISession
+	looks     chan decision
+	replies   chan func(decision) responseOutput
+	decisions chan DecisionTiming
+}
+
+func newFastRig(t *testing.T) *fastRig {
+	shorten(t, &fastLookInterval, 10*time.Millisecond)
+	shorten(t, &fastRecoveryDelay, 30*time.Millisecond)
+	r := &fastRig{T: t, looks: make(chan decision, 16), replies: make(chan func(decision) responseOutput, 16), decisions: make(chan DecisionTiming, 32)}
+	r.s = newFastTestSession(t, SessionConfig{SystemPrompt: "rules", OnDecision: func(m DecisionTiming) { r.decisions <- m }})
+	r.s.inferFn = func(ctx context.Context, _ *desktopTurn, _ uint64, d decision) (responseOutput, error) {
+		r.looks <- d
+		select {
+		case reply := <-r.replies:
+			return reply(d), nil
+		case <-ctx.Done():
+			return responseOutput{}, ctx.Err()
+		}
+	}
+	r.frame("notes")
+	return r
+}
+
+func (r *fastRig) frame(name string) {
+	r.Helper()
+	if err := r.s.SendFrame(r.s.ctx, []byte(name)); err != nil {
+		r.Fatal(err)
+	}
+}
+
+// look answers the next look and returns its input.
+func (r *fastRig) look(reply func(decision) responseOutput) decision {
+	r.Helper()
+	select {
+	case d := <-r.looks:
+		r.replies <- reply
+		return d
+	case <-time.After(2 * time.Second):
+		r.Fatal("no further look")
+		panic("unreachable")
+	}
+}
+
+func (r *fastRig) noLook(why string) {
+	r.Helper()
+	select {
+	case d := <-r.looks:
+		r.Fatalf("%s, but looked again: %s", why, lastMessage(r.T, d.request.Input))
+	case <-time.After(120 * time.Millisecond):
+	}
+}
+
+func (r *fastRig) effort(want string) {
+	r.Helper()
+	select {
+	case m := <-r.decisions:
+		if m.Effort != want {
+			r.Fatalf("effort %q, want %q", m.Effort, want)
+		}
+	case <-time.After(2 * time.Second):
+		r.Fatal("no decision reported")
+	}
+}
+
+func (r *fastRig) speak(id string) {
+	r.Helper()
+	fastSpeakStart(r.T, r.s, id)
+	fastWaitEvent(r.T, r.s, EventSpeechStart)
+}
+
+func (r *fastRig) live(id string, revision uint64, text string) {
+	r.Helper()
+	r.s.heardLive(id, text)
+	if err := r.s.RespondLive(r.s.ctx, LiveRequest{ID: id, Revision: revision, Text: text, JPEG: []byte("notes")}); err != nil {
+		r.Fatal(err)
+	}
+}
+
+func (r *fastRig) stopTalking(id string) {
+	r.Helper()
+	fastSpeakCommit(r.T, r.s, id)
+	fastWaitEvent(r.T, r.s, EventSpeechEnd)
+}
+
+func (r *fastRig) handOff(id, progress, done string) {
+	r.Helper()
+	if err := r.s.FinalizeSpeech(r.s.ctx, id, progress, done); err != nil {
+		r.Fatal(err)
+	}
+}
+
+// ran waits for the next call and acknowledges it.
+func (r *fastRig) ran(name, result string) {
+	r.Helper()
+	e := fastWaitEvent(r.T, r.s, EventToolCall)
+	if e.Name != name {
+		r.Fatalf("call %q, want %q", e.Name, name)
+	}
+	r.ack(e, result)
+}
+
+func (r *fastRig) ack(e Event, result string) {
+	r.Helper()
+	if err := r.s.SendToolResult(r.s.ctx, e.ID, e.Name, result, true); err != nil {
+		r.Fatal(err)
+	}
+}
+
+func (r *fastRig) finished() bool {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	return r.s.turn.finished
+}
+
+func waits(decision) responseOutput {
+	return responseOutput{calls: []Event{{Kind: EventToolCall, Name: "yield"}}}
+}
+
+// does streams the given command lines, and leaves a response to continue
+// from if link is set.
+func does(link string, lines ...string) func(decision) responseOutput {
+	return func(d decision) (out responseOutput) {
+		for _, line := range lines {
+			e, err := testFastParser(line)
+			if err != nil {
+				panic(err)
+			}
+			e.ID = newCommandCallID()
+			if text, ok := strings.CutPrefix(line, plainTypePrefix); ok {
+				if e.Typing = d.sink.typing(e.ID); e.Typing != nil {
+					e.Typing.Append(text)
+					e.Typing.Finish(TextEnd{})
+				}
+			} else {
+				d.sink.call(e)
+			}
+			out.begun = append(out.begun, e)
+			e.Typing = nil
+			out.calls = append(out.calls, e)
+		}
+		if link != "" {
+			out.link = responseLink{id: link, depth: 1, words: d.words, jpeg: d.jpeg, final: d.final}
+		}
+		return out
+	}
+}
+
+func messageText(t *testing.T, item any) string {
+	t.Helper()
+	b, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct{ Content json.RawMessage }
+	_ = json.Unmarshal(b, &m)
+	var text string
+	if json.Unmarshal(m.Content, &text) == nil {
+		return text
+	}
+	var parts []struct{ Text string }
+	_ = json.Unmarshal(m.Content, &parts)
+	for _, p := range parts {
+		text += p.Text
+	}
+	return text
+}
+
+func lastMessage(t *testing.T, items []any) string {
+	t.Helper()
+	if len(items) == 0 {
+		t.Fatal("no input")
+	}
+	return messageText(t, items[len(items)-1])
+}
+
+func wantAll(t *testing.T, where, text string, parts ...string) {
+	t.Helper()
+	for _, p := range parts {
+		if !strings.Contains(text, p) {
+			t.Errorf("%s lacks %q:\n%s", where, p, text)
+		}
+	}
+}
+
+func wantNone(t *testing.T, where, text string, parts ...string) {
+	t.Helper()
+	for _, p := range parts {
+		if strings.Contains(text, p) {
+			t.Errorf("%s has %q:\n%s", where, p, text)
+		}
+	}
+}
+
+const nudged = "You answered wait"
+
+// The model writes a long text and finishes while the user is still adding to
+// the request. Typing outlasts two more speech items. The final look has to
+// tell what is new, a bare wait must not strand it, and one more look must be
+// enough to get the rest done.
+func TestFastLoopDetailsAddedDuringLongTyping(t *testing.T) {
+	const (
+		asked  = "Open a new note. Then write a packing list for a trip"
+		more   = "Open a new note. Then write a packing list for a trip to Norway in March."
+		detail = "And please put the camera first and leave out the tent."
+		whole  = more + " " + detail
+	)
+	text := strings.Repeat("warm socks, gloves and a hat. ", 120) + "THE END"
+	for _, link := range []string{"", "ws-1"} {
+		t.Run("link="+link, func(t *testing.T) {
+			r := newFastRig(t)
+			r.speak("u1")
+			r.live("u1", 1, asked)
+			r.look(does(link, "click New", "type "+text, "done"))
+			click := fastWaitEvent(t, r.s, EventToolCall)
+			typing := fastWaitEvent(t, r.s, EventToolCall)
+			done := fastWaitEvent(t, r.s, EventToolCall)
+			fastWaitEvent(t, r.s, EventTurnEnd)
+			r.ack(click, "ok")
+
+			// Partial captions, a pause and more speech, all during the typing.
+			for _, words := range []string{asked + " to", asked + " to Norway in", more} {
+				r.s.heardLive("u1", words)
+				r.s.UpdateLive(r.s.ctx, LiveRequest{ID: "u1", Revision: 1, Text: words, JPEG: []byte("notes")})
+			}
+			r.stopTalking("u1")
+			fastSpeakFinal(t, r.s, "u1", more)
+			r.speak("u2")
+			r.s.heardLive("u2", "And please put the")
+			r.stopTalking("u2")
+			fastSpeakFinal(t, r.s, "u2", detail)
+			r.noLook("still typing")
+			r.ack(typing, "ok")
+			r.ack(done, "ok")
+			r.noLook("not handed over yet")
+			if r.finished() {
+				t.Fatal("a done for fewer words ended the request")
+			}
+			r.effort("none")
+
+			r.handOff("u2", "2 live actions succeeded, 0 failed.", "")
+			d := r.look(waits)
+			r.effort("none")
+			if d.words != whole || !d.final {
+				t.Fatalf("final look at %q", d.words)
+			}
+			full := d.request.Input
+			latest := lastMessage(t, full)
+			outstanding := []string{"The user has stopped speaking.", `"to Norway in March. ` + detail + `"`, `Whole request: "` + whole + `"`,
+				"The done above did not cover this", "2 live actions succeeded"}
+			wantAll(t, "standalone input", latest, outstanding...)
+			wantNone(t, "first final look", latest, nudged)
+			var opening, actions, results string
+			for _, item := range full {
+				switch text := messageText(t, item); {
+				case strings.HasPrefix(text, "Spoken request"):
+					opening = text
+				case strings.HasPrefix(text, "click "):
+					actions = text
+				case strings.HasPrefix(text, "Action results"):
+					results = text
+				}
+			}
+			wantAll(t, "opening", opening, asked)
+			wantNone(t, "opening", opening, "Norway", "camera")
+			wantAll(t, "actions", actions, "\ntype "+text+"\ndone")
+			wantAll(t, "results", results, "- done: ok, but only for the words heard by then")
+			if d.parent.id != link {
+				t.Fatalf("parent %q, want %q", d.parent.id, link)
+			}
+			if link != "" {
+				wantAll(t, "linked results", messageText(t, d.parent.results[len(d.parent.results)-1]), "only for the words heard by then")
+				wantAll(t, "linked input", lastMessage(t, d.delta), outstanding...)
+			}
+
+			// Nothing moves after the wait. Exactly one more look.
+			d = r.look(does("", "key ctrl+Home", "type camera, ", "done"))
+			r.effort("low")
+			wantAll(t, "extra look", lastMessage(t, d.request.Input), append(outstanding, nudged)...)
+			if link != "" {
+				wantAll(t, "linked extra look", lastMessage(t, d.delta), append(outstanding, nudged)...)
+			}
+			r.ran("key", "ok")
+			r.ran("type", "ok")
+			r.ran("done", "ok")
+			fastWaitEvent(t, r.s, EventTurnEnd)
+			r.noLook("finished")
+			if !r.finished() {
+				t.Fatal("not finished after everything was done")
+			}
+		})
+	}
+}
+
+func TestFastLoopWaitAfterEarlyDoneIsAskedAboutOnce(t *testing.T) {
+	r := newFastRig(t)
+	r.speak("u1")
+	r.live("u1", 1, "Arm the round")
+	r.look(does("", "click Arm", "done"))
+	r.ran("click", "ok")
+	r.ran("done", "ok")
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	r.effort("none")
+
+	// The live caption alone already counts as the end of speech.
+	const whole = "Arm the round and click Ready once it shows up"
+	r.s.heardLive("u1", whole)
+	r.stopTalking("u1")
+	r.handOff("u1", "", "")
+	wantAll(t, "final look", lastMessage(t, r.look(waits).request.Input), "The user has stopped speaking.", `"and click Ready once it shows up"`)
+	r.effort("none")
+	wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged)
+	r.effort("low")
+	r.noLook("waiting for the button")
+
+	// The same words as a final transcript are no reason to ask again, and
+	// neither is the same picture.
+	fastSpeakFinal(t, r.s, "u1", whole+".")
+	r.frame("notes")
+	r.noLook("nothing changed")
+	if r.finished() {
+		t.Fatal("waiting for the rest of the request ended it")
+	}
+
+	// From here it is an ordinary wait at the ordinary effort.
+	r.frame("countdown")
+	wantNone(t, "ordinary look", lastMessage(t, r.look(waits).request.Input), nudged)
+	r.effort("none")
+	r.noLook("still waiting for the button")
+	r.frame("ready")
+	r.look(does("", "click Ready", "done"))
+	r.ran("click", "ok")
+	r.ran("done", "ok")
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	if !r.finished() {
+		t.Fatal("not finished")
+	}
+}
+
+// A slow look at an older picture can be the last one to answer.
+func TestFastLoopReconcilesAfterTheLastWait(t *testing.T) {
+	r := newFastRig(t)
+	r.speak("u1")
+	r.live("u1", 1, "Arm the round")
+	r.look(does("", "click Arm", "done"))
+	r.ran("click", "ok")
+	r.ran("done", "ok")
+	fastSpeakCommit(t, r.s, "u1")
+	fastSpeakFinal(t, r.s, "u1", "Arm the round and mute the sound")
+	r.handOff("u1", "", "")
+	<-r.looks
+	time.Sleep(2 * fastLookInterval)
+	r.frame("armed")
+	<-r.looks
+	r.replies <- waits
+	r.noLook("another look is still open")
+	r.replies <- waits
+	wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged, "mute the sound")
+	r.noLook("asked once")
+}
+
+func TestFastLoopOrdinaryWaitIsNotQuestioned(t *testing.T) {
+	r := newFastRig(t)
+	r.speak("u1")
+	r.live("u1", 1, "Click Arm")
+	r.look(does("", "click Arm")) // no done
+	r.ran("click", "ok")
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	fastSpeakCommit(t, r.s, "u1")
+	fastSpeakFinal(t, r.s, "u1", "Click Arm, then Ready when it appears.")
+	r.handOff("u1", "", "")
+	latest := lastMessage(t, r.look(waits).request.Input)
+	wantAll(t, "final look", latest, `"then Ready when it appears."`)
+	wantNone(t, "final look", latest, "The done above")
+	r.noLook("a plain wait")
+}
+
+func TestFastLoopWaitAfterActionWithoutEffect(t *testing.T) {
+	for _, c := range []struct{ name, line, result, why string }{
+		{"scroll", "scroll down", "Scrolled, but nothing on screen moved.", "no effect"},
+		{"click", "click Save", "ERROR: Save not found", "failed"},
+	} {
+		why, result := c.why, c.result
+		t.Run(why, func(t *testing.T) {
+			r := newFastRig(t)
+			if err := r.s.SendText(r.s.ctx, "save it"); err != nil {
+				t.Fatal(err)
+			}
+			r.look(does("", c.line))
+			r.effort("none")
+			r.ran(c.name, result)
+			wantNone(t, "recovery", lastMessage(t, r.look(waits).request.Input), nudged)
+			r.effort("low")
+			wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged, "failed or had no effect")
+			r.effort("low")
+			r.noLook("asked once")
+			if r.finished() {
+				t.Fatal("gave up silently")
+			}
+		})
+	}
+}
+
+func TestFastLoopCorrectionAfterEarlyDone(t *testing.T) {
+	r := newFastRig(t)
+	r.speak("u1")
+	r.live("u1", 1, "Write hi Jane")
+	r.look(does("ws-1", "type hi Jane", "done"))
+	r.ran("type", "ok")
+	r.ran("done", "ok")
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	fastSpeakCommit(t, r.s, "u1")
+	fastSpeakFinal(t, r.s, "u1", "Write hi Jake")
+	r.handOff("u1", "", "")
+	d := r.look(does("", "key BackSpace", "done"))
+	if d.parent.id != "" {
+		t.Fatal("continued from the old wording")
+	}
+	latest := lastMessage(t, d.request.Input)
+	wantAll(t, "correction", latest, "The user has stopped speaking.", "wording changed", `replacing it: "Write hi Jake"`, "The done above")
+	wantNone(t, "correction", latest, "Added after", "Jane")
+}
+
+// Words that arrive during a race reach the executor before the winning look.
+// Its record of what was done then claims more than the model has seen.
+func TestFastLoopIgnoresDoneForUnseenWords(t *testing.T) {
+	r := newFastRig(t)
+	r.speak("u1")
+	r.live("u1", 1, "Open the inbox")
+	r.look(does("", "click Inbox", "done"))
+	r.ran("click", "ok")
+	r.ran("done", "ok")
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	const whole = "Open the inbox and star the first message"
+	fastSpeakCommit(t, r.s, "u1")
+	fastSpeakFinal(t, r.s, "u1", whole)
+	r.handOff("u1", "", whole)
+	wantAll(t, "final look", lastMessage(t, r.look(does("", "click Star", "done")).request.Input), "star the first message")
+	r.ran("click", "ok")
+	r.ran("done", "ok")
+}
+
+// While the user goes on, a standalone look also ends with the newest words.
+func TestFastLoopLiveLookPutsNewWordsLast(t *testing.T) {
+	r := newFastRig(t)
+	r.speak("u1")
+	r.live("u1", 1, "Open a new note.")
+	r.look(does("", "click New", "done"))
+	r.ran("click", "ok")
+	r.ran("done", "ok")
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	r.live("u1", 2, "Open a new note. Then write")
+	latest := lastMessage(t, r.look(waits).request.Input)
+	wantAll(t, "live look", latest, "The user is still speaking", `"Then write"`, "The done above", "Yield with wait")
+	wantNone(t, "live look", latest, "stopped speaking", "outstanding")
+	r.noLook("the user is still talking")
+}
+
+func TestFormatFastActionKeepsTypedText(t *testing.T) {
+	streamed := NewTextStream()
+	streamed.Append("one\n\ttwo \\ three")
+	long := strings.Repeat("a", maxFastActionRunes) + "END"
+	for _, tc := range []struct {
+		name string
+		e    Event
+		want string
+	}{
+		{"streamed", Event{Name: "type", Typing: streamed}, `type one\n\ttwo \\ three`},
+		{"complete", Event{Name: "type", Args: json.RawMessage(`{"text":"one\ntwo"}`)}, `type one\ntwo`},
+		{"submitted", Event{Name: "type", Args: json.RawMessage(`{"text":"hi","submit":true}`)}, `type hi\n`},
+		{"other", Event{Name: "key", Args: json.RawMessage(`{"combo":"Return"}`)}, `key {"combo":"Return"}`},
+		{"no arguments", Event{Name: "done", Args: json.RawMessage(`{}`)}, "done"},
+	} {
+		if got := formatFastAction(tc.e); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	got := formatFastAction(Event{Name: "type", Args: marshalTypeArgs(long)})
+	if len(got) > maxFastActionRunes+100 || !strings.HasPrefix(got, "type aaa") || !strings.HasSuffix(got, "aEND") || !strings.Contains(got, "[3 characters left out]") {
+		t.Errorf("clipped to %d bytes ending in %q", len(got), got[len(got)-10:])
+	}
+}
+
+// midway starts a decision on final words that has typed something, and
+// returns a function that sends a further line of the same response.
+func (r *fastRig) midway() (typing Event, line func(string) Event, end func()) {
+	r.Helper()
+	r.speak("u1")
+	fastSpeakCommit(r.T, r.s, "u1")
+	fastSpeakFinal(r.T, r.s, "u1", "Write a letter")
+	r.handOff("u1", "", "")
+	var d decision
+	hold, sent := make(chan struct{}), []Event{}
+	claimed := make(chan struct{})
+	end = sync.OnceFunc(func() { close(hold) })
+	r.Cleanup(end) // before the session waits for its workers
+	r.look(func(got decision) responseOutput {
+		d = got
+		id := newCommandCallID()
+		text := d.sink.typing(id)
+		text.Append("Dear Mara")
+		text.Finish(TextEnd{})
+		sent = append(sent, Event{Kind: EventToolCall, ID: id, Name: "type", Args: marshalTypeArgs("Dear Mara")})
+		close(claimed)
+		<-hold
+		return responseOutput{calls: sent, begun: sent}
+	})
+	<-claimed
+	typing = fastWaitEvent(r.T, r.s, EventToolCall)
+	line = func(command string) Event {
+		e, err := testFastParser(command)
+		if err != nil {
+			r.Fatal(err)
+		}
+		e.ID = newCommandCallID()
+		sent = append(sent, e)
+		d.sink.call(e)
+		return fastWaitEvent(r.T, r.s, EventToolCall)
+	}
+	return typing, line, end
+}
+
+func (r *fastRig) closes(e Event, result string) bool {
+	r.Helper()
+	closed, err := r.s.CloseRequest(r.s.ctx, e.ID, e.Name, result)
+	if err != nil {
+		r.Fatal(err)
+	}
+	return closed
+}
+
+func TestFastLoopEachLineKnowsWhetherTheUserWentOn(t *testing.T) {
+	r := newFastRig(t)
+	typing, line, end := r.midway()
+	before := line("key Tab")
+	r.speak("u2")
+	started := line("key End")
+	fastSpeakCommit(t, r.s, "u2")
+	fastSpeakFinal(t, r.s, "u2", "and sign it")
+	done := line("done")
+	if typing.Stale || before.Stale || !started.Stale || !done.Stale {
+		t.Fatalf("stale: type %t, key %t, after speech started %t, done %t", typing.Stale, before.Stale, started.Stale, done.Stale)
+	}
+	for _, e := range []Event{typing, before, started, done} {
+		select {
+		case <-e.Invalidated:
+			t.Fatalf("added words cancelled %s", e.Name)
+		default:
+		}
+		r.ack(e, "ok")
+	}
+	end()
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	d := r.look(does("", "type Love", "done"))
+	wantAll(t, "next look", lastMessage(t, d.request.Input), `"and sign it"`, "The done above did not cover this.")
+	r.ran("type", "ok")
+	if e := fastWaitEvent(t, r.s, EventToolCall); e.Stale || !r.closes(e, "ok") {
+		t.Fatal("a done for all the words did not close the request")
+	}
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	if !r.finished() {
+		t.Fatal("not finished")
+	}
+}
+
+// The done leaves in time, but its result crosses with the start of speech.
+func TestFastLoopCloseRequestCrossesWithSpeech(t *testing.T) {
+	for _, order := range []string{"response ends first", "result comes first"} {
+		for _, added := range []string{"and sign it", ""} { // noise has no words
+			t.Run(order+", added "+added, func(t *testing.T) {
+				r := newFastRig(t)
+				typing, line, end := r.midway()
+				r.ack(typing, "ok")
+				done := line("done")
+				if done.Stale {
+					t.Fatal("stale before the user went on")
+				}
+				ends := func() {
+					end()
+					fastWaitEvent(t, r.s, EventTurnEnd)
+				}
+				if order == "response ends first" {
+					ends()
+				}
+				r.speak("u2")
+				if r.closes(done, "ok") {
+					t.Fatal("closed the request after the user went on")
+				}
+				if order != "response ends first" {
+					ends()
+				}
+				if r.finished() {
+					t.Fatal("finished after the user went on")
+				}
+				fastSpeakCommit(t, r.s, "u2")
+				fastSpeakFinal(t, r.s, "u2", added)
+				r.handOff("u2", "", "")
+				if added == "" {
+					// The executor was told no, so it needs to hear about it.
+					if e := fastWaitEvent(t, r.s, EventTurnEnd); e.Decision.Transport != "skipped" || !r.finished() {
+						t.Fatalf("not released after noise: %+v", e)
+					}
+					r.noLook("nothing was added")
+					return
+				}
+				wantAll(t, "next look", lastMessage(t, r.look(waits).request.Input), `"and sign it"`)
+			})
+		}
+	}
+}
+
+func TestFastLoopCloseRequestWithoutMoreSpeech(t *testing.T) {
+	r := newFastRig(t)
+	typing, line, end := r.midway()
+	r.ack(typing, "ok")
+	if done := line("done"); done.Stale || !r.closes(done, "ok") {
+		t.Fatal("refused a current done") // the response is still open
+	}
+	end()
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	r.noLook("finished")
+	if !r.finished() {
+		t.Fatal("not finished")
+	}
+}
+
+// The step limit ends a request whatever the user has added. A stale call
+// can't do that by itself, so the executor has to be told.
+func TestFastLoopStepLimitOnStaleCall(t *testing.T) {
+	const stopped = "ERROR: stopped after 12 actions"
+	r := newFastRig(t)
+	typing, line, end := r.midway()
+	r.ack(typing, "ok")
+	r.speak("u2")
+	fastSpeakCommit(t, r.s, "u2")
+	fastSpeakFinal(t, r.s, "u2", "and sign it")
+	key := line("key Tab")
+	if !key.Stale || !r.closes(key, stopped) {
+		t.Fatal("the step limit did not hold")
+	}
+	end()
+	fastWaitEvent(t, r.s, EventTurnEnd)
+	if e := fastWaitEvent(t, r.s, EventTurnEnd); e.Decision.Transport != "skipped" {
+		t.Fatalf("not released: %+v", e)
+	}
+	r.noLook("stopped")
+}

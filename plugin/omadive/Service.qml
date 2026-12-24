@@ -14,6 +14,7 @@ Item {
 
   OmadiveClient {
     id: omadive
+    supportsAnnotations: true
     onReplyReceived: function(text) { card.show(text) }
   }
 
@@ -26,4 +27,6 @@ Item {
   ReplyCard { id: card }
 
   Pill { client: omadive }
+
+  Annotations { client: omadive }
 }

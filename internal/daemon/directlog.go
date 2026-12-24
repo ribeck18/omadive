@@ -48,6 +48,8 @@ func stopReason(err error) string {
 		return "audio-stalled"
 	case errors.Is(err, screen.ErrCaptureStopped):
 		return "capture"
+	case errors.Is(err, stream.ErrProviderRejected):
+		return "provider-rejected"
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	}
@@ -63,9 +65,38 @@ func decisionLine(provider string, m stream.DecisionTiming) string {
 	if reason == "" {
 		reason = m.Dropped
 	}
-	return fmt.Sprintf("stream %s decision revision=%d outcome=%s reason=%q transport=%s elapsed=%s first=%s depth=%d steered=%t tier=%s planning=%s calls=%q words=%q",
+	var b strings.Builder
+	fmt.Fprintf(&b, "stream %s decision revision=%d outcome=%s reason=%q transport=%s elapsed=%s first=%s depth=%d steered=%t tier=%s",
 		provider, m.Revision, m.Outcome, reason, m.Transport, m.Elapsed.Round(time.Millisecond), m.First.Round(time.Millisecond),
-		m.Depth, m.Steered, m.ServiceTier, m.Planning, strings.Join(m.Calls, ","), lastWords(m.Words))
+		m.Depth, m.Steered, safeLogField(m.ServiceTier))
+	if m.Effort != "" {
+		fmt.Fprintf(&b, " effort=%s", safeLogField(m.Effort))
+	}
+	fmt.Fprintf(&b, " planning=%s", m.Planning)
+	appendTokenField(&b, "in", m.InputTokens)
+	appendTokenField(&b, "out", m.OutputTokens)
+	appendTokenField(&b, "cached", m.CachedTokens)
+	appendTokenField(&b, "cache_write", m.CacheWriteTokens)
+	appendTokenField(&b, "reasoning", m.ReasoningTokens)
+	appendTokenField(&b, "total", m.TotalTokens)
+	fmt.Fprintf(&b, " calls=%q words=%q", strings.Join(m.Calls, ","), lastWords(m.Words))
+	return b.String()
+}
+
+func safeLogField(s string) string {
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return "unspecified"
+		}
+	}
+	return s
+}
+
+func appendTokenField(b *strings.Builder, name string, n *int) {
+	if n == nil || *n < 0 {
+		return
+	}
+	fmt.Fprintf(b, " %s=%d", name, *n)
 }
 
 // The heard lines have the whole request. The end of it is enough to tell
@@ -76,6 +107,13 @@ func lastWords(s string) string {
 		return "…" + string(r[len(r)-limit:])
 	}
 	return s
+}
+
+func waitFields(w *agent.WaitTiming) string {
+	if w == nil {
+		return ""
+	}
+	return fmt.Sprintf(" wait=%s max=%s waited=%s ended=%s", w.Mode, w.Max, w.Took.Round(time.Millisecond), w.Ended)
 }
 
 func logHeard(provider string) func(stream.Heard) {

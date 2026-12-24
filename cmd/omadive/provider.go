@@ -210,16 +210,18 @@ func setupKey(in *bufio.Reader, cfg *config.Config, validate validateSession) er
 	return nil
 }
 
-// Confirm the server accepts this model and the daemon's tool schema.
-// OpenAI checks the schema with a synthetic, billable text request.
+// Confirm the server accepts this model and the daemon's request format.
+// OpenAI checks transcription and the fast plain-command Responses shape
+// with a synthetic, billable text-only request (no desktop data, shortcuts,
+// history or JSON tools).
 func checkKey(cfg config.Config, key string, validate validateSession) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	var err error
 	if cfg.Direct() {
+		// Direct is OpenAI: check the fast loop's request shape, at the configured tier.
 		err = validate(ctx, cfg.Provider, stream.SessionConfig{
-			APIKey: key, Model: cfg.ProviderModel(),
-			SystemPrompt: stream.SystemPrompt("", ""), Tools: stream.DesktopTools(cfg.Provider, true),
+			APIKey: key, Model: cfg.ProviderModel(), OpenAIFastMode: cfg.OpenAIFastMode,
 		})
 	} else {
 		_, err = llm.New(cfg.BaseURL, key).Warm(ctx)

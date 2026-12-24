@@ -21,10 +21,12 @@ type SessionConfig struct {
 	LiveTranscription bool    // deliver provisional speech while audio is still arriving
 	OpenAIFastMode    bool    // opt in to higher-priced Responses processing
 	Memory            *Memory // earlier requests, shared by successive OpenAI sessions
+	ParseCommand      func(string) (Event, error)
+	LocalCommand      func(string) (Event, bool)
 
 	// Diagnostics. Both may run on any goroutine and with session locks
 	// held, so they must return promptly and never call the session.
-	OnDecision func(DecisionTiming) // every decision that ended, including cancelled ones
+	OnDecision func(DecisionTiming) // every decision that ended, including cancelled ones, and other usage
 	OnHeard    func(Heard)          // every final transcript, even of an interrupted request
 }
 
@@ -57,6 +59,7 @@ const (
 type Event struct {
 	Kind         EventKind
 	Obsolete     <-chan struct{} // closed when a newer request supersedes queued events
+	Invalidated  <-chan struct{} // closed when a decision's basis was invalidated
 	ID, Name     string          // tool call ID and function name, or speech item ID
 	Live         uint64          // live response revision, zero for ordinary responses
 	LiveText     string          // wording used by an automatic steering continuation
@@ -64,9 +67,13 @@ type Event struct {
 	MoreInBatch  bool            // more tool calls follow in the same provider response
 	Typing       *TextStream     // type call whose text is still being written. Args are empty
 	Continues    bool            // EventSpeechStart: the user resumed an unfinished request
+	NeedsHandoff bool            // EventSpeechStart: resumed before the preceding speech item was finalized
 	Words        string          // speech events: the whole request so far, across pauses
 	Asked        string          // wording this call answers, for decisions outside live speech
 	Stale        bool            // newer words arrived, so this call cannot end the request
+	Prefix       bool            // LocalCommand: the words may still grow into a longer destination name
+	Frame        []byte          // the image the model saw when it decided on this call, if known
+	Source       FrameSource     // the executor's record of Frame, from a FrameSourceSender or LiveRequest
 	IDs          []string        // cancelled calls, empty cancels all pending calls
 	Text         string          // transcript or reply text delta
 	Final        bool            // Text contains the complete transcript
@@ -79,16 +86,25 @@ type Event struct {
 type DecisionTiming struct {
 	Transport   string
 	ServiceTier string // actual tier reported by OpenAI
+	Effort      string // actual reasoning effort reported by OpenAI
 	Planning    string // whether a concurrent decision was used or discarded
 	Elapsed     time.Duration
 	Depth       int
 	Steered     bool
 	Dropped     string // why a decision made during speech was not used
 
+	// Observed token usage reported by OpenAI. Nil means omitted by the response.
+	InputTokens      *int
+	OutputTokens     *int
+	CachedTokens     *int
+	CacheWriteTokens *int
+	ReasoningTokens  *int
+	TotalTokens      *int
+
 	// Set for OnDecision only.
 	Revision uint64        // zero for final or typed work
 	Words    string        // what the user had said when it was made
-	Outcome  string        // "completed", "cancelled" or "failed"
+	Outcome  string        // "completed", "cancelled" or "failed". Only usage: "drained" or "prefill"
 	Reason   string        // why it was cancelled or failed
 	Calls    []string      // names of the tools it called
 	First    time.Duration // until the first call or typed text, zero if none
@@ -119,6 +135,21 @@ type Session interface {
 	Close() error
 }
 
+// FrameSource is the executor's own record of a frame, such as the display it
+// was captured from. A session keeps it with the image and hands it back with
+// every call decided from that image. Two displays can show equal pixels, so
+// the image alone doesn't say where its coordinates are. Sources never leave
+// this process and must not become part of a provider request.
+type FrameSource interface {
+	SameDisplay(FrameSource) bool
+}
+
+// FrameSourceSender is implemented by sessions that set Event.Source. The
+// executor refuses coordinates from such a session when the source is missing.
+type FrameSourceSender interface {
+	SendFrameFrom(ctx context.Context, jpeg []byte, source FrameSource) error
+}
+
 // ToolUpdater can change the offered tools without reconnecting.
 type ToolUpdater interface {
 	UpdateTools(ctx context.Context, tools []ToolDecl) error
@@ -145,6 +176,7 @@ type LiveRequest struct {
 	Window          string // local identity for prepared actions, never sent to the provider
 	JPEG            []byte // immutable image paired with this revision
 	Superseded      bool   // the prior wording was corrected or withdrawn
+	Source          FrameSource
 }
 
 // LiveUpdater receives coalesced speech and desktop changes even during
@@ -172,6 +204,14 @@ type SpeechFinalizer interface {
 	FinalizeSpeech(ctx context.Context, id, progress, done string) error
 }
 
+// RequestCloser is implemented by sessions that can hear the user go on before
+// the executor has seen that event. CloseRequest delivers the result of a call
+// that would end the request, and reports whether it does. If not, the session
+// continues with the newer words, and the request stays open.
+type RequestCloser interface {
+	CloseRequest(ctx context.Context, callID, name, result string) (closed bool, err error)
+}
+
 func NewProvider(name string) (Provider, error) {
 	switch name {
 	case "gemini":
@@ -184,21 +224,19 @@ func NewProvider(name string) (Provider, error) {
 }
 
 // Validate checks both authentication and model setup without sending media.
+// OpenAI is checked by OpenAI.Validate.
 func Validate(ctx context.Context, name string, cfg SessionConfig) error {
 	p, err := NewProvider(name)
 	if err != nil {
 		return err
 	}
-	if name == "openai" {
-		cfg.LiveTranscription = true
+	if o, ok := p.(OpenAI); ok {
+		return o.Validate(ctx, cfg)
 	}
 	s, err := p.Connect(ctx, cfg)
 	if err != nil {
 		return redactKey(err, cfg.APIKey)
 	}
 	defer s.Close()
-	if a, ok := s.(*openAISession); ok {
-		return a.client.validate(ctx, cfg.Tools)
-	}
 	return nil
 }

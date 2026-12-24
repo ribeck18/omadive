@@ -19,10 +19,11 @@ const Version = 1
 
 // Request is one client command.
 type Request struct {
-	V       int    `json:"v"`
-	Cmd     string `json:"cmd"`
-	Text    string `json:"text,omitempty"`
-	Enabled *bool  `json:"enabled,omitempty"`
+	V           int    `json:"v"`
+	Cmd         string `json:"cmd"`
+	Text        string `json:"text,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	Annotations bool   `json:"annotations,omitempty"`
 }
 
 // Reply answers a Request.
@@ -62,6 +63,19 @@ type Pill struct {
 	Position  string `json:"position"`  // bottom-center | bottom-left | bottom-right | top-center | top-left | top-right
 }
 
+// Annotation is a temporary click-through drawing shown on one monitor.
+// Coordinates are global logical (Hyprland layout) coordinates.
+type Annotation struct {
+	ID      string  `json:"id,omitempty"`
+	Monitor string  `json:"monitor,omitempty"`
+	Shape   string  `json:"shape"` // line | arrow | box | circle | clear | expire
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	EndX    float64 `json:"end_x"`
+	EndY    float64 `json:"end_y"`
+	Ms      int     `json:"ms,omitempty"`
+}
+
 // Event is pushed to subscribers.
 type Event struct {
 	Type    string  `json:"type"`
@@ -73,9 +87,10 @@ type Event struct {
 	Summary string  `json:"summary,omitempty"`
 	Message string  `json:"message,omitempty"`
 	// cursor and action events: global logical (Hyprland layout) coordinates
-	X  *float64 `json:"x,omitempty"`
-	Y  *float64 `json:"y,omitempty"`
-	Ms int      `json:"ms,omitempty"` // cursor: glide duration
+	X          *float64    `json:"x,omitempty"`
+	Y          *float64    `json:"y,omitempty"`
+	Ms         int         `json:"ms,omitempty"` // cursor: glide duration
+	Annotation *Annotation `json:"annotation,omitempty"`
 }
 
 // SocketPath returns the control socket location.
@@ -93,14 +108,21 @@ func SocketPath() string {
 // Handler answers one request. It must be fast; long work runs asynchronously.
 type Handler func(req Request) Reply
 
+type subscriber struct {
+	conn        net.Conn
+	annotations bool
+}
+
 // Server accepts control connections and fans events out to subscribers.
 type Server struct {
 	handler  Handler
 	snapshot func() Status
 	ln       net.Listener
 
-	mu   sync.Mutex
-	subs map[chan []byte]struct{}
+	mu           sync.Mutex
+	closed       bool
+	subs         map[chan []byte]subscriber
+	onDisconnect []func(remaining int)
 }
 
 // Subscribers is the number of connected event subscribers (bar plugin, omadive watch).
@@ -108,6 +130,31 @@ func (s *Server) Subscribers() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.subs)
+}
+
+// AnnotationSubscribers is the number of connected subscribers that advertised
+// support for rendering temporary screen annotations.
+func (s *Server) AnnotationSubscribers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, sub := range s.subs {
+		if sub.annotations {
+			n++
+		}
+	}
+	return n
+}
+
+// OnDisconnect registers a callback invoked whenever an event subscriber
+// disconnects, receiving the number of subscribers still connected.
+func (s *Server) OnDisconnect(fn func(remaining int)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onDisconnect = append(s.onDisconnect, fn)
+	s.mu.Unlock()
 }
 
 // Listen creates the socket (removing a stale one) and starts serving.
@@ -125,12 +172,30 @@ func Listen(path string, h Handler, snapshot func() Status) (*Server, error) {
 		return nil, err
 	}
 	_ = os.Chmod(path, 0o600)
-	s := &Server{handler: h, snapshot: snapshot, ln: ln, subs: map[chan []byte]struct{}{}}
+	s := &Server{handler: h, snapshot: snapshot, ln: ln, subs: map[chan []byte]subscriber{}}
 	go s.accept()
 	return s, nil
 }
 
-func (s *Server) Close() error { return s.ln.Close() }
+func (s *Server) Close() error {
+	var err error
+	if s.ln != nil {
+		err = s.ln.Close()
+	}
+	s.mu.Lock()
+	s.closed = true
+	conns := make([]net.Conn, 0, len(s.subs))
+	for _, sub := range s.subs {
+		if sub.conn != nil {
+			conns = append(conns, sub.conn)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return err
+}
 
 // Publish sends an event to every subscriber without blocking; slow
 // subscribers drop events (status is resent on every change anyway).
@@ -175,21 +240,33 @@ func (s *Server) serve(c net.Conn) {
 		return
 	}
 	if req.Cmd == "subscribe" {
-		s.subscribe(c, r)
+		s.subscribe(c, r, req.Annotations)
 		return
 	}
 	writeJSON(c, s.handler(req))
 }
 
-func (s *Server) subscribe(c net.Conn, r *bufio.Reader) {
+func (s *Server) subscribe(c net.Conn, r *bufio.Reader, annotations bool) {
 	ch := make(chan []byte, 256)
 	s.mu.Lock()
-	s.subs[ch] = struct{}{}
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.subs == nil {
+		s.subs = map[chan []byte]subscriber{}
+	}
+	s.subs[ch] = subscriber{conn: c, annotations: annotations}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		delete(s.subs, ch)
+		remaining := len(s.subs)
+		hooks := append(([]func(int))(nil), s.onDisconnect...)
 		s.mu.Unlock()
+		for _, fn := range hooks {
+			fn(remaining)
+		}
 	}()
 	writeJSON(c, Reply{OK: true})
 	st := s.snapshot()
@@ -258,6 +335,15 @@ func Call(ctx context.Context, req Request) (Reply, error) {
 
 // Subscribe streams events until ctx ends or the connection drops.
 func Subscribe(ctx context.Context, fn func(Event)) error {
+	return subscribe(ctx, Request{V: Version, Cmd: "subscribe"}, fn)
+}
+
+// SubscribeAnnotations streams events and advertises annotation rendering support.
+func SubscribeAnnotations(ctx context.Context, fn func(Event)) error {
+	return subscribe(ctx, Request{V: Version, Cmd: "subscribe", Annotations: true}, fn)
+}
+
+func subscribe(ctx context.Context, req Request, fn func(Event)) error {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", SocketPath())
 	if err != nil {
@@ -265,7 +351,7 @@ func Subscribe(ctx context.Context, fn func(Event)) error {
 	}
 	defer c.Close()
 	go func() { <-ctx.Done(); c.Close() }()
-	b, _ := json.Marshal(Request{V: Version, Cmd: "subscribe"})
+	b, _ := json.Marshal(req)
 	if _, err := c.Write(append(b, '\n')); err != nil {
 		return err
 	}

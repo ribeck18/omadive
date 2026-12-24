@@ -286,3 +286,150 @@ func TestUnchangedRawPixels(t *testing.T) {
 		t.Fatal("raw pixels compared incorrectly")
 	}
 }
+
+func makeSceneShot(t testing.TB, w, h int, mutate func(*image.RGBA)) *screen.Shot {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			i := y*img.Stride + x*4
+			img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = byte(20+(x*3)%200), byte(30+(y*5)%200), byte(40+((x+y)*2)%200), 255
+		}
+	}
+	// Draw a crisp target control centered near (512, 340) on 0..1000.
+	cx, cy := int(512*float64(w)/1000), int(340*float64(h)/1000)
+	draw.Draw(img, image.Rect(cx-36, cy-16, cx+36, cy+16), image.NewUniform(color.RGBA{30, 120, 220, 255}), image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(cx-20, cy-4, cx+20, cy+4), image.White, image.Point{}, draw.Src)
+	if mutate != nil {
+		mutate(img)
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 70}); err != nil {
+		t.Fatal(err)
+	}
+	return &screen.Shot{
+		JPEG:    buf.Bytes(),
+		Width:   w,
+		Height:  h,
+		Monitor: hypr.Monitor{Name: "DP-1", Width: 5120, Height: 2880, X: -2560, Y: 0, Scale: 2},
+	}
+}
+
+func TestUnchangedPointEdgesAndCorruptIdenticalJPEG(t *testing.T) {
+	base := makeSceneShot(t, 1280, 720, nil)
+	clockTick := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
+		draw.Draw(img, image.Rect(1180, 8, 1268, 28), image.Black, image.Point{}, draw.Src)
+	})
+	moved := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
+		cx, cy := 512*1280/1000, 340*720/1000
+		draw.Draw(img, image.Rect(cx-19, cy-4, cx+21, cy+4), image.Black, image.Point{}, draw.Src)
+	})
+	chromaChanged := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
+		cx, cy := 512*1280/1000, 340*720/1000
+		draw.Draw(img, image.Rect(cx-10, cy-10, cx+10, cy+10), image.NewUniform(color.RGBA{220, 60, 30, 255}), image.Point{}, draw.Src)
+	})
+
+	if bytes.Equal(base.JPEG, clockTick.JPEG) {
+		t.Fatal("expected different JPEG bytes after corner update")
+	}
+	if !Unchanged(base, base, 512, 340) {
+		t.Fatal("identical valid JPEG rejected")
+	}
+	if !Unchanged(base, clockTick, 512, 340) {
+		t.Fatal("unrelated corner update rejected")
+	}
+	if Unchanged(base, moved, 512, 340) || Unchanged(base, chromaChanged, 512, 340) {
+		t.Fatal("changed target accepted")
+	}
+
+	// Edge normalized coordinates must work cleanly.
+	for _, pt := range [][2]float64{{0, 0}, {1000, 1000}, {0, 1000}, {1000, 0}} {
+		if !Unchanged(base, base, pt[0], pt[1]) {
+			t.Fatalf("edge coordinate %v rejected", pt)
+		}
+	}
+	for _, pt := range [][2]float64{{-0.1, 500}, {1000.1, 500}, {500, math.Inf(1)}, {math.NaN(), 500}} {
+		if Unchanged(base, base, pt[0], pt[1]) {
+			t.Fatalf("invalid coordinate %v accepted", pt)
+		}
+	}
+
+	// Corrupt/truncated/malformed JPEGs must be rejected even when before and
+	// after hold identical bytes (including a valid EOI after corrupt scan data).
+	dummy := *base
+	dummy.JPEG = []byte("not a jpeg")
+	truncated := *base
+	truncated.JPEG = append([]byte(nil), base.JPEG[:len(base.JPEG)/2]...)
+	corruptScan := *base
+	corruptScan.JPEG = append([]byte(nil), base.JPEG...)
+	if sos := bytes.Index(corruptScan.JPEG, []byte{0xff, 0xda}); sos > 0 && sos+32 < len(corruptScan.JPEG)-2 {
+		// Inject an invalid marker inside the scan while preserving trailing EOI.
+		corruptScan.JPEG[sos+24] = 0xff
+		corruptScan.JPEG[sos+25] = 0xc0
+	}
+	zeroDims := *base
+	zeroDims.Width, zeroDims.Height = 0, 0
+	badMon := *base
+	badMon.Monitor = hypr.Monitor{}
+	for name, bad := range map[string]*screen.Shot{
+		"dummy":        &dummy,
+		"truncated":    &truncated,
+		"corrupt-scan": &corruptScan,
+		"zero-dims":    &zeroDims,
+		"bad-monitor":  &badMon,
+	} {
+		if Unchanged(bad, bad, 512, 340) {
+			t.Errorf("%s identical shot accepted", name)
+		}
+	}
+
+	// Identical JPEG bytes must not hide differing raw Pixels.
+	p1 := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	p2 := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	p2.SetRGBA(512*1280/1000, 340*720/1000, color.RGBA{255, 0, 0, 255})
+	rawA, rawB := *base, *base
+	rawA.Pixels, rawB.Pixels = p1, p2
+	if Unchanged(&rawA, &rawB, 512, 340) {
+		t.Fatal("differing Pixels masked by matching JPEG bytes")
+	}
+}
+
+func BenchmarkUnchangedIdenticalJPEG(b *testing.B) {
+	shot := makeSceneShot(b, 1280, 720, nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !Unchanged(shot, shot, 512, 340) {
+			b.Fatal("expected unchanged")
+		}
+	}
+}
+
+func BenchmarkUnchangedDifferentJPEGUnchangedSpot(b *testing.B) {
+	before := makeSceneShot(b, 1280, 720, nil)
+	after := makeSceneShot(b, 1280, 720, func(img *image.RGBA) {
+		draw.Draw(img, image.Rect(1180, 8, 1268, 28), image.Black, image.Point{}, draw.Src)
+	})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !Unchanged(before, after, 512, 340) {
+			b.Fatal("expected unchanged")
+		}
+	}
+}
+
+func BenchmarkUnchangedRawPixels(b *testing.B) {
+	mon := hypr.Monitor{Name: "DP-1", Width: 5120, Height: 2880, Scale: 2}
+	img1 := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	img2 := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	s1 := &screen.Shot{Pixels: img1, Width: 1280, Height: 720, Monitor: mon}
+	s2 := &screen.Shot{Pixels: img2, Width: 1280, Height: 720, Monitor: mon}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !Unchanged(s1, s2, 512, 340) {
+			b.Fatal("expected unchanged")
+		}
+	}
+}

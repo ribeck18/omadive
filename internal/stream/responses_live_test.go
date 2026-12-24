@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,7 +24,7 @@ func newResponseWire(t *testing.T) (*liveResponses, *openAIPeer) {
 	// The client only opens its spare after the first handshake finishes.
 	accepted, spares := make(chan *websocket.Conn, 1), make(chan *websocket.Conn, 8)
 	var dials atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-key" {
 			t.Error("missing authentication")
 		}
@@ -42,6 +43,12 @@ func newResponseWire(t *testing.T) (*liveResponses, *openAIPeer) {
 		}
 		<-ctx.Done()
 	}))
+	// A peer that stops reading has to block the client after a few megabytes.
+	server.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		_ = c.(*net.TCPConn).SetReadBuffer(256 << 10)
+		return ctx
+	}
+	server.Start()
 	wire := &liveResponses{ctx: ctx, url: server.URL, key: "test-key"}
 	t.Cleanup(server.Close)
 	t.Cleanup(cancel)
@@ -250,7 +257,9 @@ func TestSpeechCanBeatTheResponsesHandshake(t *testing.T) {
 		t.Run(first, func(t *testing.T) {
 			allow := make(chan struct{})
 			wire := make(chan *websocket.Conn, 1)
+			var dials atomic.Int32
 			p, err := connectOpenAITransport(t, SessionConfig{LiveTranscription: true}, liveAck, func(w http.ResponseWriter, r *http.Request) {
+				first := dials.Add(1) == 1
 				select {
 				case <-allow:
 				case <-r.Context().Done():
@@ -261,7 +270,9 @@ func TestSpeechCanBeatTheResponsesHandshake(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				wire <- conn
+				if first { // the spare can overtake it
+					wire <- conn
+				}
 			})
 			if err != nil {
 				t.Fatal(err)

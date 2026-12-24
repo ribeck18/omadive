@@ -19,8 +19,13 @@ func (d *Daemon) devToolsUp(ctx context.Context) bool {
 }
 
 // watchDevTools keeps the offered tools in step with the browser. A decision
-// already in flight keeps the tools it started with.
+// already in flight keeps the tools it started with. Fast-loop sessions keep
+// a stable plain-command prompt and no JSON tools, so CDP toggles never churn
+// them.
 func (r *directRun) watchDevTools(ctx context.Context, s stream.Session, up bool) {
+	if r.fastLoop || isFastSession(s) {
+		return
+	}
 	tools, ok := s.(stream.ToolUpdater)
 	if !ok {
 		return
@@ -68,5 +73,8 @@ func (c *directController) setDevTools(up bool) {
 		return
 	}
 	c.devTools = up
+	if c.fastLoop {
+		return
+	}
 	c.rebuildPrompt()
 }

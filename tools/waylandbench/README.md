@@ -23,16 +23,17 @@ Set `OMADIVE_WAYLAND_CSV` to an existing absolute directory to save one uniquely
 | Case | Source and scale | Local provider behavior |
 | --- | --- | --- |
 | GeminiWire | 1280 × 800 at 1× | Acts when the next JPEG arrives |
-| OpenAIWire | 1280 × 800 at 1× | Waits for a response request after the tool result and next JPEG |
+| OpenAIWire | 1280 × 800 at 1× | Function-call compatibility path with a local detector, 5 FPS |
+| OpenAIWire30FPS | 1280 × 800 at 1× | Same detector and wire protocol, 30 FPS |
 | HiDPI | 5120 × 2880 at 2× | Uses GeminiWire with 1280 × 720 JPEGs and 2560 × 1440 logical coordinates |
 
 All cases exercise the production Wayland capture, image change gate, JPEG encoder, WebSocket driver, stream dispatcher, normalized coordinate mapping and fast Hands executor. The visual detector sees only JPEGs and sends a single left click for the lime region. Chromium DevTools starts the page timer and retrieves the page's trusted click records. Each run uses seed 123 for repeatable target positions.
 
-The test fails on capture fallback, missed squares, dropped actions or fewer than **150 confirmed hits/min**. The change interval includes the 5 FPS sampler limit. The reported model interval measures the local WebSocket and pixel detector, and execution measures dispatch through the virtual pointer write. The page counts actual clicks within its time limit.
+The test fails on capture fallback, missed squares, dropped actions or fewer than **150 confirmed hits/min**. The change interval includes the sampler limit for the selected case. The reported model interval measures the local WebSocket and pixel detector, and execution measures dispatch through the virtual pointer write. The page counts actual clicks within its time limit.
 
 The separate `TestWaylandIdleChange` checks the capture budget without the 200 ms rate limit masking the result. Ten CSS background changes are each preceded by 250 ms of a static desktop. The test checks for zero idle emissions, p50 presentation-to-JPEG below 15 ms, and p50 CSS-change-to-JPEG below 40 ms at 1280 × 800. Use a normal build for latency measurements.
 
-These measurements isolate local overhead. The simulated services both accept 5 FPS. Remote models have their own rate limits, inference and network latency. The private compositor also replaces the normal Hyprland warp and uinput click. Use [clickbench](../../cmd/clickbench) for explicit cloud-provider measurements.
+These measurements isolate local overhead. The two OpenAIWire cases isolate the effect of changing the local capture rate. Remote models have their own rate limits, inference and network latency. The private compositor also replaces the normal Hyprland warp and uinput click. Use [clickbench](../../cmd/clickbench) for explicit cloud-provider measurements.
 
 ## Inbox regression
 
@@ -48,6 +49,68 @@ All four speech cases require exactly one trusted click and a visible result bef
 | `InterleavedNotebook` | The private pointer sends the Rename click and holds its result. While it is pending, the microphone pump must deliver another audio packet and `LiveUpdater` must deliver the new title and a screenshot showing the editor. The script prepares the title during that interval. Only after the click succeeds and the next decision arrives can typing begin. |
 
 The typed case supplies a labeled tool call. Two adversarial cases require an error with zero clicks. One shows two identical Compose controls and the other covers Compose with a Delete button after capture. These tests measure local execution and exclude speech recognition, cloud inference and Gmail network latency.
+
+## Compatibility checks for the older wait tools
+
+`TestWaylandWait` needs the same programs as the inbox test. It clicks a button on a [page](testdata/loading.html) that loads in visible steps for 1.5 seconds. A `settled` and a `text` wait must not end before the page is ready, and must end within 0.9 and 1.8 seconds after it. It also checks that a blinking text cursor doesn't count as a change, and that a plain `sleep` command on a page that keeps moving stops at its own limit.
+
+```sh
+OMADIVE_WAYLAND_BENCH=1s go test -v -count=1 -run '^TestWaylandWait$' ./tools/waylandbench
+```
+
+## Changing-screen fast loop
+
+`TestWaylandFastLoop` exercises production command parsing, scheduling and
+point checks on a [synthetic round](testdata/fast_loop.html). A local HTTP
+server reads the JPEGs and deliberately delays a bare wait. The newer
+ready frame must win and produce one trusted click within a second.
+The page validates the actual target and timing. No API credentials
+are used.
+
+```sh
+OMADIVE_WAYLAND_BENCH=1s go test -count=1 -v -run '^TestWaylandFastLoop$' ./tools/waylandbench
+```
+
+## Optional live OpenAI timing trials
+
+The commands in this section **spend OpenAI credits**. Each requires its
+own explicit opt-in. The private game uses the real Terra decision path
+and only permits a left click on the isolated display. The short voice
+trial uses a synthetic “Open my Gmail” recording and an in-memory launch
+callback. It never opens Gmail. Compare the normal local matcher with
+`model` to measure a request that involves Terra. FFmpeg is required
+to decode the voice fixture.
+
+```sh
+OMADIVE_FAST_TERRA=1 go test -count=1 -v -run '^TestFastLoopTerra$' ./tools/waylandbench
+OMADIVE_FAST_VOICE=1 go test -count=1 -v -run '^TestFastVoice$' ./tools/waylandbench
+OMADIVE_FAST_VOICE=model go test -count=1 -v -run '^TestFastVoice$' ./tools/waylandbench
+```
+
+For the private game, set `OMADIVE_FAST_TERRA_TIER=standard` or `fast`
+to override the configured tier for that process. Use
+`OMADIVE_FAST_TERRA_WARM=1` to allow 1.5 s for the initial connection
+before sending the request. Set `OMADIVE_FAST_TERRA_DELAY_MS` between
+400 and 1600 to vary readiness. The default is 900. Keep the same
+delays on each tier. The first image can land anywhere in the 300 ms
+scheduling interval, so a single delay can skew results.
+
+For model-only measurements the following matrix runs 50 matched
+synthetic tasks at each combination of `none` and `low` reasoning and
+standard and paid Fast service. It sends generated images over warmed
+WebSockets. Run it separately from latency-sensitive desktop trials.
+
+```sh
+OMADIVE_TERRA_BENCH=1 go test -count=1 -v -run '^TestTerraMatrix$' -timeout=25m ./internal/stream
+```
+
+Choose a smaller sample with `OMADIVE_TERRA_BENCH_N` and one or more
+of `none-std,none-fast,low-std,low-fast` in `OMADIVE_TERRA_BENCH_CELLS`.
+Use `OMADIVE_TERRA_BENCH_START` for a one-based starting task. The
+default end is task 50. See [benchmark details](../terra-bench.md) for
+the paired resolution test and [results](../../docs/FAST-LOOP-RESULTS.md)
+for the measurements. For interactive checks on your own desktop use
+the [live test checklist](../../docs/FAST-LOOP.md).
 
 ## Optional live OpenAI inbox trial
 

@@ -14,6 +14,7 @@ import (
 	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/llm"
 	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/stream"
 )
 
 // Settings tune the loop.
@@ -139,7 +140,7 @@ func (d *desktopRequest) execClassic(ctx context.Context, agent *Agent, a Action
 	}
 	if revision != 0 && d.repeatedLive(a, heard, revision) || revision == 0 && d.alreadyPerformed(a) {
 		timing.Replayed = true
-		return "Already performed. Continue from the current screen.", nil
+		return stream.ResultAlreadyPerformed, nil
 	}
 	var origin *hypr.Window
 	if navigationAction(a) && h.FocusedWindow != nil {

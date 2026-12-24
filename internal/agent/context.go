@@ -127,6 +127,9 @@ func routeKey(route string) string { return strings.ReplaceAll(route, "-", " ") 
 
 // Prompt renders a compact list for the system prompt.
 func (c *Catalog) Prompt() string {
+	if c == nil {
+		return ""
+	}
 	var sb strings.Builder
 	for _, cmd := range c.cmds {
 		sb.WriteString(strings.TrimPrefix(cmd.Route, "omarchy "))
@@ -139,6 +142,46 @@ func (c *Catalog) Prompt() string {
 		sb.WriteByte('\n')
 	}
 	return strings.TrimRight(sb.String(), "\n")
+}
+
+// FastPrompt renders a compact route list of allowed Omarchy commands with
+// meaningful concise arguments, omitting verbose summaries and blocked aliases.
+func (c *Catalog) FastPrompt() string {
+	if c == nil || len(c.cmds) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	seen := make(map[string]bool, len(c.cmds))
+	for _, cmd := range c.cmds {
+		if c.blocked[routeKey(cmd.Route)] {
+			continue
+		}
+		route := strings.TrimSpace(strings.TrimPrefix(cmd.Route, "omarchy "))
+		if route == "" || strings.ContainsAny(route, "\r\n") || seen[route] {
+			continue
+		}
+		seen[route] = true
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(route)
+		if args := compactCatalogArgs(cmd.Args); args != "" {
+			sb.WriteByte(' ')
+			sb.WriteString(args)
+		}
+	}
+	return sb.String()
+}
+
+func compactCatalogArgs(s string) string {
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" || len(s) > 60 {
+		return ""
+	}
+	return s
 }
 
 func shortSummary(s string) string {

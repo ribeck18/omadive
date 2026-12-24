@@ -70,7 +70,8 @@ func TestStopReasons(t *testing.T) {
 	for want, err := range map[string]error{
 		"finished": nil, "spoken-stop": agent.ErrVoiceStop, "mouse": agent.ErrUserMoved, "user": errStopped,
 		"typed": errTyped, "shutdown": errShutdown, "idle": errIdle, "audio-stalled": errAudioStalled,
-		"cancelled": context.Canceled, "connection": fmt.Errorf("read: %w", io.EOF),
+		"provider-rejected": fmt.Errorf("%w: insufficient_quota", stream.ErrProviderRejected),
+		"cancelled":         context.Canceled, "connection": fmt.Errorf("read: %w", io.EOF),
 	} {
 		if got := stopReason(err); got != want {
 			t.Errorf("%v: %s, want %s", err, got, want)
@@ -134,6 +135,16 @@ func TestGeminiTranscriptPiecesAreLoggedOnce(t *testing.T) {
 		f.command(t, "stop", "")
 	})
 	if got := out.String(); strings.Count(got, " heard ") != 1 || !strings.Contains(got, `text="open Docs"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestWaitFields(t *testing.T) {
+	if waitFields(nil) != "" {
+		t.Fatal("logged a wait that never happened")
+	}
+	got := waitFields(&agent.WaitTiming{Mode: "settled", Max: 5 * time.Second, Took: 1834567 * time.Microsecond, Ended: "settled"})
+	if want := " wait=settled max=5s waited=1.835s ended=settled"; got != want {
 		t.Fatal(got)
 	}
 }

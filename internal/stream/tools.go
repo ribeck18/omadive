@@ -1,6 +1,9 @@
 package stream
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // Tools returns the compact function set shared by the direct providers.
 // Stick to the common subset of their schema dialects. The executor checks
@@ -87,6 +90,9 @@ func DesktopTools(provider string, devTools bool) []ToolDecl {
 			}
 			t.Description = "Click a control by its exact visible text or accessible name. Also supply its center in 0..1000, used after a close-up check if the label cannot be located. For unlabeled controls use click_icon."
 			t.Parameters["required"] = []string{"label", "x", "y"}
+			fields["then_wait"] = map[string]any{"type": "string", "enum": WaitModes, "description": "Wait after the click, as the wait tool does."}
+			fields["wait_text"] = map[string]any{"type": "string", "description": "Words to wait for with then_wait text."}
+			fields["max_seconds"] = waitLimit
 			iconFields := map[string]any{"target": map[string]string{"type": "string"}}
 			for k, v := range fields {
 				iconFields[k] = v
@@ -97,10 +103,37 @@ func DesktopTools(provider string, devTools bool) []ToolDecl {
 				Description: "Click an unlabeled control. Describe its appearance and purpose in target. Supply its center in 0..1000 for a close-up check.",
 				Parameters:  map[string]any{"type": "object", "properties": iconFields, "required": []string{"target", "x", "y"}},
 			})
+		case "shell":
+			if provider == "openai" {
+				t.Description += " Never use it to sleep, use wait."
+			}
 		}
+	}
+	if provider == "openai" {
+		tools = append(tools, ToolDecl{
+			Name: "wait",
+			Description: "Wait for the screen, up to max_seconds. settled ends once the screen has changed and then stayed still. " +
+				"change ends at the first visible change. text ends when the words in text can be read anywhere on screen. " +
+				"time waits exactly max_seconds. The result says how it ended.",
+			Parameters: map[string]any{"type": "object", "properties": map[string]any{
+				"mode":        map[string]any{"type": "string", "enum": WaitModes},
+				"text":        map[string]string{"type": "string"},
+				"max_seconds": waitLimit,
+			}, "required": []string{"mode", "max_seconds"}},
+		})
 	}
 	return tools
 }
+
+// WaitModes are the ways a wait can end before its time is up. The executor
+// implements them. The first one is the default.
+var WaitModes = []string{"settled", "change", "text", "time"}
+
+// MaxWait bounds a single wait, whatever the model asks for. It can look at
+// the screen and wait again.
+const MaxWait = 5 * time.Second
+
+var waitLimit = map[string]any{"type": "number", "minimum": 0.1, "maximum": MaxWait.Seconds()}
 
 // Actions that can finish a request without another look at the desktop.
 // A shell command's output always goes back to the model.
@@ -124,6 +157,7 @@ Preserve the user's application, profile, window and tab as the request evolves.
 Issue predictable actions together in execution order. Use the latest desktop and results for dependent steps. Type into a known focused field. Text appears while you write it, so write long text in a single type call without planning it first. For a story, letter or other long text only, wait to write it until the user has finished the sentence that describes it. All other steps still start right away. If they add details afterwards, change only what those affect. For email, check the intended recipient and content before sending. Never guess an address or act on words the user hasn't supplied.
 Coordinates cover the latest entire frame, normalized independently to 0..1000 from the top left (x right, y down). When click accepts a label, use the exact visible name. Use click_icon only for unlabeled controls.
 Recover from mistakes. If a tool fails or the screen shows an unexpected result, inspect the latest screen and try another route. If the wrong tab is active, select the intended tab by its title or use Ctrl+1 through Ctrl+9 or Ctrl+Tab. Check the result before continuing. If a named click fails, ` + clickRecovery + ` Do not guess a point. For form fields, prefer Tab or Shift+Tab from a known field. ` + devToolsFallback + `Avoid repeating an ineffective action or opening another copy.
+A new screen arrives shortly after every action, so only wait when something takes longer, such as a page loading, an animation or another player's move. Where wait is offered, never sleep in the shell. When a click is what you wait on, set then_wait on that click. After any other action, issue wait right behind it in the same response. Use settled for page loads and animations, change for the next move in a game, and text when a page can sit blank before it is ready, with words that only appear then. Use time only when the user names a duration. A wait lasts at most 5 seconds, so for a longer duration issue several in the same response.
 Use done silently when all actionable work is complete or when no step is clear yet. During speech this yields until more words or a changed screen arrive. Use reply for answers or when a real blocker requires user input. Do not narrate routine actions. Keep answers to one short sentence.`
 }
 

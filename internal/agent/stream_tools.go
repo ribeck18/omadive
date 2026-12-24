@@ -18,7 +18,7 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 		return Action{}, err
 	}
 	a, err := parseStreamTool(name, args)
-	a.last = last && err == nil && a.Op != "browser_elements" && a.Op != "browser_eval"
+	a.last = last && err == nil && a.Op != "browser_elements" && a.Op != "browser_eval" && a.Op != "monitors"
 	return a, err
 }
 
@@ -26,7 +26,7 @@ func ParseStreamTool(name string, args json.RawMessage) (Action, error) {
 // arguments of each tool to its own strict decoder.
 func takeLast(name string, args json.RawMessage) (json.RawMessage, bool, error) {
 	switch name {
-	case "shell", "reply", "done":
+	case "shell", "wait", "reply", "done", "yield", "escalate", "monitors":
 		return args, false, nil
 	}
 	var fields map[string]json.RawMessage
@@ -69,6 +69,9 @@ func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 			Label, Target *string
 			Button        string
 			Count         *int
+			ThenWait      string   `json:"then_wait"`
+			WaitText      string   `json:"wait_text"`
+			MaxSeconds    *float64 `json:"max_seconds"`
 		}
 		if err := decode(&p); err != nil {
 			return Action{}, err
@@ -116,6 +119,27 @@ func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 			}
 			a.Count = *p.Count
 		}
+		// A time limit alone still asks for a wait.
+		if p.ThenWait != "" || p.WaitText != "" || p.MaxSeconds != nil {
+			w, err := parseWait(name, p.ThenWait, p.WaitText, p.MaxSeconds)
+			if err != nil {
+				return Action{}, err
+			}
+			a.wait = w
+		}
+	case "wait":
+		var p struct {
+			Mode, Text string
+			MaxSeconds *float64 `json:"max_seconds"`
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		w, err := parseWait(name, p.Mode, p.Text, p.MaxSeconds)
+		if err != nil {
+			return Action{}, err
+		}
+		a.wait = w
 	case "drag":
 		var p struct{ X1, Y1, X2, Y2 *float64 }
 		if err := decode(&p); err != nil {
@@ -125,6 +149,100 @@ func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 			return Action{}, fmt.Errorf("drag needs x1,y1 and x2,y2 in 0..1000")
 		}
 		a.X, a.Y, a.EndX, a.EndY, a.Normalized = p.X1, p.Y1, p.X2, p.Y2, true
+	case "move":
+		var p struct{ X, Y *float64 }
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		if !validPoint(p.X, p.Y) {
+			return Action{}, fmt.Errorf("move needs x,y in 0..1000")
+		}
+		a.X, a.Y, a.Normalized = p.X, p.Y, true
+	case "clipboard":
+		var p struct{ Text string }
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		if p.Text == "" {
+			return Action{}, fmt.Errorf("clipboard needs text")
+		}
+		a.Text = p.Text
+	case "yield", "escalate", "monitors":
+		var p struct{}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+	case "hold_key":
+		var p struct {
+			Combo string
+			Ms    *int
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		combo := strings.TrimSpace(p.Combo)
+		if combo == "" || strings.ContainsAny(combo, " \t\r\n\x00") {
+			return Action{}, fmt.Errorf("hold_key needs a key combo")
+		}
+		if p.Ms == nil || *p.Ms < minHoldMs || *p.Ms > maxHoldMs {
+			return Action{}, fmt.Errorf("hold_key ms must be %d..%d", minHoldMs, maxHoldMs)
+		}
+		a.Keys, a.Ms = combo, *p.Ms
+	case "hold_button":
+		var p struct {
+			Button string
+			Ms     *int
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		switch p.Button {
+		case "left":
+			a.Button = input.Left
+		case "right":
+			a.Button = input.Right
+		case "middle":
+			a.Button = input.Middle
+		default:
+			return Action{}, fmt.Errorf("hold_button button must be left, right or middle")
+		}
+		if p.Ms == nil || *p.Ms < minHoldMs || *p.Ms > maxHoldMs {
+			return Action{}, fmt.Errorf("hold_button ms must be %d..%d", minHoldMs, maxHoldMs)
+		}
+		a.Ms = *p.Ms
+	case "monitor":
+		var p struct{ Target string }
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		target := strings.TrimSpace(p.Target)
+		if target == "" || len(target) > 128 || strings.ContainsAny(target, " \t\r\n\x00") {
+			return Action{}, fmt.Errorf("monitor needs a name, id or direction")
+		}
+		a.Text = target
+	case "draw":
+		var p struct {
+			Shape          string
+			X1, Y1, X2, Y2 *float64
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		switch p.Shape {
+		case "clear":
+			if p.X1 != nil || p.Y1 != nil || p.X2 != nil || p.Y2 != nil {
+				return Action{}, fmt.Errorf("draw clear takes no coordinates")
+			}
+			a.Text = "clear"
+		case "line", "arrow", "box", "circle":
+			if !validPoint(p.X1, p.Y1) || !validPoint(p.X2, p.Y2) {
+				return Action{}, fmt.Errorf("draw %s needs x1,y1 and x2,y2 in 0..1000", p.Shape)
+			}
+			a.Text = p.Shape
+			a.X, a.Y, a.EndX, a.EndY, a.Normalized = p.X1, p.Y1, p.X2, p.Y2, true
+		default:
+			return Action{}, fmt.Errorf("draw shape must be line, arrow, box, circle or clear")
+		}
 	case "scroll":
 		var p struct {
 			X, Y   *float64

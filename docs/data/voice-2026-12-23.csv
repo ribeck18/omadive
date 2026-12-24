@@ -1,0 +1,11 @@
+trial,mode,trigger,transport,voiced_end_to_action_ms,voiced_end_to_finished_ms,voiced_end_to_boundary_ms,decision_start_to_action_ms
+1,local,final-transcript,local,1064.0,1064.0,514,
+2,local,live-caption,local,164.0,164.0,516,
+3,local,live-caption,local,159.0,159.0,522,
+4,local,live-caption,local,171.0,171.0,515,
+5,local,live-caption,local,54.0,54.0,513,
+1,model,live-caption,websocket,1217.0,1217.0,509,1009.0
+2,model,live-caption,websocket,812.0,812.0,540,709.0
+3,model,live-caption,websocket,1202.0,1202.0,505,1005.0
+4,model,live-caption,websocket,849.0,849.0,509,682.0
+5,model,live-caption,websocket,970.0,970.0,519,814.0

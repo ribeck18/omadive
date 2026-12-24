@@ -60,9 +60,13 @@ Item {
   signal cursorReceived(real x, real y, int ms)
   // An action the agent took; hasPoint says whether x, y are meaningful.
   signal actionReceived(string op, string summary, bool hasPoint, real x, real y)
+  // Temporary click-through screen annotation (line/arrow/box/circle/clear/expire).
+  signal annotationReceived(var annotation)
 
   // Off while another client (the plugin's service) owns the connection.
   property bool autoConnect: true
+  // Set only on the service instance that hosts Annotations.qml.
+  property bool supportsAnnotations: false
   property int _backoff: 500
 
   onAutoConnectChanged: {
@@ -159,6 +163,10 @@ Item {
       if (typeof msg.x === "number" && typeof msg.y === "number")
         cursorReceived(msg.x, msg.y, typeof msg.ms === "number" ? Math.max(0, Math.round(msg.ms)) : 0)
       break
+    case "annotation":
+      if (msg.annotation && typeof msg.annotation === "object")
+        annotationReceived(msg.annotation)
+      break
     case "reply":
       if (typeof msg.text === "string") {
         reply = msg.text
@@ -188,7 +196,9 @@ Item {
     onConnectedChanged: {
       if (connected) {
         root._backoff = 500
-        write(JSON.stringify({ v: 1, cmd: "subscribe" }) + "\n")
+        var req = { v: 1, cmd: "subscribe" }
+        if (root.supportsAnnotations) req.annotations = true
+        write(JSON.stringify(req) + "\n")
         flush()
         root.connected = true
       } else {

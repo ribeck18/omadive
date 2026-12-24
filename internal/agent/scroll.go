@@ -1,10 +1,10 @@
 package agent
 
 import (
-	"image"
 	"time"
 
 	"github.com/ribeck18/omadive/internal/screen"
+	"github.com/ribeck18/omadive/internal/stream"
 )
 
 // Wheel events go to whatever is under the pointer, which may be a toolbar
@@ -41,26 +41,17 @@ const (
 // checkedScroll reports when the page did not move, so the model can try
 // another position instead of assuming success. Reaching the end of a page
 // looks the same, so this is a result and not an error.
-func (r *streamRun) checkedScroll(j *streamJob, a Action) (string, error) {
-	before := r.Screen.Latest()
-	var ignore []image.Rectangle
-	around := func(x, y float64) {
-		p := image.Pt(int(x), int(y))
-		ignore = append(ignore, image.Rect(-48, -48, 48, 48).Add(p))
+func (r *streamRun) checkedScroll(j *streamJob, a Action, shot *screen.Shot) (string, error) {
+	from := r.look()
+	before, ignore := from.shot, from.own
+	if x, y, ok := PointerTarget(a, shot); ok {
+		ignore = append(ignore, around(x, y))
 	}
-	if r.Hands.Pointer != nil {
-		if x, y, err := r.Hands.Pointer.CursorPos(); err == nil {
-			around(x, y)
-		}
-	}
-	if x, y, ok := PointerTarget(a, j.shot); ok {
-		around(x, y)
-	}
-	out, err := r.Hands.Exec(j.ctx, a, j.shot)
+	out, err := r.Hands.Exec(j.ctx, a, shot)
 	if err != nil || before == nil {
 		return out, err
 	}
-	for start := time.Now(); time.Since(start) < scrollWait && j.ctx.Err() == nil; sleepCtx(j.ctx, 25*time.Millisecond) {
+	for start := time.Now(); time.Since(start) < scrollWait && j.ctx.Err() == nil; sleepCtx(j.ctx, waitPoll) {
 		r.Screen.Kick()
 		now := r.Screen.Latest()
 		if now != nil && now != before && now.Monitor == before.Monitor && screen.ChangedCells(before, now, ignore...) >= scrollCells {
@@ -69,5 +60,5 @@ func (r *streamRun) checkedScroll(j *streamJob, a Action) (string, error) {
 		}
 	}
 	j.timing.Targeting = "unmoved"
-	return "Scrolled, but nothing on screen moved. The page may already be at its end, or the pointer may be over an area that doesn't scroll. Try x,y over the main content or a key such as Page_Down.", nil
+	return stream.ResultScrollUnmoved + " The page may already be at its end, or the pointer may be over an area that doesn't scroll. Try x,y over the main content or a key such as Page_Down.", nil
 }

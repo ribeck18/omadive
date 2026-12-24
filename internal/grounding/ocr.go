@@ -26,14 +26,15 @@ type row struct {
 
 // One Tesseract process suffices for a simple dialog. On a dense inbox,
 // process independent batches in parallel and require all of them to finish.
-// A missing batch could conceal another match.
-func recognize(ctx context.Context, img *image.Gray, boxes []image.Rectangle) ([]row, error) {
+// A missing batch could conceal another match. share is how many boxes justify
+// another process.
+func recognize(ctx context.Context, img *image.Gray, boxes []image.Rectangle, share int) ([]row, error) {
 	if len(boxes) > 256 {
 		return nil, ErrNotFound
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	workers := min(4, runtime.GOMAXPROCS(0), (len(boxes)+31)/32)
+	workers := min(4, runtime.GOMAXPROCS(0), (len(boxes)+share-1)/share)
 	rows := make([]row, len(boxes))
 	errs := make([]error, workers)
 	var wg sync.WaitGroup

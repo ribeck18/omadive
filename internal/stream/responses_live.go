@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type liveResponses struct {
 	lastID     string
 	retry      time.Time
 	noSteering bool
+	lanes      *fastLanes // concurrent looks, nil unless this is a fast session
 }
 
 type responseConn struct {
@@ -36,6 +38,7 @@ type responseConn struct {
 type spareConn struct {
 	done chan struct{}
 	conn *responseConn // set before done closes, nil if the upgrade failed
+	err  error         // set before done closes
 }
 
 func (c *responseConn) alive() bool {
@@ -57,8 +60,53 @@ func (w *liveResponses) prepareSpare() {
 	w.spare = s
 	go func() {
 		defer close(s.done)
-		s.conn, _ = w.dial(w.ctx)
+		s.conn, s.err = w.dial(w.ctx)
 	}()
+}
+
+// Under mu. Returns an already-connected live spare without blocking on an
+// in-progress upgrade.
+func (w *liveResponses) takeReadySpare() *responseConn {
+	s := w.spare
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.done:
+	default:
+		return nil // still connecting, leave it for the next turn
+	}
+	w.spare = nil
+	if s.conn == nil {
+		if s.err != nil && w.ctx.Err() == nil {
+			w.retry = time.Now().Add(time.Minute)
+		}
+		return nil
+	}
+	if !s.conn.alive() {
+		s.conn.Close()
+		return nil
+	}
+	return s.conn
+}
+
+// Under mu. Uses a warm connection or ready spare without waiting on a
+// handshake. When none is ready, ensures a background reconnect is running
+// and returns immediately so fast command callers can use stateless HTTP SSE.
+func (w *liveResponses) connectReady() error {
+	if w.conn != nil {
+		if w.conn.alive() {
+			return nil
+		}
+		w.drop() // the server closes connections after an hour
+	}
+	if conn := w.takeReadySpare(); conn != nil {
+		w.conn = conn
+		w.prepareSpare()
+		return nil
+	}
+	w.prepareSpare()
+	return errors.New("Responses socket not ready")
 }
 
 // Under mu. Returns nil if there is no usable spare.
@@ -150,6 +198,9 @@ func (w *liveResponses) drop() {
 
 // close follows the last decision. The session context ends any upgrade.
 func (w *liveResponses) close() {
+	if w.lanes != nil {
+		w.lanes.close()
+	}
 	w.drop()
 	if s := w.spare; s != nil {
 		w.spare = nil
@@ -165,19 +216,23 @@ func (w *liveResponses) close() {
 type responseEvent struct {
 	Type     string
 	Response responseData
-	Error    struct{ Code string }
+	Error    struct{ Code, Type string }
 	Code     string // of an error event over HTTP
 	Steer    struct {
 		Previous string `json:"previous_response_id"`
 	}
-	OutputIndex int `json:"output_index"`
-	Item        json.RawMessage
-	Delta       string
+	OutputIndex  int    `json:"output_index"`
+	ContentIndex int    `json:"content_index"`
+	ItemID       string `json:"item_id"`
+	Item         json.RawMessage
+	Part         json.RawMessage
+	Delta        string
+	Text         string
 }
 
 // Rebuild from the local, bounded tool history periodically. A long
 // utterance must not accrete every desktop frame in the model context.
-const maxLiveChain = 6
+const maxLiveChain = 24
 
 type decision struct {
 	request       responseRequest
@@ -188,7 +243,7 @@ type decision struct {
 	focus, window string
 	jpeg          []byte
 	memory        uint64
-	applied       func(words string) // the server restarted with newer words
+	applied       func(words string, jpeg []byte) // the server restarted with newer input
 	prefill       bool
 	final         bool
 	sink          callSink // nil waits for the complete response
@@ -201,43 +256,115 @@ var steerSettle = 750 * time.Millisecond
 
 var errInvalidOutput = errors.New("invalid Responses output")
 
+var errProviderRejected = errors.New("OpenAI Responses rejected request")
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// isDefinitiveProviderError identifies quota, billing, credits and auth
+// rejections that will fail identically on HTTP fallback.
+func isDefinitiveProviderError(code, errType string) bool {
+	for _, s := range []string{strings.ToLower(strings.TrimSpace(code)), strings.ToLower(strings.TrimSpace(errType))} {
+		if s == "" {
+			continue
+		}
+		switch s {
+		case "credit_balance_exhausted",
+			"insufficient_quota",
+			"billing_hard_limit_reached",
+			"billing_not_active",
+			"account_deactivated",
+			"invalid_api_key",
+			"expired_api_key",
+			"incorrect_api_key",
+			"authentication_error",
+			"permission_error",
+			"access_denied",
+			"organization_restricted",
+			"account_restricted",
+			"model_not_found":
+			return true
+		}
+		if strings.Contains(s, "quota") ||
+			strings.Contains(s, "credit") ||
+			strings.Contains(s, "billing") ||
+			strings.Contains(s, "spend_limit") ||
+			strings.Contains(s, "auth") ||
+			strings.Contains(s, "api_key") ||
+			strings.Contains(s, "permission") {
+			return true
+		}
+	}
+	return false
+}
+
+func socketFailure(e responseEvent, key string) error {
+	code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
+	errType := firstNonEmpty(e.Response.Error.Type, e.Error.Type)
+	detail := firstNonEmpty(code, errType)
+	if isDefinitiveProviderError(code, errType) {
+		return fmt.Errorf("%w: %w", errProviderRejected, redactKey(errors.New(detail), key))
+	}
+	if detail != "" {
+		return redactKey(fmt.Errorf("Responses socket request failed %s", detail), key)
+	}
+	return errors.New("Responses socket request failed")
+}
+
 // HTTP is also used for typed-only sessions, private endpoints, and when
 // a proxy rejects the upgrade. Nothing is retried once the sink has received
 // part of a response, so a retry cannot repeat a desktop action.
 func (s *openAISession) infer(ctx context.Context, t *desktopTurn, revision uint64, d decision) (responseOutput, error) {
+	fast := commandParserOf(d.sink) != nil
+	s.mu.Lock()
+	w := s.live
+	s.mu.Unlock()
+	useLive := w != nil && (d.words != "" || fast)
 	var applied string
-	if w := s.live; w != nil && d.words != "" {
+	if useLive {
 		out, err := w.respond(ctx, d)
-		if err == nil || ctx.Err() != nil || len(out.begun) != 0 || errors.Is(err, errInvalidOutput) {
+		if err == nil || ctx.Err() != nil || len(out.begun) != 0 ||
+			errors.Is(err, errInvalidOutput) || errors.Is(err, errProviderRejected) {
 			return out, err
 		}
 		// If a socket died mid-steer the original request may already be
 		// obsolete. Recover from the same snapshot the dispatcher now sees.
-		s.mu.Lock()
-		if u := t.latest; revision != 0 && u.Revision == revision && s.turn == t && !t.committed {
-			sink := d.sink
-			d = s.decision(t, revision, u.Text, u.Focus, u.JPEG)
-			d.sink = sink
-			applied = u.Text
+		if !fast {
+			s.mu.Lock()
+			if u := t.latest; revision != 0 && u.Revision == revision && s.turn == t && !t.committed {
+				sink := d.sink
+				d = s.decision(t, revision, u.Text, u.Focus, u.JPEG)
+				d.sink = sink
+				t.saw = d.jpeg
+				applied = u.Text
+			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
 	}
+	client := s.requestClient()
 	var out responseOutput
 	var err error
 	if d.sink != nil {
-		out, err = s.client.stream(ctx, d.request, d.sink)
+		out, err = client.stream(ctx, d.request, d.sink)
 	} else {
-		out, err = s.client.do(ctx, d.request)
+		out, err = client.do(ctx, d.request)
 	}
 	out.applied = applied
 	out.timing.Transport = "http"
-	if s.live != nil && d.words != "" {
+	if useLive {
 		out.timing.Transport = "http-fallback"
 	}
 	return out, err
 }
 
 func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOutput, err error) {
+	fast := commandParserOf(d.sink) != nil
 	if w.ready != nil {
 		select {
 		case <-w.ready:
@@ -245,6 +372,9 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 			// The warmup goroutine may not yet hold the socket mutex.
 			return out, errors.New("Responses socket connecting")
 		}
+	}
+	if w.lanes != nil && !w.lanes.unsupported.Load() {
+		return w.respondLane(ctx, d)
 	}
 	if !w.mu.TryLock() {
 		// An upgrade can be slow or unsupported on a corporate proxy.
@@ -255,8 +385,17 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	if err := w.connect(ctx); err != nil {
-		return out, err
+	if w.lanes != nil {
+		w.leaveLanes()
+	}
+	if fast {
+		if err := w.connectReady(); err != nil {
+			return out, err
+		}
+	} else {
+		if err := w.connect(ctx); err != nil {
+			return out, err
+		}
 	}
 	defer func() {
 		if err != nil {
@@ -275,17 +414,26 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 		Generate *bool  `json:"generate,omitempty"`
 		responseRequest
 	}{Type: "response.create", responseRequest: d.request}
+	if fast {
+		// Plaintext command sessions never send JSON function declarations.
+		create.Tools, create.ToolChoice = nil, ""
+	}
 	if d.prefill {
 		create.Generate = new(bool)
 	}
 	depth := 1
-	if p := d.parent; p.id != "" && p.id == w.lastID && p.depth < maxLiveChain {
+	if p := d.parent; p.id != "" && p.id == w.lastID && p.depth < maxLiveChain && (len(p.results) > 0 || len(d.delta) > 0) {
 		create.Previous = p.id
-		create.Input = append(p.results, d.delta...)
+		create.Input = append(slices.Clone(p.results), d.delta...)
 		depth += p.depth
 	}
 	calls := newCallReader(d.sink)
-	defer func() { calls.report(&out) }()
+	defer func() {
+		if err != nil {
+			calls.abort(err)
+		}
+		calls.report(&out)
+	}()
 	if err := send(create); err != nil {
 		return out, err
 	}
@@ -347,9 +495,17 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 			if err := json.Unmarshal(raw, &e); err != nil {
 				return out, err
 			}
+			if fast && e.Response.ID != "" {
+				if id != "" && id != e.Response.ID {
+					return responseOutput{}, fmt.Errorf("%w: unexpected response ID", errInvalidOutput)
+				}
+				id = e.Response.ID
+			}
 			switch e.Type {
 			case "response.created":
-				id = e.Response.ID
+				if !fast {
+					id = e.Response.ID
+				}
 				if latest.Text != "" && submittedTo == "" && !w.noSteering {
 					timer = time.After(interval)
 				}
@@ -373,9 +529,12 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 					}
 					accepted, sent, steered, d.updates = false, false, false, nil
 					calls.hold = time.Time{}
+					if err := calls.flushHeld(); err != nil {
+						return responseOutput{}, err
+					}
 				}
 			case "response.incomplete":
-				if e.Response.Incomplete.Reason != "steered" || !sent || len(calls.begun) != 0 {
+				if e.Response.Incomplete.Reason != "steered" || !sent || calls.hasBegun() {
 					return responseOutput{}, fmt.Errorf("%w: incomplete response", errInvalidOutput)
 				}
 				// The server supplies a continuation, without another create.
@@ -384,7 +543,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				id, accepted, sent, d.updates = "", false, false, nil
 				depth++
 				if d.applied != nil {
-					d.applied(submitted.Text)
+					d.applied(submitted.Text, submitted.JPEG)
 				}
 			case "response.completed":
 				if e.Response.ID == "" || id != "" && id != e.Response.ID {
@@ -410,7 +569,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				}
 				finished = true
 			case "response.failed", "error":
-				return out, errors.New("Responses socket request failed")
+				return out, socketFailure(e, w.key)
 			default:
 				if err := calls.event(e); err != nil {
 					return responseOutput{}, err
@@ -429,7 +588,7 @@ func (w *liveResponses) respond(ctx context.Context, d decision) (out responseOu
 				id, finished, accepted, sent, d.updates = "", false, false, false, nil
 				depth++
 				if d.applied != nil {
-					d.applied(submitted.Text)
+					d.applied(submitted.Text, submitted.JPEG)
 				}
 			}
 		}

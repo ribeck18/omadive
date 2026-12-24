@@ -6,57 +6,38 @@ continues. Only one worker can send keyboard or pointer input.
 
 ## What the model receives
 
-The diagram shows application events. The API exposes messages, images,
-tool calls and results. It does not expose the model's private token sequence.
+Terra sees text and selected still images. The two transcription sockets
+and local capture run independently. The following example shows one
+possible sequence of application events.
 
 ```text
-Time flows down
-
-Microphone           Live captions       Terra                   Desktop
-  │                     │                 │                        │
-  ├─ speech detected ───┼────────────────►│ prepare tools          │
-  ├─ more audio ───────►│ “Open a…”       │                        │
-  ├─ more audio ───────►│ “Open a note” ─►│ words + screen A       │
-  │                     │                 │ decide                 │
-  ├─ more audio ───────►│ “…and call it” ►│ update in flight       │
-  │                     │                 ├─ complete tool call ──►│ open note
-  ├─ more audio ───────►│ “…Copper Sky” ─►│ prepare next step      │ working
-  │                     │                 │◄──── result + screen B ┤
-  │                     │                 │ check current context  │
-  ├─ more audio ───────►│ “…then add…” ──►│ decide from new view   │
-  │                     │                 ├─ complete tool call ──►│ type title
-  │                     │                 │◄──── result + screen C ┤
-  └─ final transcript ──┴────────────────►│ reconcile and finish   │
-                                          └─ reply or done ───────►│
+Speech                   Omadive                       Desktop
+“Open GitHub”            local open                    browser launches
+“…and go to”             look at loading page
+“…my pull requests”      look at loaded page
+                         first look returns wait
+                         second look returns click     compare point, click
+speech boundary          finish from live words
+matching final text      keep the current decision
+                         done                          release the task
 ```
 
-The two audio connections and screen capture run independently. One
-transcriber detects the start and end of speech and produces final text.
-The other supplies partial words. A typed instruction can replace the task.
-Terra receives text and selected JPEGs, including changed images during
-inference. It returns tool calls or text. Long text is typed while Terra is
-still writing it. OpenAI replies appear
-on screen. This path does not play synthesized speech.
+A new caption or screen can start a competing decision before the older
+one finishes. The first command wins and queued output from other
+decisions is discarded. A bare `wait` leaves the task active. A single
+response can run several complete lines, for example a click followed
+by typing and Return. Long text starts flowing before the line ends.
 
-1. **While deciding**, Omadive can send a newer caption or image over the
-   same connection. [Steering](https://developers.openai.com/api/docs/guides/steering)
-   can continue the response automatically. When Terra has requested a
-   desktop action, the server can hold the update until the result arrives.
-2. **While acting**, new words and frames still arrive. A slower action
-   can overlap a separate provisional decision. The proposed step has no
-   authority to act until the previous batch succeeds. Typing and keypresses
-   always require a decision with the actual results.
-3. **After acting**, the next input usually contains the tool result, just
-   the additional words, and a new image if the screen changed. A first
-   action can also wait for a loading page and resume when it appears.
-   A failed lookup can trigger a fresh look. Added words and pauses never
-   cancel anything. “Scratch that” or a rewritten target can cancel pending work. Completed input cannot be undone automatically.
-4. **At speech end**, the final words and the last action result can arrive
-   in either order. Omadive waits for both and asks Terra to finish the
-   remaining work. If the user goes on after a pause, the new words join the
-   same request and nothing in progress stops. A typed request replaces it.
+The final transcript can confirm the current work or invalidate a
+conflicting decision. Words added during input become part of the same
+request. A correction can stop pending work but cannot retract input
+that already reached the desktop. Physical pointer activity suspends
+work until a fresh image is available after two seconds of stillness.
+See the [fast-loop checks](FAST-LOOP.md) for hands-on tests.
 
-## Measured example
+## Earlier measurements with the function-call driver
+
+These measurements predate the fast loop and describe the earlier driver.
 
 Three short trials used the same [AI-generated recording](../tools/waylandbench/testdata/browser.opus)
 and live OpenAI transcription and Terra inference. The clock includes

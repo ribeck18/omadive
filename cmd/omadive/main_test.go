@@ -70,7 +70,7 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Error("unbounded handshake")
 				}
-				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || sc.VoiceReply || len(sc.Tools) == 0 || sc.SystemPrompt == "" {
+				if provider != name || sc.APIKey != "new-key" || sc.Model != cfg.ProviderModel() || sc.VoiceReply || sc.OpenAIFastMode || sc.ParseCommand != nil || len(sc.Tools) != 0 || sc.SystemPrompt != "" || sc.Memory != nil || sc.LiveTranscription {
 					t.Error("unexpected direct session parameters")
 				}
 				return nil
@@ -91,6 +91,22 @@ func TestSetupDirectNeedsOnlySelectedProvider(t *testing.T) {
 				t.Fatal("direct listening required local models")
 			}
 		})
+	}
+}
+
+func TestSetupValidatesConfiguredOpenAITier(t *testing.T) {
+	isolateCLI(t)
+	for _, fast := range []bool{false, true} {
+		cfg := config.Default()
+		cfg.Provider, cfg.OpenAIFastMode, cfg.OpenAIModel = "openai", fast, "gpt-custom"
+		var got stream.SessionConfig
+		err := checkKey(cfg, "k", func(_ context.Context, provider string, sc stream.SessionConfig) error {
+			got = sc
+			return nil
+		})
+		if err != nil || got.OpenAIFastMode != fast || got.Model != "gpt-custom" || got.APIKey != "k" {
+			t.Fatalf("fast=%v: err=%v config=%+v", fast, err, got)
+		}
 	}
 }
 
@@ -286,4 +302,88 @@ func TestLogIsPrivateEvenIfItAlreadyExists(t *testing.T) {
 	if b, _ := os.ReadFile(path); string(b) != "before\nafter\n" {
 		t.Fatalf("log was replaced: %q", b)
 	}
+}
+
+func TestReportPointerAccess(t *testing.T) {
+	t.Run("openrouter skipped when stop_on_mouse_move is false", func(t *testing.T) {
+		var buf bytes.Buffer
+		called := false
+		cfg := config.Config{Provider: "openrouter", StopOnMouseMove: false}
+		reportPointerAccess(&buf, cfg, func() ([]string, []string) {
+			called = true
+			return nil, []string{"Mouse"}
+		})
+		if called || buf.Len() != 0 {
+			t.Fatalf("openrouter stop_on_mouse_move=false checked pointers: called=%t out=%q", called, buf.String())
+		}
+	})
+
+	t.Run("openrouter checks when stop_on_mouse_move is true", func(t *testing.T) {
+		cfg := config.Config{Provider: "openrouter", StopOnMouseMove: true}
+		for _, tc := range []struct {
+			name     string
+			readable []string
+			unavail  []string
+			want     []string
+		}{
+			{"unreadable", nil, []string{"Logitech Mouse"}, []string{"Logitech Mouse", "may stop by mistake", "udevadm trigger"}},
+			{"readable", []string{"Touchpad"}, nil, []string{"✓ mouse access (Touchpad)"}},
+			{"none", nil, nil, []string{"no mouse or touchpad found", "detected by its position only"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var buf bytes.Buffer
+				reportPointerAccess(&buf, cfg, func() ([]string, []string) {
+					return tc.readable, tc.unavail
+				})
+				out := buf.String()
+				for _, w := range tc.want {
+					if !strings.Contains(out, w) {
+						t.Errorf("missing %q in %q", w, out)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("openai always checks physical pointers even with stop_on_mouse_move false", func(t *testing.T) {
+		cfg := config.Config{Provider: "openai", StopOnMouseMove: false}
+		for _, tc := range []struct {
+			name     string
+			readable []string
+			unavail  []string
+			want     []string
+		}{
+			{
+				"unreadable",
+				[]string{"Touchpad"},
+				[]string{"USB Mouse"},
+				[]string{"USB Mouse", "cursor-position fallback", "stationary clicks", "scrolls", "holds", "udevadm trigger"},
+			},
+			{
+				"readable",
+				[]string{"Touchpad", "USB Mouse"},
+				nil,
+				[]string{"✓ mouse access (Touchpad, USB Mouse)"},
+			},
+			{
+				"none",
+				nil,
+				nil,
+				[]string{"no mouse or touchpad found", "cursor-position fallback", "stationary clicks", "scrolls", "holds"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var buf bytes.Buffer
+				reportPointerAccess(&buf, cfg, func() ([]string, []string) {
+					return tc.readable, tc.unavail
+				})
+				out := buf.String()
+				for _, w := range tc.want {
+					if !strings.Contains(out, w) {
+						t.Errorf("missing %q in %q", w, out)
+					}
+				}
+			})
+		}
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -23,12 +24,28 @@ const header = `# Omadive settings.
 # Other commented settings follow Omadive's defaults as they improve.
 #
 # Apply changes with:  omadive quit && omadive start
-# (desktop preferences, window workspace, pill and cursor settings also apply with: omadive config-reload)
+# (desktop preferences, window workspace, pill, cursor, pointer_speed and openai_fast_mode settings also apply with: omadive config-reload)
 `
 
 // legacyHeader starts files written by Omadive 0.1.0's setup, which pinned every
 // default. Those files are regenerated once as a template.
 const legacyHeader = "# Omadive configuration. See `omadive help config`."
+
+// generatedHeader starts every template Omadive has written.
+// oldHeader starts the ones from before direct streaming, whose comments
+// describe settings and defaults that have since changed.
+const (
+	generatedHeader = "# Omadive settings.\n"
+	oldHeader       = generatedHeader + "#\n# Every setting is listed with its default value"
+)
+
+// retired lists settings that earlier versions wrote and nothing reads now.
+// When you remove a setting, add its key here so Sync clears it out.
+var retired = []string{
+	"wake_word", "wake_enabled", "gate_model", "gate_threshold",
+	"bind_push_to_talk", "follow_up_seconds", "voice_reply",
+	"gemini_api_key", "gemini_model", "pill_color",
+}
 
 type setting struct {
 	key     string
@@ -43,11 +60,11 @@ var settings = []setting{
 	{"max_steps", "Agent", "Maximum actions per direct request or turns per OpenRouter request. 0 allows unlimited steps."},
 	{"openai_api_key", "Direct streaming", "Prefer OPENAI_API_KEY or the keyring via omadive setup."},
 	{"openai_model", "Direct streaming", "OpenAI Responses model for desktop actions. Audio goes to transcription only."},
-	{"openai_fast_mode", "Direct streaming", "Set true to request OpenAI Fast processing for desktop decisions at higher rates.\nFalse keeps the OpenAI project's default tier."},
+	{"openai_fast_mode", "Direct streaming", "Paid tier only: set true to request OpenAI Fast processing for desktop decisions (off by default).\nReloadable with omadive config-reload. False keeps the OpenAI project's default tier."},
 	{"always_live", "Direct streaming", "Start listening at startup. OpenAI receives microphone audio while listening and the latest frame with decisions.\nSet false to start paused. Use omadive stop to pause and omadive live on to resume."},
-	{"stream_fps_max", "Direct streaming", "Maximum JPEG frames per second when the desktop changes (0.001 to 30)."},
+	{"stream_fps_max", "Direct streaming", "Maximum local JPEG capture rate when the desktop changes (0.001 to 30; default 30 fps).\nFrames stay local until needed; inference samples screen changes about every 300 ms."},
 	{"stream_fps_idle", "Direct streaming", "Heartbeat frames per second on a static desktop (0.001 to stream_fps_max). 0 disables heartbeats."},
-	{"fast_cursor", "Direct streaming", "Move the real pointer in one step while the companion glides to it. Named clicks wait for it to arrive."},
+	{"fast_cursor", "Direct streaming", "Move the real pointer in one step while the companion glides to it."},
 	{"desktop_context", "Direct streaming", "Optional preferences sent to the model, such as your usual webmail service or editor. Omit credentials."},
 
 	{"api_key", "OpenRouter", "OpenRouter API key. Prefer `omadive setup` (keyring) or OPENROUTER_API_KEY."},
@@ -88,7 +105,8 @@ still used as fallbacks. [] = each model sticks to the first provider that serve
 	{"bind_command_bar", "Keybinds", "Open the typed command bar."},
 	{"command_bar_command", "Keybinds", "What the command-bar bind runs."},
 
-	{"stop_on_mouse_move", "Drive mode", "Interrupt desktop actions when you move, click or scroll your mouse or touchpad."},
+	{"stop_on_mouse_move", "Drive mode", "Optional stop for legacy OpenRouter tasks when you move, click or scroll your mouse or touchpad.\nOpenAI pauses automatically on mouse motion, clicks or scrolls and resumes with a fresh view after 2 seconds of stillness."},
+	{"pointer_speed", "Drive mode", `Pointer glide speed preset: "instant" | "fast" | "normal" | "slow". Affects the drawn pointer and real pointer glides.`},
 	{"cursor_glide_ms", "Drive mode", "How long the pointer glides on long moves, in ms. 0 = jump instantly (fastest)."},
 	{"hide_cursor", "Drive mode", "Hide the real cursor while Omadive drives; the companion's pointer stands in for it."},
 
@@ -122,9 +140,9 @@ func line(key string, value any) string {
 	return strings.TrimSpace(b.String())
 }
 
-// render writes settings with the chosen provider and non-default values active.
-// When appending to older files, all additions are comments.
-func render(sb *strings.Builder, list []setting, c Config, appendOnly bool) {
+// render writes settings with the chosen provider, non-default values and
+// pinned keys active. When appending to older files, all additions are comments.
+func render(sb *strings.Builder, list []setting, c Config, pinned map[string]bool, appendOnly bool) {
 	def, cur := fieldValues(Default()), fieldValues(c)
 	section := ""
 	for _, s := range list {
@@ -139,7 +157,7 @@ func render(sb *strings.Builder, list []setting, c Config, appendOnly bool) {
 		}
 		if s.key == "provider" && appendOnly {
 			sb.WriteString(`# provider = "openrouter"` + "\n")
-		} else if s.key == "provider" || !reflect.DeepEqual(cur[s.key], def[s.key]) {
+		} else if s.key == "provider" || pinned[s.key] || !reflect.DeepEqual(cur[s.key], def[s.key]) {
 			sb.WriteString(line(s.key, cur[s.key]) + "\n")
 		} else if s.key == "api_key" {
 			sb.WriteString(`# api_key = "sk-or-..."` + "\n")
@@ -150,11 +168,51 @@ func render(sb *strings.Builder, list []setting, c Config, appendOnly bool) {
 }
 
 // Template is a complete config file for c.
-func Template(c Config) string {
+func Template(c Config) string { return template(c, nil) }
+
+func template(c Config, pinned map[string]bool) string {
 	var sb strings.Builder
 	sb.WriteString(header)
-	render(&sb, settings, c, false)
+	render(&sb, settings, c, pinned, false)
 	return sb.String()
+}
+
+// refresh rebuilds an outdated generated file from the current template,
+// keeping every active setting. It reports false for files that are current,
+// hand-written, or hold settings Omadive doesn't know.
+func refresh(text string, c Config) (string, bool) {
+	if !strings.HasPrefix(text, generatedHeader) {
+		return "", false
+	}
+	outdated := strings.HasPrefix(text, oldHeader)
+	for _, m := range keyLine.FindAllStringSubmatch(text, -1) {
+		outdated = outdated || slices.Contains(retired, m[1])
+	}
+	if !outdated {
+		return "", false
+	}
+	raw := Default()
+	md, err := toml.Decode(text, &raw)
+	if err != nil {
+		return "", false
+	}
+	for _, k := range md.Undecoded() {
+		if !slices.Contains(retired, k.String()) {
+			return "", false
+		}
+	}
+	// A setting the user left active stays active even at its default value,
+	// unless decode replaced the value (an old OpenAI model).
+	was, now := fieldValues(raw), fieldValues(c)
+	pinned := map[string]bool{}
+	for _, s := range settings {
+		pinned[s.key] = md.IsDefined(s.key) && reflect.DeepEqual(was[s.key], now[s.key])
+	}
+	fresh := template(c, pinned)
+	if check, err := decode(fresh); err != nil || !reflect.DeepEqual(check, c) {
+		return "", false
+	}
+	return fresh, true
 }
 
 // Update is for setup and CLI changes to scalar settings. Preserve existing
@@ -245,9 +303,11 @@ func missing(text string) []setting {
 //   - no file: write the template;
 //   - a file generated by Omadive 0.1.0: rewrite it as a template, keeping every
 //     value that differs from the defaults (the old file is kept as .bak);
+//   - an outdated template: rebuild it without retired settings or stale
+//     comments, keeping every active setting (the old file is kept as .bak);
 //   - otherwise: append settings the file doesn't mention, commented out.
 //
-// The user's own lines are never edited.
+// Lines in hand-written files are never edited.
 func Sync() (string, error) {
 	p := Path()
 	b, err := os.ReadFile(p)
@@ -263,13 +323,27 @@ func Sync() (string, error) {
 		return "", fmt.Errorf("%s: %w", p, err)
 	}
 	if strings.HasPrefix(text, legacyHeader) {
-		if err := writeAtomic(p+".bak", b); err != nil {
+		bak, err := backup(p, b)
+		if err != nil {
 			return "", err
 		}
 		if err := Save(c); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("rewrote %s as a documented template (your values kept; old file saved as %s.bak)", p, filepath.Base(p)), nil
+		return fmt.Sprintf("rewrote %s as a documented template (your values kept; old file saved as %s)", p, filepath.Base(bak)), nil
+	}
+	// A file that still names Gemini waits until another provider is chosen.
+	if err == nil {
+		if fresh, ok := refresh(text, c); ok {
+			bak, err := backup(p, b)
+			if err != nil {
+				return "", err
+			}
+			if err := writeAtomic(p, []byte(fresh)); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("cleaned up %s (your settings kept, retired ones removed; old file saved as %s)", p, filepath.Base(bak)), nil
+		}
 	}
 	add := missing(text)
 	if len(add) == 0 {
@@ -281,7 +355,7 @@ func Sync() (string, error) {
 		sb.WriteString("\n")
 	}
 	sb.WriteString("\n# ==== Added by an Omadive update (defaults shown, commented out) ====\n")
-	render(&sb, add, Default(), true)
+	render(&sb, add, Default(), nil, true)
 	if err := writeAtomic(p, []byte(sb.String())); err != nil {
 		return "", err
 	}
@@ -290,6 +364,19 @@ func Sync() (string, error) {
 		keys[i] = s.key
 	}
 	return fmt.Sprintf("added new settings to %s: %s", p, strings.Join(keys, ", ")), nil
+}
+
+// backup saves b beside p under the first free name: .bak, .bak.1, ...
+func backup(p string, b []byte) (string, error) {
+	bak := p + ".bak"
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(bak); errors.Is(err, os.ErrNotExist) {
+			return bak, writeAtomic(bak, b)
+		} else if err != nil {
+			return "", err
+		}
+		bak = fmt.Sprintf("%s.bak.%d", p, i)
+	}
 }
 
 func writeAtomic(p string, b []byte) error {

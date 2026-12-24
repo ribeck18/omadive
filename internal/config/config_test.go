@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,7 +53,7 @@ func TestTemplateDefaults(t *testing.T) {
 	if m := missing(text); len(m) != 0 {
 		t.Fatalf("template omits %v", m)
 	}
-	for _, want := range []string{"# always_on = true", "# always_live = true", "# max_steps = 0", "# stop_on_mouse_move = false", `# character = "pill"`, `# palette = "aurora"`, "# cursor_glide_ms = 110"} {
+	for _, want := range []string{"# always_on = true", "# always_live = true", "# max_steps = 0", "# stop_on_mouse_move = false", `# pointer_speed = "normal"`, `# character = "pill"`, `# palette = "aurora"`, "# cursor_glide_ms = 110", "# stream_fps_max = 30"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("template lacks %q", want)
 		}
@@ -214,5 +215,107 @@ func TestOldPillColorIgnored(t *testing.T) {
 	}
 	if c.PaletteName() != "aurora" || c.CharacterName() != "pill" {
 		t.Fatalf("got %q %q", c.CharacterName(), c.PaletteName())
+	}
+}
+
+// oldTemplate is what a file generated before direct streaming looks like
+// after a later update appended to it.
+const oldTemplate = `# Omadive settings.
+#
+# Every setting is listed with its default value, commented out. To change
+# one, remove the leading "# " and edit the value.
+
+# ---- Voice ----
+# Wake word.
+wake_word = "jane"
+# gate_threshold = 0.6
+always_on = true
+palette = "moss"
+# Moving your mouse stops Omadive immediately.
+# stop_on_mouse_move = true
+
+# ==== Added by an Omadive update (defaults shown, commented out) ====
+provider = "openai"
+# gemini_api_key = ""
+openai_model = "gpt-realtime"
+`
+
+func TestSyncCleansOutdatedTemplate(t *testing.T) {
+	current := Template(Default())
+	for name, old := range map[string]string{
+		"old header":      oldTemplate,
+		"retired setting": current + "\nvoice_reply = true\npalette = \"moss\"\nalways_on = true\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := useDir(t)
+			os.MkdirAll(filepath.Dir(p), 0o700)
+			os.WriteFile(p, []byte(old), 0o600)
+			os.WriteFile(p+".bak", []byte("earlier backup"), 0o600)
+			before, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, err := Sync()
+			if err != nil || !strings.Contains(msg, "cleaned up") || !strings.Contains(msg, "config.toml.bak.1") {
+				t.Fatalf("Sync: %q, %v", msg, err)
+			}
+			if after, err := Load(); err != nil || !reflect.DeepEqual(after, before) {
+				t.Fatalf("settings changed:\n got %+v\nwant %+v (%v)", after, before, err)
+			}
+			b, _ := os.ReadFile(p)
+			text := string(b)
+			for _, key := range retired {
+				if strings.Contains(text, key) {
+					t.Errorf("kept retired setting %s", key)
+				}
+			}
+			// always_on was set explicitly, so it stays active at its default.
+			for _, want := range []string{header, "\nalways_on = true\n", "\npalette = \"moss\"\n", "\n# stop_on_mouse_move = false\n", "\n# openai_model = \"gpt-6.1-terra\"\n"} {
+				if !strings.Contains(text, want) {
+					t.Errorf("file lacks %q", want)
+				}
+			}
+			if strings.Contains(text, "Added by an Omadive update") {
+				t.Error("kept the appended section")
+			}
+			if b, _ := os.ReadFile(p + ".bak"); string(b) != "earlier backup" {
+				t.Error("overwrote an earlier backup")
+			}
+			if b, _ := os.ReadFile(p + ".bak.1"); string(b) != old {
+				t.Error("backup missing or wrong")
+			}
+			if msg, _ := Sync(); msg != "" {
+				t.Errorf("second Sync changed something: %q", msg)
+			}
+		})
+	}
+}
+
+func TestSyncLeavesOtherFilesAlone(t *testing.T) {
+	for name, text := range map[string]string{
+		"hand-written":    "# my settings\nwake_word = \"jane\"\n",
+		"unknown setting": oldTemplate + "my_key = 1\n",
+		"custom table":    oldTemplate + "[mine]\nwake_word = \"jane\"\n",
+		"gemini":          strings.Replace(oldTemplate, `"openai"`, `"gemini"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := useDir(t)
+			os.MkdirAll(filepath.Dir(p), 0o700)
+			os.WriteFile(p, []byte(text), 0o600)
+			if msg, err := Sync(); err != nil || strings.Contains(msg, "cleaned up") {
+				t.Fatalf("Sync: %q, %v", msg, err)
+			}
+			if b, _ := os.ReadFile(p); !strings.HasPrefix(string(b), text) {
+				t.Error("existing lines were changed")
+			}
+		})
+	}
+}
+
+func TestRetiredSettingsAreGone(t *testing.T) {
+	for key := range fieldValues(Default()) {
+		if slices.Contains(retired, key) {
+			t.Errorf("%s is still a setting but is listed as retired", key)
+		}
 	}
 }

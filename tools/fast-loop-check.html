@@ -1,0 +1,1614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';">
+  <title>Fast-Loop Check</title>
+  <style>
+    :root {
+      --bg: #f3f5f8;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #d4dce6;
+      --border-strong: #9fb0c4;
+      --text: #111827;
+      --text-muted: #4b5563;
+      --accent: #1d4ed8;
+      --accent-hover: #1e40af;
+      --accent-soft: #eff6ff;
+      --success: #15803d;
+      --success-hover: #166534;
+      --success-soft: #f0fdf4;
+      --success-border: #86efac;
+      --danger: #b91c1c;
+      --danger-hover: #991b1b;
+      --danger-soft: #fef2f2;
+      --danger-border: #fca5a5;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --warn-border: #fcd34d;
+      --focus: #2563eb;
+      --radius: 10px;
+      --radius-sm: 7px;
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input {
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.2;
+    }
+
+    :focus-visible {
+      outline: 2.5px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .app {
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 10px 14px 12px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Top bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 8px 14px;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .topbar h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .pill.state-loading {
+      background: var(--warn-soft);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+
+    .pill.state-ready {
+      background: var(--success-soft);
+      border-color: var(--success-border);
+      color: var(--success);
+    }
+
+    .pill.state-recorded {
+      background: var(--accent-soft);
+      border-color: #93c5fd;
+      color: var(--accent);
+    }
+
+    /* Main two-column workspace sized for 1280x720 without scrolling */
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.28fr) minmax(0, 1fr);
+      gap: 12px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 0;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .card-trial {
+      flex: 1;
+    }
+
+    .card-hold {
+      flex: 1;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .card-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card h2 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 32px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--surface-alt);
+      border-color: #6b7280;
+    }
+
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-danger {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: #fee2e2;
+      border-color: var(--danger);
+    }
+
+    .btn-subtle {
+      min-height: 28px;
+      padding: 4px 10px;
+      font-size: 12px;
+      border-color: var(--border);
+      color: var(--text-muted);
+    }
+
+    /* Metrics row */
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .metric {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 6px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .metric-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .metric-val {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .metric-val.warn-num {
+      color: var(--warn);
+    }
+
+    /* Timing Trial Arena */
+    .arena {
+      position: relative;
+      flex: 1;
+      min-height: 360px;
+      background: var(--surface-alt);
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-rows: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      user-select: none;
+    }
+
+    .arena[data-state="loading"] {
+      border-color: var(--warn-border);
+      background: #fffdf5;
+    }
+
+    .arena[data-state="ready"] {
+      border-color: var(--success-border);
+      background: #f7fef9;
+    }
+
+    .slot {
+      position: relative;
+      border: 1px dashed #cfd8e3;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+      min-height: 110px;
+    }
+
+    .slot-tag {
+      position: absolute;
+      top: 6px;
+      left: 8px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #94a3b8;
+      pointer-events: none;
+    }
+
+    .ready-btn {
+      min-width: 116px;
+      min-height: 46px;
+      padding: 10px 22px;
+      border-radius: 8px;
+      border: 2px solid #14532d;
+      background: var(--success);
+      color: #ffffff;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      box-shadow: 0 2px 6px rgba(21, 128, 61, 0.22);
+    }
+
+    .ready-btn:hover {
+      background: var(--success-hover);
+    }
+
+    .ready-btn.recorded {
+      background: #e2e8f0;
+      border-color: #64748b;
+      color: #334155;
+      box-shadow: none;
+    }
+
+    .arena-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      pointer-events: none;
+      padding: 16px;
+      text-align: center;
+      background: rgba(248, 250, 252, 0.78);
+      border-radius: calc(var(--radius) - 2px);
+    }
+
+    #arena-loading-overlay {
+      background: rgba(255, 253, 245, 0.78);
+    }
+
+    .arena-overlay[hidden] {
+      display: none;
+    }
+
+    .idle-hint {
+      background: rgba(255, 255, 255, 0.92);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 14px;
+      color: var(--text-muted);
+      font-size: 13px;
+      max-width: 380px;
+    }
+
+    .loader-box {
+      background: #ffffff;
+      border: 1.5px solid var(--warn-border);
+      border-radius: var(--radius);
+      padding: 14px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      min-width: 220px;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+    }
+
+    .loader-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      color: var(--warn);
+      font-size: 14px;
+    }
+
+    .spinner {
+      width: 18px;
+      height: 18px;
+      border: 2.5px solid #fde68a;
+      border-top-color: var(--warn);
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+    }
+
+    .progress-track {
+      width: 180px;
+      height: 7px;
+      background: #fef3c7;
+      border-radius: 999px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .progress-bar {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 45%;
+      background: var(--warn);
+      border-radius: 999px;
+      animation: slide-bar 0.85s ease-in-out infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    @keyframes slide-bar {
+      0% { left: -45%; }
+      50% { left: 100%; }
+      100% { left: -45%; }
+    }
+
+    .trial-footer {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .status-line {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      min-height: 30px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .status-line strong {
+      color: var(--text);
+    }
+
+    .history-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      min-height: 26px;
+    }
+
+    .history-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      border: 1px solid #bfdbfe;
+      color: #1e3a8a;
+      white-space: nowrap;
+    }
+
+    .history-empty {
+      font-size: 12px;
+      color: #6b7280;
+    }
+
+    /* Inert Form */
+    .form-note {
+      margin: -4px 0 0;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .form-body {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .field-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .field-label {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .text-input {
+      flex: 1;
+      min-width: 120px;
+      height: 32px;
+      padding: 5px 9px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: #ffffff;
+      color: var(--text);
+    }
+
+    .text-input:focus {
+      border-color: var(--focus);
+    }
+
+    .icon-btn {
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .icon-btn:hover {
+      background: var(--surface-alt);
+      border-color: #6b7280;
+    }
+
+    .icon-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .action-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .counter-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .counter-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 5px 6px;
+      text-align: center;
+    }
+
+    .counter-box .c-name {
+      display: block;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .counter-box .c-val {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    /* Hold Practice Area */
+    .hold-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      flex: 1;
+    }
+
+    .hold-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .hold-pad {
+      flex: 1;
+      min-height: 118px;
+      border: 1.5px solid var(--border-strong);
+      border-radius: var(--radius);
+      background: var(--surface-alt);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-align: center;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .hold-pad:hover {
+      border-color: #64748b;
+    }
+
+    .hold-pad.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+
+    .hold-pad-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .hold-pad-desc {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      max-width: 210px;
+    }
+
+    .hold-state {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 5px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      color: var(--text);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .hold-pad.active .hold-state {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .hold-stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 5px;
+    }
+
+    .hold-stat {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 6px;
+      text-align: center;
+    }
+
+    .hold-stat span {
+      display: block;
+    }
+
+    .hold-stat .hs-k {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .hold-stat .hs-v {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .hold-status {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      min-height: 18px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    @media (max-width: 980px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      .arena {
+        min-height: 280px;
+      }
+      .metrics {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 580px) {
+      .hold-grid {
+        grid-template-columns: 1fr;
+      }
+      .counter-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      .field-row {
+        flex-wrap: wrap;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1>Fast-Loop Check</h1>
+        <span class="pill">Offline · No network · No storage</span>
+      </div>
+      <button type="button" id="btn-reset-all" class="btn btn-subtle">Reset all</button>
+    </header>
+
+    <main class="grid">
+      <!-- Left: Timing Trial -->
+      <section class="card card-trial" aria-labelledby="trial-heading">
+        <div class="card-head">
+          <div class="card-title-group">
+            <h2 id="trial-heading">Timing Trial</h2>
+            <span id="trial-phase-pill" class="pill">Idle</span>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btn-arm" class="btn btn-primary">Arm round</button>
+            <button type="button" id="btn-trial-reset" class="btn btn-subtle">Reset trial</button>
+          </div>
+        </div>
+
+        <div class="metrics" aria-label="Timing trial metrics">
+          <div class="metric">
+            <span class="metric-label">Rounds</span>
+            <span id="m-rounds" class="metric-val">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Last</span>
+            <span id="m-last" class="metric-val">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Median</span>
+            <span id="m-median" class="metric-val">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">p95</span>
+            <span id="m-p95" class="metric-val">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Early</span>
+            <span id="m-early" class="metric-val">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Miss</span>
+            <span id="m-miss" class="metric-val">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Duplicate</span>
+            <span id="m-dup" class="metric-val">0</span>
+          </div>
+        </div>
+
+        <div id="trial-arena" class="arena" data-state="idle" aria-label="Timing target area">
+          <div class="slot" data-slot="0"><span class="slot-tag">Top-Left</span></div>
+          <div class="slot" data-slot="1"><span class="slot-tag">Top-Center</span></div>
+          <div class="slot" data-slot="2"><span class="slot-tag">Top-Right</span></div>
+          <div class="slot" data-slot="3"><span class="slot-tag">Bottom-Left</span></div>
+          <div class="slot" data-slot="4"><span class="slot-tag">Bottom-Center</span></div>
+          <div class="slot" data-slot="5"><span class="slot-tag">Bottom-Right</span></div>
+
+          <div id="arena-idle-overlay" class="arena-overlay">
+            <div class="idle-hint">
+              Start a timed round with the button above. A green target button appears in one of six slots after a short variable delay.
+            </div>
+          </div>
+
+          <div id="arena-loading-overlay" class="arena-overlay" hidden>
+            <div class="loader-box" role="status" aria-live="polite">
+              <div class="loader-row">
+                <span class="spinner" aria-hidden="true"></span>
+                <span>Loading target…</span>
+              </div>
+              <div class="progress-track" aria-hidden="true">
+                <div class="progress-bar"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="trial-footer">
+          <div id="trial-status" class="status-line" role="status" aria-live="polite">
+            <span>Trusted clicks only. Latency measures from first rendered frame to click.</span>
+            <span id="m-untrusted" hidden></span>
+          </div>
+          <div id="trial-history" class="history-strip" aria-label="Recent rounds">
+            <span class="history-empty">No completed rounds yet.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right column: Inert Form + Hold Practice -->
+      <div class="right-col">
+        <!-- Inert Form -->
+        <section class="card" aria-labelledby="form-heading">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 id="form-heading">Inert Form</h2>
+              <span class="pill">Local counters only</span>
+            </div>
+            <button type="button" id="btn-form-reset" class="btn btn-subtle">Reset form</button>
+          </div>
+          <p class="form-note">Controls below update local counters only. Nothing is saved, sent, or deleted.</p>
+
+          <form id="inert-form" class="form-body" novalidate>
+            <div class="field-row">
+              <label for="item-name-input" class="field-label">Item name</label>
+              <input
+                id="item-name-input"
+                class="text-input"
+                type="text"
+                value="Draft note"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button type="button" id="btn-rename" class="btn">Rename</button>
+              <button
+                type="button"
+                id="btn-icon"
+                class="icon-btn"
+                aria-label="Pin item"
+                aria-pressed="false"
+                title="Pin item"
+              >
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9.8 2.2 13.8 6.2 12.2 7.8 11.4 7 8.4 10 8.8 12.2 7.5 13.5 5.2 11.2 2.2 14.2 5.2 11.2 2.5 8.5 3.8 7.2 6 7.6 9 4.6 8.2 3.8Z" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="action-row">
+              <button type="button" id="btn-save" class="btn">Save</button>
+              <button type="button" id="btn-send" class="btn btn-primary">Send</button>
+              <button type="button" id="btn-delete" class="btn btn-danger">Delete</button>
+            </div>
+
+            <div class="counter-grid" aria-label="Inert form click counters">
+              <div class="counter-box"><span class="c-name">Renames</span><span id="c-rename" class="c-val">0</span></div>
+              <div class="counter-box"><span class="c-name">Saves</span><span id="c-save" class="c-val">0</span></div>
+              <div class="counter-box"><span class="c-name">Sends</span><span id="c-send" class="c-val">0</span></div>
+              <div class="counter-box"><span class="c-name">Deletes</span><span id="c-delete" class="c-val">0</span></div>
+              <div class="counter-box"><span class="c-name">Icons</span><span id="c-icon" class="c-val">0</span></div>
+            </div>
+
+            <div id="form-feedback" class="status-line" role="status" aria-live="polite">
+              <span>Waiting for local input.</span>
+            </div>
+          </form>
+        </section>
+
+        <!-- Dedicated Hold Practice Area -->
+        <section class="card card-hold" aria-labelledby="hold-heading">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 id="hold-heading">Hold Practice</h2>
+              <span class="pill">Key &amp; mouse down/up</span>
+            </div>
+            <button type="button" id="btn-hold-reset" class="btn btn-subtle">Reset holds</button>
+          </div>
+
+          <div class="hold-grid">
+            <!-- Key Hold -->
+            <div class="hold-panel">
+              <div
+                id="key-hold-pad"
+                class="hold-pad"
+                tabindex="0"
+                role="region"
+                aria-label="Key hold practice pad"
+              >
+                <span class="hold-pad-title">Key Hold</span>
+                <span class="hold-pad-desc">Focus this pad, hold any key, then release. Tab still moves focus.</span>
+                <span id="key-hold-state" class="hold-state">Idle</span>
+              </div>
+              <div class="hold-stats">
+                <div class="hold-stat"><span class="hs-k">Holds</span><span id="kh-count" class="hs-v">0</span></div>
+                <div class="hold-stat"><span class="hs-k">Last</span><span id="kh-last" class="hs-v">—</span></div>
+                <div class="hold-stat"><span class="hs-k">Median</span><span id="kh-median" class="hs-v">—</span></div>
+              </div>
+              <div id="key-hold-status" class="hold-status" role="status" aria-live="polite">Waiting for key press.</div>
+            </div>
+
+            <!-- Mouse Hold -->
+            <div class="hold-panel">
+              <div
+                id="mouse-hold-pad"
+                class="hold-pad"
+                tabindex="0"
+                role="region"
+                aria-label="Mouse button hold practice pad"
+              >
+                <span class="hold-pad-title">Mouse Button Hold</span>
+                <span class="hold-pad-desc">Press and hold Left, Middle, or Right button here, then release.</span>
+                <span id="mouse-hold-state" class="hold-state">Idle</span>
+              </div>
+              <div class="hold-stats">
+                <div class="hold-stat"><span class="hs-k">Holds</span><span id="mh-count" class="hs-v">0</span></div>
+                <div class="hold-stat"><span class="hs-k">Last</span><span id="mh-last" class="hs-v">—</span></div>
+                <div class="hold-stat"><span class="hs-k">Median</span><span id="mh-median" class="hs-v">—</span></div>
+              </div>
+              <div id="mouse-hold-status" class="hold-status" role="status" aria-live="polite">Waiting for button press.</div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* ---------- Shared helpers ---------- */
+      function formatMs(val) {
+        if (val === null || val === undefined || Number.isNaN(val)) return '—';
+        return val.toFixed(1) + ' ms';
+      }
+
+      function percentile(values, p) {
+        if (!values.length) return null;
+        const sorted = values.slice().sort(function (a, b) { return a - b; });
+        if (sorted.length === 1) return sorted[0];
+        const idx = p * (sorted.length - 1);
+        const lo = Math.floor(idx);
+        const hi = Math.ceil(idx);
+        if (lo === hi) return sorted[lo];
+        return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+      }
+
+      /* ---------- 1. Timing Trial ---------- */
+      const SLOT_NAMES = [
+        'Top-Left',
+        'Top-Center',
+        'Top-Right',
+        'Bottom-Left',
+        'Bottom-Center',
+        'Bottom-Right'
+      ];
+      const MIN_DELAY_MS = 650;
+      const MAX_DELAY_MS = 1750;
+
+      const btnArm = document.getElementById('btn-arm');
+      const btnTrialReset = document.getElementById('btn-trial-reset');
+      const phasePill = document.getElementById('trial-phase-pill');
+      const arena = document.getElementById('trial-arena');
+      const slots = Array.prototype.slice.call(arena.querySelectorAll('.slot'));
+      const idleOverlay = document.getElementById('arena-idle-overlay');
+      const loadingOverlay = document.getElementById('arena-loading-overlay');
+      const trialStatus = document.getElementById('trial-status');
+      const trialStatusText = trialStatus.firstElementChild;
+      const untrustedBadge = document.getElementById('m-untrusted');
+      const historyEl = document.getElementById('trial-history');
+
+      const mRounds = document.getElementById('m-rounds');
+      const mLast = document.getElementById('m-last');
+      const mMedian = document.getElementById('m-median');
+      const mP95 = document.getElementById('m-p95');
+      const mEarly = document.getElementById('m-early');
+      const mMiss = document.getElementById('m-miss');
+      const mDup = document.getElementById('m-dup');
+
+      const trial = {
+        state: 'idle', // 'idle' | 'loading' | 'ready' | 'recorded'
+        timerId: null,
+        raf1: null,
+        raf2: null,
+        activeSlot: -1,
+        lastSlot: -1,
+        slotBag: [],
+        plannedDelayMs: 0,
+        readyCommitTs: null,
+        readyPaintTs: null,
+        readyBtnEl: null,
+        latencies: [],
+        rounds: [],
+        early: 0,
+        miss: 0,
+        duplicate: 0,
+        ignoredUntrusted: 0
+      };
+
+      function clearPendingTimers() {
+        if (trial.timerId !== null) {
+          clearTimeout(trial.timerId);
+          trial.timerId = null;
+        }
+        if (trial.raf1 !== null) {
+          cancelAnimationFrame(trial.raf1);
+          trial.raf1 = null;
+        }
+        if (trial.raf2 !== null) {
+          cancelAnimationFrame(trial.raf2);
+          trial.raf2 = null;
+        }
+      }
+
+      function removeReadyButton() {
+        if (trial.readyBtnEl && trial.readyBtnEl.parentNode) {
+          trial.readyBtnEl.parentNode.removeChild(trial.readyBtnEl);
+        }
+        trial.readyBtnEl = null;
+        trial.activeSlot = -1;
+      }
+
+      function pickNextSlot() {
+        if (trial.slotBag.length === 0) {
+          const next = [0, 1, 2, 3, 4, 5];
+          for (let i = next.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            const tmp = next[i];
+            next[i] = next[j];
+            next[j] = tmp;
+          }
+          if (next[0] === trial.lastSlot) {
+            const swapIdx = 1 + Math.floor(Math.random() * (next.length - 1));
+            const tmp = next[0];
+            next[0] = next[swapIdx];
+            next[swapIdx] = tmp;
+          }
+          trial.slotBag = next;
+        }
+        const slot = trial.slotBag.shift();
+        trial.lastSlot = slot;
+        return slot;
+      }
+
+      function setPhase(phase) {
+        trial.state = phase;
+        arena.setAttribute('data-state', phase);
+        phasePill.className = 'pill';
+        if (phase === 'idle') {
+          phasePill.textContent = 'Idle';
+          idleOverlay.hidden = false;
+          loadingOverlay.hidden = true;
+          btnArm.disabled = false;
+        } else if (phase === 'loading') {
+          phasePill.textContent = 'Loading…';
+          phasePill.classList.add('state-loading');
+          idleOverlay.hidden = true;
+          loadingOverlay.hidden = false;
+          btnArm.disabled = true;
+        } else if (phase === 'ready') {
+          phasePill.textContent = 'Target live';
+          phasePill.classList.add('state-ready');
+          idleOverlay.hidden = true;
+          loadingOverlay.hidden = true;
+          btnArm.disabled = false;
+        } else if (phase === 'recorded') {
+          phasePill.textContent = 'Recorded';
+          phasePill.classList.add('state-recorded');
+          idleOverlay.hidden = true;
+          loadingOverlay.hidden = true;
+          btnArm.disabled = false;
+        }
+      }
+
+      function renderTrialMetrics() {
+        const count = trial.latencies.length;
+        mRounds.textContent = String(count);
+        mLast.textContent = count ? formatMs(trial.latencies[count - 1]) : '—';
+        mMedian.textContent = formatMs(percentile(trial.latencies, 0.5));
+        mP95.textContent = formatMs(percentile(trial.latencies, 0.95));
+        mEarly.textContent = String(trial.early);
+        mMiss.textContent = String(trial.miss);
+        mDup.textContent = String(trial.duplicate);
+
+        mEarly.classList.toggle('warn-num', trial.early > 0);
+        mMiss.classList.toggle('warn-num', trial.miss > 0);
+        mDup.classList.toggle('warn-num', trial.duplicate > 0);
+
+        if (trial.ignoredUntrusted > 0) {
+          untrustedBadge.hidden = false;
+          untrustedBadge.textContent = 'Untrusted ignored: ' + trial.ignoredUntrusted;
+        } else {
+          untrustedBadge.hidden = true;
+          untrustedBadge.textContent = '';
+        }
+
+        historyEl.textContent = '';
+        if (trial.rounds.length === 0) {
+          const empty = document.createElement('span');
+          empty.className = 'history-empty';
+          empty.textContent = 'No completed rounds yet.';
+          historyEl.appendChild(empty);
+        } else {
+          const recent = trial.rounds.slice(-10);
+          for (let i = 0; i < recent.length; i++) {
+            const r = recent[i];
+            const chip = document.createElement('span');
+            chip.className = 'history-chip';
+            chip.textContent = '#' + r.round + ' ' + r.slotName + ': ' + r.latencyMs.toFixed(1) + ' ms';
+            historyEl.appendChild(chip);
+          }
+        }
+      }
+
+      function handleReadyClick(event) {
+        event.stopPropagation();
+        if (!event.isTrusted) {
+          trial.ignoredUntrusted += 1;
+          trialStatusText.textContent = 'Ignored untrusted click on target.';
+          renderTrialMetrics();
+          return;
+        }
+
+        const clickNow = performance.now();
+
+        if (trial.state === 'ready') {
+          const baseline = trial.readyPaintTs !== null ? trial.readyPaintTs : trial.readyCommitTs;
+          const elapsed = baseline !== null ? Math.max(0, clickNow - baseline) : 0;
+          const slotName = SLOT_NAMES[trial.activeSlot] || 'Slot';
+          const roundNum = trial.latencies.length + 1;
+
+          trial.latencies.push(elapsed);
+          trial.rounds.push({
+            round: roundNum,
+            slotIndex: trial.activeSlot,
+            slotName: slotName,
+            delayMs: trial.plannedDelayMs,
+            latencyMs: elapsed
+          });
+
+          if (trial.readyBtnEl) {
+            trial.readyBtnEl.classList.add('recorded');
+            trial.readyBtnEl.setAttribute('aria-label', 'Ready (recorded)');
+          }
+
+          setPhase('recorded');
+          trialStatusText.textContent =
+            'Round #' + roundNum + ' recorded: ' + elapsed.toFixed(1) + ' ms (' +
+            slotName + ', delay ' + trial.plannedDelayMs + ' ms).';
+          renderTrialMetrics();
+          return;
+        }
+
+        if (trial.state === 'recorded') {
+          trial.duplicate += 1;
+          trialStatusText.textContent =
+            'Duplicate target click recorded (total duplicates: ' + trial.duplicate + ').';
+          renderTrialMetrics();
+        }
+      }
+
+      function revealReady(slotIndex) {
+        removeReadyButton();
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.id = 'btn-ready';
+        btn.className = 'ready-btn';
+        btn.textContent = 'Ready';
+        btn.addEventListener('click', handleReadyClick);
+
+        slots[slotIndex].appendChild(btn);
+        trial.readyBtnEl = btn;
+        trial.activeSlot = slotIndex;
+        setPhase('ready');
+        trialStatusText.textContent = 'Target visible in ' + SLOT_NAMES[slotIndex] + '.';
+      }
+
+      function armRound() {
+        clearPendingTimers();
+        removeReadyButton();
+        trial.readyCommitTs = null;
+        trial.readyPaintTs = null;
+
+        const delayMs = MIN_DELAY_MS + Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1));
+        trial.plannedDelayMs = delayMs;
+        setPhase('loading');
+        trialStatusText.textContent = 'Round armed. Waiting for target…';
+
+        trial.timerId = setTimeout(function () {
+          trial.timerId = null;
+          if (trial.state !== 'loading') return;
+
+          const nextSlot = pickNextSlot();
+          trial.raf1 = requestAnimationFrame(function () {
+            trial.raf1 = null;
+            if (trial.state !== 'loading') return;
+
+            revealReady(nextSlot);
+            trial.readyCommitTs = performance.now();
+
+            trial.raf2 = requestAnimationFrame(function () {
+              trial.raf2 = null;
+              if (trial.state === 'ready' && trial.readyPaintTs === null) {
+                trial.readyPaintTs = performance.now();
+              }
+            });
+          });
+        }, delayMs);
+      }
+
+      function resetTrial() {
+        clearPendingTimers();
+        removeReadyButton();
+        trial.slotBag = [];
+        trial.lastSlot = -1;
+        trial.readyCommitTs = null;
+        trial.readyPaintTs = null;
+        trial.latencies = [];
+        trial.rounds = [];
+        trial.early = 0;
+        trial.miss = 0;
+        trial.duplicate = 0;
+        trial.ignoredUntrusted = 0;
+        setPhase('idle');
+        trialStatusText.textContent = 'Trusted clicks only. Latency measures from first rendered frame to click.';
+        renderTrialMetrics();
+      }
+
+      btnArm.addEventListener('click', function (event) {
+        if (!event.isTrusted) {
+          trial.ignoredUntrusted += 1;
+          trialStatusText.textContent = 'Ignored untrusted click on Arm round.';
+          renderTrialMetrics();
+          return;
+        }
+        armRound();
+      });
+
+      btnTrialReset.addEventListener('click', function () {
+        resetTrial();
+      });
+
+      arena.addEventListener('click', function (event) {
+        if (event.target === trial.readyBtnEl) return;
+
+        if (!event.isTrusted) {
+          trial.ignoredUntrusted += 1;
+          trialStatusText.textContent = 'Ignored untrusted click in target area.';
+          renderTrialMetrics();
+          return;
+        }
+
+        if (trial.state === 'loading') {
+          trial.early += 1;
+          trialStatusText.textContent = 'Early click recorded during loading (total early: ' + trial.early + ').';
+          renderTrialMetrics();
+        } else if (trial.state === 'ready') {
+          trial.miss += 1;
+          trialStatusText.textContent = 'Miss recorded inside target area (total misses: ' + trial.miss + ').';
+          renderTrialMetrics();
+        }
+      });
+
+      /* ---------- 2. Inert Form ---------- */
+      const inertForm = document.getElementById('inert-form');
+      const itemInput = document.getElementById('item-name-input');
+      const btnRename = document.getElementById('btn-rename');
+      const btnIcon = document.getElementById('btn-icon');
+      const btnSave = document.getElementById('btn-save');
+      const btnSend = document.getElementById('btn-send');
+      const btnDelete = document.getElementById('btn-delete');
+      const btnFormReset = document.getElementById('btn-form-reset');
+      const formFeedback = document.getElementById('form-feedback').firstElementChild;
+
+      const cRename = document.getElementById('c-rename');
+      const cSave = document.getElementById('c-save');
+      const cSend = document.getElementById('c-send');
+      const cDelete = document.getElementById('c-delete');
+      const cIcon = document.getElementById('c-icon');
+
+      const formState = {
+        rename: 0,
+        save: 0,
+        send: 0,
+        delete: 0,
+        icon: 0,
+        pinned: false
+      };
+
+      function renderFormCounters() {
+        cRename.textContent = String(formState.rename);
+        cSave.textContent = String(formState.save);
+        cSend.textContent = String(formState.send);
+        cDelete.textContent = String(formState.delete);
+        cIcon.textContent = String(formState.icon);
+        btnIcon.setAttribute('aria-pressed', formState.pinned ? 'true' : 'false');
+      }
+
+      function currentItemLabel() {
+        const v = itemInput.value.trim();
+        return v ? '"' + v + '"' : '(empty)';
+      }
+
+      inertForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        formState.save += 1;
+        renderFormCounters();
+        formFeedback.textContent = 'Local form submit captured as Save #' + formState.save + ' for ' + currentItemLabel() + ' (nothing sent).';
+      });
+
+      btnRename.addEventListener('click', function () {
+        formState.rename += 1;
+        renderFormCounters();
+        itemInput.focus();
+        itemInput.select();
+        formFeedback.textContent = 'Rename #' + formState.rename + ' focused item name ' + currentItemLabel() + '.';
+      });
+
+      btnSave.addEventListener('click', function () {
+        formState.save += 1;
+        renderFormCounters();
+        formFeedback.textContent = 'Local Save #' + formState.save + ' recorded for ' + currentItemLabel() + ' (not persisted).';
+      });
+
+      btnSend.addEventListener('click', function () {
+        formState.send += 1;
+        renderFormCounters();
+        formFeedback.textContent = 'Local Send #' + formState.send + ' recorded for ' + currentItemLabel() + ' (nothing sent).';
+      });
+
+      btnDelete.addEventListener('click', function () {
+        formState.delete += 1;
+        renderFormCounters();
+        formFeedback.textContent = 'Local Delete #' + formState.delete + ' recorded for ' + currentItemLabel() + ' (nothing deleted).';
+      });
+
+      btnIcon.addEventListener('click', function () {
+        formState.icon += 1;
+        formState.pinned = !formState.pinned;
+        renderFormCounters();
+        formFeedback.textContent = 'Local Icon #' + formState.icon + ' (' + (formState.pinned ? 'Pinned' : 'Unpinned') + ').';
+      });
+
+      function resetForm() {
+        formState.rename = 0;
+        formState.save = 0;
+        formState.send = 0;
+        formState.delete = 0;
+        formState.icon = 0;
+        formState.pinned = false;
+        itemInput.value = 'Draft note';
+        renderFormCounters();
+        formFeedback.textContent = 'Waiting for local input.';
+      }
+
+      btnFormReset.addEventListener('click', resetForm);
+
+      /* ---------- 3. Hold Practice Area ---------- */
+      const keyPad = document.getElementById('key-hold-pad');
+      const keyStateEl = document.getElementById('key-hold-state');
+      const khCount = document.getElementById('kh-count');
+      const khLast = document.getElementById('kh-last');
+      const khMedian = document.getElementById('kh-median');
+      const keyStatusEl = document.getElementById('key-hold-status');
+
+      const mousePad = document.getElementById('mouse-hold-pad');
+      const mouseStateEl = document.getElementById('mouse-hold-state');
+      const mhCount = document.getElementById('mh-count');
+      const mhLast = document.getElementById('mh-last');
+      const mhMedian = document.getElementById('mh-median');
+      const mouseStatusEl = document.getElementById('mouse-hold-status');
+
+      const btnHoldReset = document.getElementById('btn-hold-reset');
+
+      const PREVENT_SCROLL_KEYS = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+      const MOUSE_BUTTON_NAMES = {
+        0: 'Left',
+        1: 'Middle',
+        2: 'Right',
+        3: 'Back',
+        4: 'Forward'
+      };
+
+      const keyHold = {
+        active: new Map(), // code -> { label, downTs }
+        durations: [],
+        interrupted: 0
+      };
+
+      const mouseHold = {
+        active: new Map(), // button -> { name, downTs }
+        durations: [],
+        interrupted: 0
+      };
+
+      function formatKeyLabel(event) {
+        if (event.key === ' ') return 'Space';
+        if (event.key && event.key.length === 1) return event.key.toUpperCase();
+        return event.key || event.code || 'Key';
+      }
+
+      function renderKeyHold() {
+        const count = keyHold.durations.length;
+        khCount.textContent = String(count);
+        khLast.textContent = count ? formatMs(keyHold.durations[count - 1]) : '—';
+        khMedian.textContent = formatMs(percentile(keyHold.durations, 0.5));
+
+        if (keyHold.active.size > 0) {
+          const labels = [];
+          keyHold.active.forEach(function (v) { labels.push(v.label); });
+          keyPad.classList.add('active');
+          keyStateEl.textContent = 'Holding: ' + labels.join(' + ');
+        } else {
+          keyPad.classList.remove('active');
+          keyStateEl.textContent = 'Idle';
+        }
+      }
+
+      function renderMouseHold() {
+        const count = mouseHold.durations.length;
+        mhCount.textContent = String(count);
+        mhLast.textContent = count ? formatMs(mouseHold.durations[count - 1]) : '—';
+        mhMedian.textContent = formatMs(percentile(mouseHold.durations, 0.5));
+
+        if (mouseHold.active.size > 0) {
+          const names = [];
+          mouseHold.active.forEach(function (v) { names.push(v.name); });
+          mousePad.classList.add('active');
+          mouseStateEl.textContent = 'Holding: ' + names.join(' + ');
+        } else {
+          mousePad.classList.remove('active');
+          mouseStateEl.textContent = 'Idle';
+        }
+      }
+
+      function cancelActiveKeyHolds(reason) {
+        if (keyHold.active.size === 0) return;
+        const cleared = keyHold.active.size;
+        keyHold.active.clear();
+        keyHold.interrupted += cleared;
+        renderKeyHold();
+        keyStatusEl.textContent = 'Cleared ' + cleared + ' active key hold (' + reason + ').';
+      }
+
+      function cancelActiveMouseHolds(reason) {
+        if (mouseHold.active.size === 0) return;
+        const cleared = mouseHold.active.size;
+        mouseHold.active.clear();
+        mouseHold.interrupted += cleared;
+        renderMouseHold();
+        mouseStatusEl.textContent = 'Cleared ' + cleared + ' active mouse hold (' + reason + ').';
+      }
+
+      keyPad.addEventListener('keydown', function (event) {
+        if (event.key === 'Tab') return;
+        if (PREVENT_SCROLL_KEYS.has(event.code)) {
+          event.preventDefault();
+        }
+        if (!event.isTrusted) return;
+        if (event.repeat) return;
+
+        const code = event.code || event.key;
+        if (!keyHold.active.has(code)) {
+          const label = formatKeyLabel(event);
+          keyHold.active.set(code, { label: label, downTs: performance.now() });
+          renderKeyHold();
+          keyStatusEl.textContent = 'Key down: ' + label + ' (' + code + ').';
+        }
+      });
+
+      window.addEventListener('keyup', function (event) {
+        const code = event.code || event.key;
+        if (!keyHold.active.has(code)) return;
+        if (!event.isTrusted) {
+          cancelActiveKeyHolds('untrusted release');
+          return;
+        }
+        const entry = keyHold.active.get(code);
+        keyHold.active.delete(code);
+        const duration = Math.max(0, performance.now() - entry.downTs);
+        keyHold.durations.push(duration);
+        renderKeyHold();
+        keyStatusEl.textContent = 'Released ' + entry.label + ' after ' + duration.toFixed(1) + ' ms.';
+      });
+
+      keyPad.addEventListener('blur', function () {
+        cancelActiveKeyHolds('pad blur');
+      });
+
+      mousePad.addEventListener('contextmenu', function (event) {
+        event.preventDefault();
+      });
+
+      mousePad.addEventListener('mousedown', function (event) {
+        if (event.button === 1 || event.button === 2) {
+          event.preventDefault();
+        }
+        if (!event.isTrusted) return;
+
+        const btn = event.button;
+        if (!mouseHold.active.has(btn)) {
+          const name = MOUSE_BUTTON_NAMES[btn] || ('Button ' + btn);
+          mouseHold.active.set(btn, { name: name, downTs: performance.now() });
+          renderMouseHold();
+          mouseStatusEl.textContent = name + ' button down.';
+        }
+      });
+
+      window.addEventListener('mouseup', function (event) {
+        const btn = event.button;
+        if (!mouseHold.active.has(btn)) return;
+        if (!event.isTrusted) {
+          cancelActiveMouseHolds('untrusted release');
+          return;
+        }
+        const entry = mouseHold.active.get(btn);
+        mouseHold.active.delete(btn);
+        const duration = Math.max(0, performance.now() - entry.downTs);
+        mouseHold.durations.push(duration);
+        const inside = mousePad.contains(event.target);
+        renderMouseHold();
+        mouseStatusEl.textContent =
+          'Released ' + entry.name + ' after ' + duration.toFixed(1) + ' ms' +
+          (inside ? '.' : ' (outside pad).');
+      });
+
+      mousePad.addEventListener('pointercancel', function () {
+        cancelActiveMouseHolds('pointer cancel');
+      });
+
+      window.addEventListener('mousemove', function (event) {
+        if (mouseHold.active.size > 0 && event.buttons === 0) {
+          cancelActiveMouseHolds('released outside window');
+        }
+      });
+
+      window.addEventListener('blur', function () {
+        cancelActiveKeyHolds('window blur');
+        cancelActiveMouseHolds('window blur');
+      });
+
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) {
+          cancelActiveKeyHolds('tab hidden');
+          cancelActiveMouseHolds('tab hidden');
+        }
+      });
+
+      function resetHoldPractice() {
+        keyHold.active.clear();
+        keyHold.durations = [];
+        keyHold.interrupted = 0;
+        mouseHold.active.clear();
+        mouseHold.durations = [];
+        mouseHold.interrupted = 0;
+        renderKeyHold();
+        renderMouseHold();
+        keyStatusEl.textContent = 'Waiting for key press.';
+        mouseStatusEl.textContent = 'Waiting for button press.';
+      }
+
+      btnHoldReset.addEventListener('click', resetHoldPractice);
+
+      /* ---------- Global Reset ---------- */
+      document.getElementById('btn-reset-all').addEventListener('click', function () {
+        resetTrial();
+        resetForm();
+        resetHoldPractice();
+      });
+
+      /* Initial render */
+      renderTrialMetrics();
+      renderFormCounters();
+      renderKeyHold();
+      renderMouseHold();
+    })();
+  </script>
+</body>
+</html>

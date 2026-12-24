@@ -45,8 +45,12 @@ type openAILiveTurn struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	id     string
-	pcm    chan []byte
+	pcm    chan []byte // closed by awaitCaption once speech has ended
 }
+
+// A short request can end before its first caption arrives. This bounds the
+// wait for one. The final transcript normally ends it sooner.
+var liveCaptionWait = 2 * time.Second
 
 func (l *openAISpeech) stop() {
 	if l.turn != nil {
@@ -130,6 +134,15 @@ func (s *openAISession) beginSpeech(id string, prefix []byte) {
 	}
 }
 
+// The microphone can already have recorded speech while the session is still
+// connecting. Don't wait for it to connect the first transcriber. If this
+// fails, the first packet of audio tries again.
+func (s *openAISession) warmTranscriber() {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	s.speech.standby = s.newTranscriber()
+}
+
 // Under audioMu. Only the assigned turn may publish events. An idle
 // connection that times out will be replaced at the next speech boundary.
 func (s *openAISession) newTranscriber() *openAILiveTurn {
@@ -141,13 +154,15 @@ func (s *openAISession) newTranscriber() *openAILiveTurn {
 	t := &openAILiveTurn{ctx: ctx, cancel: cancel, pcm: make(chan []byte, 250)}
 	l.workers.Go(func() {
 		defer cancel()
-		err := t.run(l.endpoint, s.client.key, func(text string) {
+		err := t.run(l.endpoint, s.client.key, func(text string, complete bool) bool {
 			s.audioMu.Lock()
-			defer s.audioMu.Unlock()
-			if l.turn == t {
+			speaking := l.turn == t
+			if speaking && !complete {
 				s.heardLive(t.id, text)
 				s.publishLive(Event{Kind: EventLiveTranscript, ID: t.id, Text: text})
 			}
+			s.audioMu.Unlock()
+			return !speaking && s.lateCaption(t, text, complete)
 		})
 		s.audioMu.Lock()
 		defer s.audioMu.Unlock()
@@ -182,22 +197,15 @@ func (s *openAISession) publishLive(e Event) {
 		return
 	}
 	l := &s.speech
-	// Leave room for an ASR failure even during a flood of partials.
-	if !l.ready || e.Kind == EventLiveTranscript && len(s.events) >= cap(s.events)-1 {
+	if !l.ready {
 		l.held = e
 		return
 	}
 	l.held = Event{}
-	select {
-	case s.events <- e:
-	default:
-		if e.Kind == EventLiveTranscript {
-			l.held = e
-		} else {
-			// Primary events filled the channel. Deliver the tagged failure
-			// without holding up the microphone, even if the turn has ended.
-			l.workers.Go(func() { s.emit(e) })
-		}
+	if e.Kind != EventLiveTranscript {
+		s.emit(e)
+	} else if !s.queue.offer(s.pipe(), e) {
+		l.held = e
 	}
 }
 
@@ -238,19 +246,72 @@ func (s *openAISession) feedSpeech(data []byte) {
 	}
 }
 
-func (s *openAISession) commitSpeech(id string) bool {
+// commitSpeech detaches the live transcriber, so that audio from after the
+// utterance can't reach it. The caller has to cancel it or await its caption.
+func (s *openAISession) commitSpeech(id string) (live *openAILiveTurn, ok bool) {
 	l := &s.speech
 	if id == "" || id != l.vadID {
-		return false
+		return nil, false
 	}
-	l.stop()
+	live, l.turn = l.turn, nil
 	l.retireVAD(id)
 	l.vadID = ""
 	l.lastCommit = l.written
+	return live, true
+}
+
+// Under audioMu and mu. The detached transcriber works through the audio it
+// already has, even if it is still connecting, and then captions all of it.
+func (s *openAISession) awaitCaption(t *desktopTurn, live *openAILiveTurn) {
+	t.awaiting = live
+	close(live.pcm)
+	time.AfterFunc(liveCaptionWait, live.cancel)
+}
+
+// lateCaption stands in for the final transcript until that arrives, exactly
+// like a caption from before the end of speech. It reports whether the
+// transcriber is no longer needed. More speech, another request or the final
+// transcript itself stop the wait under mu, so none of them can be overridden.
+//
+// The words still arrive one by one. A local command is enough to act on, as
+// it is during speech. Anything else could be a fragment that the model would
+// take for the whole request, so it is only shown until the caption is complete.
+func (s *openAISession) lateCaption(live *openAILiveTurn, text string, complete bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.turn
+	if s.ctx.Err() != nil || t == nil || t.awaiting != live {
+		return true
+	}
+	text = strings.TrimSpace(text)
+	words := strings.TrimSpace(t.before() + " " + text)
+	e := Event{Kind: EventLiveTranscript, ID: live.id, Text: text, Words: words, Obsolete: t.ctx.Done()}
+	if !complete {
+		local := false
+		if s.localCommand != nil {
+			var ev Event
+			ev, local = s.localCommand(words)
+			local = local && !ev.Prefix
+		}
+		if !local {
+			s.queue.offer(s.pipe(), e)
+			return false
+		}
+	}
+	t.awaiting = nil
+	if part := t.segment(live.id); part != nil {
+		part.text = text
+	}
+	if text != "" {
+		s.emit(e) // the executor has to know these words before the calls for them
+	}
+	_ = s.finishSpeechFast(t)
 	return true
 }
 
-func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
+// run passes on each cumulative partial, and the complete caption once pcm is
+// closed, until heard reports that it needs no more.
+func (t *openAILiveTurn) run(endpoint, key string, heard func(text string, complete bool) bool) error {
 	conn, err := dial(t.ctx, endpoint, http.Header{"Authorization": {"Bearer " + key}})
 	if err != nil {
 		return err
@@ -274,6 +335,8 @@ func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
 			if e.Delta != "" {
 				conn.emit(Event{Kind: EventTranscript, Text: e.Delta})
 			}
+		case "conversation.item.input_audio_transcription.completed":
+			conn.emit(Event{Kind: EventTranscript, Text: e.Transcript, Final: true})
 		}
 		return nil
 	})
@@ -281,11 +344,19 @@ func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
 		return conn.send(t.ctx, map[string]any{"type": "input_audio_buffer.append", "audio": pcm})
 	}
 	var text strings.Builder
+	audio := t.pcm
 	for {
 		select {
 		case <-t.ctx.Done():
 			return t.ctx.Err()
-		case pcm := <-t.pcm:
+		case pcm, ok := <-audio:
+			if !ok {
+				audio = nil
+				if err := conn.send(t.ctx, map[string]any{"type": "input_audio_buffer.commit"}); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := send(pcm); err != nil {
 				return err
 			}
@@ -296,8 +367,14 @@ func (t *openAILiveTurn) run(endpoint, key string, publish func(string)) error {
 			if event.Err != nil {
 				return event.Err
 			}
-			text.WriteString(event.Text)
-			publish(text.String())
+			words := event.Text
+			if !event.Final {
+				text.WriteString(words)
+				words = text.String()
+			}
+			if heard(words, event.Final) {
+				return nil
+			}
 		}
 	}
 }

@@ -34,12 +34,21 @@ type Keyboard interface {
 	Combo(combo string) error
 }
 
+// pacedKeyboard is an optional Keyboard extension (matching *input.Device) that
+// scopes cancellation and fast-mode pacing to a single action.
+type pacedKeyboard interface {
+	Commands(ctx context.Context, fast bool) Keyboard
+}
+
 // Runner starts external programs; swapped out in tests.
 type Runner func(ctx context.Context, name string, args ...string) (string, error)
 
 // Hands executes actions on the desktop.
 type Hands struct {
-	FastMode      bool // direct stream: skip pointer and virtual input delays
+	FastMode bool // direct stream: skip pointer and virtual input delays
+	// FastPacing, when non-nil, reads whether pointer and virtual input delays
+	// should be skipped (e.g. across config reloads). When nil, FastMode is used.
+	FastPacing    func() bool
 	Pointer       Pointer
 	Keys          Keyboard
 	TypeText      func(ctx context.Context, text string) error
@@ -53,6 +62,19 @@ type Hands struct {
 	Start func(name string, args ...string) error
 	// NewWindowWorkspace reports whether new windows should use an empty workspace.
 	NewWindowWorkspace func() bool
+	// Monitors lists the compositor's outputs.
+	Monitors func() ([]hypr.Monitor, error)
+	// FocusMonitor dispatches focus to a validated monitor name.
+	FocusMonitor func(ctx context.Context, name string) error
+	// Draw displays a temporary click-through annotation or clears active ones.
+	Draw func(ctx context.Context, spec DrawSpec) error
+	// PauseSignal, when non-nil, returns a channel closed when execution is
+	// paused. Timed holds and desktop actions abort immediately and release
+	// any held inputs.
+	PauseSignal func() <-chan struct{}
+	// BeforeHold runs right before hold_key presses any key. If it returns a
+	// non-nil cleanup, hold_key defers cleanup even on failure or cancellation.
+	BeforeHold func(ctx context.Context, combo string, duration time.Duration) (cleanup func(), err error)
 
 	mu       sync.Mutex
 	expected [2]float64 // where Omadive last put the cursor (global logical)
@@ -94,6 +116,7 @@ type Action struct {
 	browserWindow  *hypr.Window       // previously confirmed browser for this request
 	typing         *stream.TextStream // text of a type call the model is still writing
 	last           bool               // the model expects this to finish the request
+	wait           *screenWait        // what to wait for, after the action if it is a click
 	privateBrowser bool               // explicitly requested through Omarchy's --private flag
 	Button         input.Button       `json:"-"`
 	Count          int                `json:"-"`
@@ -111,6 +134,25 @@ func (a Action) Summary() string {
 		return "type " + clip(a.Text, 40)
 	case "key":
 		return a.Keys
+	case "hold_key":
+		return fmt.Sprintf("hold %s (%d ms)", strings.TrimSpace(a.Keys), a.Ms)
+	case "hold_button":
+		return fmt.Sprintf("hold %s button (%d ms)", buttonName(a.Button), a.Ms)
+	case "monitors":
+		return "list monitors"
+	case "monitor":
+		if t := strings.TrimSpace(a.Text); t != "" {
+			return "focus monitor " + clip(t, 40)
+		}
+		return "focus monitor"
+	case "draw":
+		if strings.EqualFold(strings.TrimSpace(a.Text), "clear") {
+			return "clear drawings"
+		}
+		if s := strings.TrimSpace(a.Text); s != "" {
+			return "draw " + clip(s, 30)
+		}
+		return "draw"
 	case "launch":
 		return "open " + a.App
 	case "browser_new_window":
@@ -128,6 +170,11 @@ func (a Action) Summary() string {
 		}
 		return "scroll " + a.Direction
 	case "wait":
+		if w := a.wait; w != nil {
+			// The words themselves could be read back off the screen.
+			return "wait for " + map[string]string{"settled": "the screen to settle", "change": "a change", "text": "text"}[w.mode] +
+				map[bool]string{true: seconds(w.max)}[w.mode == "time"]
+		}
 		return fmt.Sprintf("wait %d ms", a.Ms)
 	case "browser_click", "browser_type":
 		if a.Element != nil {
@@ -150,9 +197,9 @@ func settle(op string) time.Duration {
 		return 1000 * time.Millisecond
 	case "omarchy":
 		return 500 * time.Millisecond
-	case "key":
+	case "key", "hold_key", "monitor":
 		return 300 * time.Millisecond
-	case "click", "double_click", "right_click", "middle_click", "browser_click", "browser_type", "drag":
+	case "click", "double_click", "right_click", "middle_click", "browser_click", "browser_type", "drag", "hold_button":
 		return 250 * time.Millisecond
 	case "scroll":
 		return 200 * time.Millisecond
@@ -168,13 +215,26 @@ func (h *Hands) Exec(ctx context.Context, a Action, shot *screen.Shot) (string, 
 	return h.exec(ctx, a, shot, nil)
 }
 
+func (h *Hands) fastMode() bool {
+	if h.FastPacing != nil {
+		return h.FastPacing()
+	}
+	return h.FastMode
+}
+
 func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) (string, error) {
+	ctx, stop := h.actionContext(ctx)
+	defer stop()
 	if err := context.Cause(ctx); err != nil {
 		return "", err
 	}
+	fast := h.fastMode()
 	keys := h.Keys
-	if dev, ok := keys.(*input.Device); ok {
-		keys = dev.Commands(ctx, h.FastMode)
+	switch dev := keys.(type) {
+	case *input.Device:
+		keys = dev.Commands(ctx, fast)
+	case pacedKeyboard:
+		keys = dev.Commands(ctx, fast)
 	}
 	switch a.Op {
 	case "click", "double_click", "right_click", "middle_click", "move":
@@ -193,7 +253,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 		case "middle_click":
 			btn = input.Middle
 		}
-		if !h.FastMode {
+		if !fast {
 			sleepCtx(ctx, 12*time.Millisecond) // let the pointer-enter reach the app
 			if err := context.Cause(ctx); err != nil {
 				return "", err
@@ -202,7 +262,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 		return "ok", keys.Click(btn, n)
 
 	case "drag":
-		return "ok", h.drag(ctx, keys, a, shot)
+		return "ok", h.drag(ctx, keys, a, shot, fast)
 
 	case "scroll":
 		if a.X != nil && a.Y != nil {
@@ -252,6 +312,21 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 			return "", fmt.Errorf("key needs keys")
 		}
 		return "ok", keys.Combo(combo)
+
+	case "hold_key":
+		return h.holdKey(ctx, keys, a)
+
+	case "hold_button":
+		return h.holdButton(ctx, keys, a, shot)
+
+	case "monitors":
+		return h.listMonitors(ctx)
+
+	case "monitor":
+		return h.switchMonitor(ctx, a)
+
+	case "draw":
+		return h.draw(ctx, a, shot)
 
 	case "wait":
 		ms := a.Ms
@@ -313,7 +388,7 @@ func (h *Hands) exec(ctx context.Context, a Action, shot *screen.Shot, afterHove
 	return "", fmt.Errorf("unknown op %q", a.Op)
 }
 
-func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.Shot) (err error) {
+func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.Shot, fast bool) (err error) {
 	if a.EndX == nil || a.EndY == nil {
 		return fmt.Errorf("drag needs end_x and end_y")
 	}
@@ -330,7 +405,7 @@ func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.
 	}()
 	sx, sy := a.global(shot, *a.X, *a.Y)
 	ex, ey := a.global(shot, *a.EndX, *a.EndY)
-	if h.FastMode {
+	if fast {
 		// uinput and Hyprland use different queues. Let the press
 		// arrive before the first warp, then send all motion directly.
 		sleepCtx(ctx, time.Millisecond)
@@ -341,10 +416,10 @@ func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.
 			return err
 		}
 		t := float64(i) / steps
-		if err := h.setCursor(sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
+		if err := h.setCursorCtx(ctx, sx+(ex-sx)*t, sy+(ey-sy)*t); err != nil {
 			return err
 		}
-		if !h.FastMode {
+		if !fast {
 			sleepCtx(ctx, 12*time.Millisecond)
 		}
 	}
@@ -356,7 +431,7 @@ func (h *Hands) drag(ctx context.Context, keys Keyboard, a Action, shot *screen.
 func PointerTarget(a Action, shot *screen.Shot) (float64, float64, bool) {
 	x, y := a.X, a.Y
 	switch a.Op {
-	case "click", "double_click", "right_click", "middle_click", "move", "scroll":
+	case "click", "double_click", "right_click", "middle_click", "move", "scroll", "hold_button":
 	case "drag":
 		x, y = a.EndX, a.EndY
 	default:
@@ -380,6 +455,12 @@ func (h *Hands) moveTo(ctx context.Context, a Action, shot *screen.Shot) error {
 	return h.moveAndCheck(ctx, a, shot, nil)
 }
 
+// contextPointer is an optional Pointer extension that cancels an in-flight
+// glide immediately when ctx ends (e.g. user mouse takeover).
+type contextPointer interface {
+	MoveCursorContext(ctx context.Context, x, y float64) error
+}
+
 // The overlay draws a second cursor into screenshots. Keep that drawing
 // away from the label during the last on-screen check after a real warp.
 type deferredCursor interface {
@@ -393,7 +474,17 @@ type deferredCursor interface {
 
 var errCursorMiss = errors.New("cursor did not reach the requested target")
 
+func (h *Hands) pointerMove(ctx context.Context) func(x, y float64) error {
+	if cp, ok := h.Pointer.(contextPointer); ok {
+		return func(x, y float64) error { return cp.MoveCursorContext(ctx, x, y) }
+	}
+	return h.Pointer.MoveCursor
+}
+
 func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, afterHover func() error) error {
+	if h.Pointer == nil {
+		return fmt.Errorf("pointer unavailable")
+	}
 	if a.X == nil || a.Y == nil {
 		return fmt.Errorf("needs x and y")
 	}
@@ -401,7 +492,7 @@ func (h *Hands) moveAndCheck(ctx context.Context, a Action, shot *screen.Shot, a
 		return fmt.Errorf("no screenshot to map coordinates")
 	}
 	gx, gy := a.global(shot, *a.X, *a.Y)
-	move := h.Pointer.MoveCursor
+	move := h.pointerMove(ctx)
 	if quiet, ok := h.Pointer.(deferredCursor); ok && afterHover != nil {
 		move = quiet.MoveUnpublished
 	}
@@ -432,6 +523,10 @@ func (h *Hands) setCursor(x, y float64) error {
 	return h.trackCursor(x, y, h.Pointer.MoveCursor)
 }
 
+func (h *Hands) setCursorCtx(ctx context.Context, x, y float64) error {
+	return h.trackCursor(x, y, h.pointerMove(ctx))
+}
+
 func (h *Hands) trackCursor(x, y float64, move func(float64, float64) error) error {
 	h.mu.Lock()
 	h.expected = [2]float64{x, y}
@@ -457,6 +552,9 @@ func (h *Hands) settled() (uint64, bool) {
 // actions that may legitimately warp it, e.g. switching workspaces). It does
 // nothing while Omadive is moving the cursor itself.
 func (h *Hands) Rebaseline() {
+	if h.Pointer == nil {
+		return
+	}
 	gen, ok := h.settled()
 	if !ok {
 		return

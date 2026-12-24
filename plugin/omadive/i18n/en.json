@@ -1,6 +1,8 @@
 {
   "state.idle": "Idle",
   "state.paused": "Paused",
+  "state.pointer_paused": "Mouse control",
+  "state.pointer_paused_live": "Mouse control · still listening",
   "state.connecting": "Connecting",
   "state.listening": "Listening",
   "state.transcribing": "Transcribing",

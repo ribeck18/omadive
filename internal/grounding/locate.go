@@ -82,7 +82,7 @@ func locate(ctx context.Context, shot *screen.Shot, label string, whole, area im
 		return 0, 0, ErrNotFound
 	}
 	boxes, duplicates := distinct(gray, boxes)
-	rows, err := recognize(ctx, gray, boxes)
+	rows, err := recognize(ctx, gray, boxes, 32)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -160,11 +160,13 @@ func luminance(shot *screen.Shot) *image.Gray {
 	return nil
 }
 
-// Unchanged rechecks the target returned by Locate against a fresh capture
-// made with the same settings. Compare the pixels around the label, allowing
-// independent screen updates such as a clock ticking elsewhere.
+// Unchanged rechecks the target returned by Locate or a point-first click
+// against a fresh capture made with the same settings. Compare the pixels
+// around the spot, allowing independent screen updates such as a clock ticking
+// elsewhere.
 func Unchanged(before, after *screen.Shot, nx, ny float64) bool {
 	if before == nil || after == nil || before.Monitor != after.Monitor ||
+		before.Width <= 0 || before.Height <= 0 ||
 		before.Width != after.Width || before.Height != after.Height ||
 		!(nx >= 0 && nx <= 1000 && ny >= 0 && ny <= 1000) {
 		return false
@@ -173,29 +175,92 @@ func Unchanged(before, after *screen.Shot, nx, ny float64) bool {
 	if !(lw > 0 && lh > 0) {
 		return false
 	}
-	a := decode(before)
-	if a == nil {
+	bounds := image.Rect(0, 0, before.Width, before.Height)
+	w, h := float64(before.Width), float64(before.Height)
+	center := image.Pt(min(int(nx*w/1000), before.Width-1), min(int(ny*h/1000), before.Height-1))
+	dx, dy := int(math.Ceil(32*w/lw)), int(math.Ceil(14*h/lh))
+	patch := image.Rect(-dx, -dy, dx+1, dy+1).Add(center).Intersect(bounds)
+	if patch.Empty() {
 		return false
 	}
-	if len(before.JPEG) > 0 && bytes.Equal(before.JPEG, after.JPEG) {
+	a := decode(before)
+	if a == nil || a.Bounds() != bounds {
+		return false
+	}
+	if before.Pixels == nil && after.Pixels == nil && len(before.JPEG) > 0 && bytes.Equal(before.JPEG, after.JPEG) {
+		return true
+	}
+	if before.Pixels != nil && after.Pixels != nil && before.Pixels == after.Pixels {
 		return true
 	}
 	b := decode(after)
-	if b == nil {
+	if b == nil || b.Bounds() != bounds {
 		return false
 	}
-	w, h := float64(before.Width), float64(before.Height)
-	center := image.Pt(int(nx*w/1000), int(ny*h/1000))
-	dx, dy := int(math.Ceil(32*w/lw)), int(math.Ceil(14*h/lh))
-	patch := image.Rect(-dx, -dy, dx+1, dy+1).Add(center).Intersect(a.Bounds())
+	return patchEqual(a, b, patch)
+}
+
+func patchEqual(a, b image.Image, patch image.Rectangle) bool {
+	if patch.Empty() {
+		return false
+	}
+	switch ia := a.(type) {
+	case *image.YCbCr:
+		if ib, ok := b.(*image.YCbCr); ok && ia.SubsampleRatio == ib.SubsampleRatio {
+			pw := patch.Dx()
+			prevAC := -1
+			for y := patch.Min.Y; y < patch.Max.Y; y++ {
+				ay, by := ia.YOffset(patch.Min.X, y), ib.YOffset(patch.Min.X, y)
+				if !bytes.Equal(ia.Y[ay:ay+pw], ib.Y[by:by+pw]) {
+					return false
+				}
+				ac0 := ia.COffset(patch.Min.X, y)
+				if ac0 == prevAC {
+					continue
+				}
+				prevAC = ac0
+				cw := ia.COffset(patch.Max.X-1, y) - ac0 + 1
+				bc0 := ib.COffset(patch.Min.X, y)
+				if !bytes.Equal(ia.Cb[ac0:ac0+cw], ib.Cb[bc0:bc0+cw]) ||
+					!bytes.Equal(ia.Cr[ac0:ac0+cw], ib.Cr[bc0:bc0+cw]) {
+					return false
+				}
+			}
+			return true
+		}
+	case *image.RGBA:
+		if ib, ok := b.(*image.RGBA); ok {
+			pw4 := patch.Dx() * 4
+			for y := patch.Min.Y; y < patch.Max.Y; y++ {
+				ai, bi := ia.PixOffset(patch.Min.X, y), ib.PixOffset(patch.Min.X, y)
+				if !bytes.Equal(ia.Pix[ai:ai+pw4], ib.Pix[bi:bi+pw4]) {
+					return false
+				}
+			}
+			return true
+		}
+	case *image.Gray:
+		if ib, ok := b.(*image.Gray); ok {
+			pw := patch.Dx()
+			for y := patch.Min.Y; y < patch.Max.Y; y++ {
+				ai, bi := ia.PixOffset(patch.Min.X, y), ib.PixOffset(patch.Min.X, y)
+				if !bytes.Equal(ia.Pix[ai:ai+pw], ib.Pix[bi:bi+pw]) {
+					return false
+				}
+			}
+			return true
+		}
+	}
 	for y := patch.Min.Y; y < patch.Max.Y; y++ {
 		for x := patch.Min.X; x < patch.Max.X; x++ {
-			if a.At(x, y) != b.At(x, y) {
+			r1, g1, b1, a1 := a.At(x, y).RGBA()
+			r2, g2, b2, a2 := b.At(x, y).RGBA()
+			if r1 != r2 || g1 != g2 || b1 != b2 || a1 != a2 {
 				return false
 			}
 		}
 	}
-	return !patch.Empty()
+	return true
 }
 
 func normalize(s string) string {

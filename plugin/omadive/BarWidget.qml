@@ -24,13 +24,18 @@ BarWidget {
   property real forceLevel: -1
 
   readonly property bool online: forceState !== "" ? forceState !== "offline" : omadive.connected
-  // An idle daemon can be listening for speech, reconnecting or paused.
+  // An idle daemon can be listening for speech, reconnecting or muted ("paused").
+  // Daemon state "paused" means physical pointer takeover during a task, while
+  // continuous listening may still be live.
   // Leave the actual daemon state alone so the glow still follows speech.
   readonly property string liveState: {
     if (forceState !== "") return forceState
     if (!omadive.connected) return "offline"
     if (direct && omadive.listeningEnabled && !omadive.streamConnected
         && (omadive.state === "idle" || omadive.state === "listening")) return "connecting"
+    if (omadive.state === "paused")
+      return omadive.listeningEnabled && (!direct || omadive.streamConnected)
+        ? "pointer_paused_live" : "pointer_paused"
     if (omadive.state !== "idle" || !omadive.ready) return omadive.state
     if (!omadive.listeningEnabled) return "paused"
     return "listening"
@@ -43,13 +48,15 @@ BarWidget {
 
   readonly property string glyph: {
     switch (liveState) {
-    case "listening": return "\u{F036C}"      // md-microphone
-    case "paused": return "\u{F036D}"         // md-microphone_off
-    case "transcribing": return "\u{F006A}"   // md-autorenew
-    case "thinking": return "\u{F09D1}"       // md-brain
-    case "acting": return "\u{F0CFD}"         // md-cursor_default_click
-    case "error": return "\u{F05D6}"          // md-alert_circle_outline
-    default: return "\u{F167A}"               // md-robot_outline
+    case "listening": return "\u{F036C}"           // md-microphone
+    case "paused": return "\u{F036D}"              // md-microphone_off
+    case "pointer_paused":
+    case "pointer_paused_live": return "\u{F037D}" // md-mouse
+    case "transcribing": return "\u{F006A}"        // md-autorenew
+    case "thinking": return "\u{F09D1}"            // md-brain
+    case "acting": return "\u{F0CFD}"              // md-cursor_default_click
+    case "error": return "\u{F05D6}"               // md-alert_circle_outline
+    default: return "\u{F167A}"                    // md-robot_outline
     }
   }
 
@@ -69,6 +76,8 @@ BarWidget {
   readonly property color glyphColor: {
     switch (liveState) {
     case "listening": return Qt.alpha(accentColor, 0.65 + 0.35 * Math.min(1, micLevel * 1.6))
+    case "pointer_paused_live": return accentColor
+    case "pointer_paused": return baseColor
     case "transcribing": return accentColor
     case "thinking": return Qt.alpha(accentColor, 0.55 + 0.45 * breath)
     case "acting": return accentColor
@@ -175,15 +184,21 @@ BarWidget {
         spacing: Style.space(8)
 
         Row {
+          id: headerRow
+          width: parent.width
           spacing: Style.space(8)
           Text {
+            id: headerGlyph
             textFormat: Text.PlainText
             text: root.glyph
-            color: root.liveState === "offline" ? root.dimColor : root.glyphColor
+            color: root.liveState === "offline" ? root.dimColor
+              : root.liveState === "pointer_paused" ? Commons.Color.popups.text
+              : root.glyphColor
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.iconLarge
           }
           Text {
+            id: headerTitle
             textFormat: Text.PlainText
             text: "Omadive"
             color: Commons.Color.popups.text
@@ -193,6 +208,8 @@ BarWidget {
           }
           Text {
             textFormat: Text.PlainText
+            width: Math.max(0, headerRow.width - headerGlyph.implicitWidth - headerTitle.implicitWidth - headerRow.spacing * 2)
+            wrapMode: Text.Wrap
             text: root.online && !root.omadive.ready && root.forceState === "" && root.liveState !== "error"
               ? strings.t(root.direct ? "popup.directNotReady" : "popup.notReady") : root.stateLabel
             color: Commons.Color.popups.text

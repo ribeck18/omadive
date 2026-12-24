@@ -72,9 +72,10 @@ type Config struct {
 	CommandBarCmd  string `toml:"command_bar_command"`
 
 	// Drive mode
-	StopOnMouseMove bool `toml:"stop_on_mouse_move"`
-	CursorGlideMs   int  `toml:"cursor_glide_ms"` // pointer glide time for long moves; 0 = jump
-	HideCursor      bool `toml:"hide_cursor"`     // hide the real cursor while the companion's pointer drives
+	StopOnMouseMove bool   `toml:"stop_on_mouse_move"`
+	PointerSpeed    string `toml:"pointer_speed"`   // instant | fast | normal | slow
+	CursorGlideMs   int    `toml:"cursor_glide_ms"` // pointer glide time for long moves; 0 = jump
+	HideCursor      bool   `toml:"hide_cursor"`     // hide the real cursor while the companion's pointer drives
 
 	// Floating pill
 	PillEnabled  bool   `toml:"pill_enabled"`
@@ -116,6 +117,11 @@ var Characters = []string{"pill", "raindrop", "octagon", "dots"}
 // colors themselves live in the shell plugin (plugin/omadive/Looks.js).
 var Palettes = []string{"aurora", "iris", "signal", "ember", "bloom", "moss", "mono"}
 
+// PointerSpeeds are the supported pointer glide presets.
+var PointerSpeeds = []string{"instant", "fast", "normal", "slow"}
+
+const defaultPointerSpeed = "normal"
+
 // oneOf returns v (trimmed, lower-cased) if it is in list, else list[0].
 func oneOf(v string, list []string) string {
 	v = strings.ToLower(strings.TrimSpace(v))
@@ -138,13 +144,23 @@ func (c Config) CharacterName() string { return oneOf(c.Character, Characters) }
 // one of Palettes.
 func (c Config) PaletteName() string { return oneOf(c.Palette, Palettes) }
 
+// PointerSpeedName is the configured pointer speed preset, or "normal" if
+// unset or unknown.
+func (c Config) PointerSpeedName() string {
+	v := strings.ToLower(strings.TrimSpace(c.PointerSpeed))
+	if slices.Contains(PointerSpeeds, v) {
+		return v
+	}
+	return defaultPointerSpeed
+}
+
 func Default() Config {
 	home, _ := os.UserHomeDir()
 	return Config{
 		Provider:         Providers[0],
 		OpenAIModel:      "gpt-6.1-terra",
 		AlwaysLive:       true,
-		StreamFPSMax:     5,
+		StreamFPSMax:     30,
 		FastCursor:       true,
 		BaseURL:          "https://openrouter.ai/api/v1",
 		Model:            "anthropic/claude-haiku-5.5",
@@ -171,6 +187,7 @@ func Default() Config {
 		BindCommandBar:   "SUPER + ALT + J",
 		CommandBarCmd:    "omarchy-shell shell toggle omadive.panel",
 		StopOnMouseMove:  false,
+		PointerSpeed:     defaultPointerSpeed,
 		CursorGlideMs:    110,
 		HideCursor:       true,
 		PillEnabled:      true,
@@ -234,6 +251,7 @@ func decode(text string) (Config, error) {
 	}
 	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
 	c.OpenAIModel = strings.TrimSpace(c.OpenAIModel)
+	c.PointerSpeed = strings.ToLower(strings.TrimSpace(c.PointerSpeed))
 	// Previous versions wrote a conversational model into generated configs.
 	if strings.HasPrefix(c.OpenAIModel, "gpt-realtime") {
 		c.OpenAIModel = Default().OpenAIModel
@@ -260,6 +278,8 @@ func (c Config) validate() error {
 		return errors.New("stream_fps_idle must be zero or between 0.001 and stream_fps_max")
 	case c.MaxSteps < 0:
 		return errors.New("max_steps must be nonnegative (0 for unlimited)")
+	case !slices.Contains(PointerSpeeds, strings.ToLower(strings.TrimSpace(c.PointerSpeed))):
+		return fmt.Errorf("pointer_speed must be one of %s", strings.Join(PointerSpeeds, ", "))
 	}
 	return nil
 }

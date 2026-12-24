@@ -59,7 +59,7 @@ type responseTool struct {
 type responseRequest struct {
 	Model        string            `json:"model"`
 	ServiceTier  string            `json:"service_tier,omitempty"`
-	Instructions string            `json:"instructions"`
+	Instructions string            `json:"instructions,omitempty"`
 	Input        []any             `json:"input"`
 	Reasoning    map[string]string `json:"reasoning"`
 	Tools        []responseTool    `json:"tools,omitempty"`
@@ -136,12 +136,29 @@ type responseLink struct {
 	final   bool // the final wording has already been confirmed on this chain
 }
 
+type responseUsage struct {
+	InputTokens        *int `json:"input_tokens"`
+	OutputTokens       *int `json:"output_tokens"`
+	TotalTokens        *int `json:"total_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens     *int `json:"cached_tokens"`
+		CacheWriteTokens *int `json:"cache_write_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens *int `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
 type responseData struct {
 	ID, Status  string
 	ServiceTier string `json:"service_tier"`
-	Error       struct{ Code, Type string }
-	Output      []json.RawMessage
-	Incomplete  struct{ Reason string } `json:"incomplete_details"`
+	Reasoning   *struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
+	Usage      *responseUsage `json:"usage"`
+	Error      struct{ Code, Type string }
+	Output     []json.RawMessage
+	Incomplete struct{ Reason string } `json:"incomplete_details"`
 }
 
 func (c responsesClient) do(ctx context.Context, body responseRequest) (responseOutput, error) {
@@ -181,12 +198,8 @@ func (c responsesClient) decode(resp *http.Response) (responseData, error) {
 	var data responseData
 	// Never send error bodies (which can quote user input) to the daemon log.
 	err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data)
-	if resp.StatusCode != http.StatusOK || data.Error.Code != "" {
-		code := data.Error.Code
-		if code == "" {
-			code = data.Error.Type
-		}
-		return data, redactKey(fmt.Errorf("OpenAI Responses HTTP %d %s", resp.StatusCode, code), c.key)
+	if resp.StatusCode != http.StatusOK || data.Error.Code != "" || data.Error.Type != "" {
+		return data, httpFailure(resp.StatusCode, data.Error.Code, data.Error.Type, c.key)
 	}
 	if err != nil {
 		return data, fmt.Errorf("OpenAI Responses: %w", err)
@@ -197,6 +210,11 @@ func (c responsesClient) decode(resp *http.Response) (responseData, error) {
 // stream is do with calls handed to the sink as they are written. Once
 // out.begun is set, the caller must not repeat the request.
 func (c responsesClient) stream(ctx context.Context, body responseRequest, sink callSink) (out responseOutput, err error) {
+	calls := newCallReader(sink)
+	if calls.cmd != nil {
+		// Plaintext command sessions never send JSON function declarations.
+		body.Tools, body.ToolChoice = nil, ""
+	}
 	b, err := json.Marshal(struct {
 		responseRequest
 		Stream bool `json:"stream"`
@@ -208,12 +226,14 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	defer cancel(nil)
 	idle := time.AfterFunc(responseIdle, func() { cancel(errResponseIdle) })
 	defer idle.Stop()
-	calls := newCallReader(sink)
 	defer func() {
-		calls.report(&out)
 		if err != nil && errors.Is(context.Cause(ctx), errResponseIdle) {
 			err = errResponseIdle
 		}
+		if err != nil {
+			calls.abort(err)
+		}
+		calls.report(&out)
 	}()
 	resp, err := c.post(ctx, streamHTTP, b)
 	if err != nil {
@@ -230,6 +250,7 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	lines := bufio.NewScanner(resp.Body)
 	lines.Buffer(nil, 8<<20)
 	var data []byte
+	var responseID string
 	for lines.Scan() {
 		if line := lines.Bytes(); len(line) != 0 {
 			if field, ok := bytes.CutPrefix(line, []byte("data:")); ok {
@@ -247,17 +268,20 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 		if err != nil {
 			return out, errors.New("OpenAI Responses: malformed event")
 		}
+		if calls.cmd != nil && e.Response.ID != "" {
+			if responseID != "" && responseID != e.Response.ID {
+				return responseOutput{}, fmt.Errorf("%w: unexpected response ID", errInvalidOutput)
+			}
+			responseID = e.Response.ID
+		}
 		switch e.Type {
 		case "response.completed":
 			return calls.complete(e.Response)
 		case "response.incomplete":
 			return out, fmt.Errorf("%w: incomplete response", errInvalidOutput)
 		case "response.failed", "error":
-			code := e.Response.Error.Code
-			if code == "" {
-				code = e.Code
-			}
-			return out, redactKey(fmt.Errorf("OpenAI Responses failed %s", code), c.key)
+			code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
+			return out, httpFailure(http.StatusOK, code, firstNonEmpty(e.Response.Error.Type, e.Error.Type), c.key)
 		}
 		if err := calls.event(e); err != nil {
 			return out, err
@@ -296,6 +320,29 @@ func (data responseData) validated() (responseOutput, error) {
 	default:
 		out.timing.ServiceTier = "unspecified"
 	}
+	// Only log known reasoning effort levels.
+	var effort string
+	if data.Reasoning != nil {
+		effort = data.Reasoning.Effort
+	}
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh":
+		out.timing.Effort = effort
+	default:
+		out.timing.Effort = "unspecified"
+	}
+	if u := data.Usage; u != nil {
+		out.timing.InputTokens = observedCount(u.InputTokens)
+		out.timing.OutputTokens = observedCount(u.OutputTokens)
+		out.timing.TotalTokens = observedCount(u.TotalTokens)
+		if u.InputTokensDetails != nil {
+			out.timing.CachedTokens = observedCount(u.InputTokensDetails.CachedTokens)
+			out.timing.CacheWriteTokens = observedCount(u.InputTokensDetails.CacheWriteTokens)
+		}
+		if u.OutputTokensDetails != nil {
+			out.timing.ReasoningTokens = observedCount(u.OutputTokensDetails.ReasoningTokens)
+		}
+	}
 	// Validate the entire batch before any desktop action is exposed.
 	seen := make(map[string]bool)
 	for _, raw := range data.Output {
@@ -332,17 +379,68 @@ func (data responseData) validated() (responseOutput, error) {
 	return out, nil
 }
 
+func observedCount(n *int) *int {
+	if n == nil || *n < 0 {
+		return nil
+	}
+	v := *n
+	return &v
+}
+
+type commandParserSink interface {
+	commandParser() func(string) (Event, error)
+}
+
+func commandParserOf(sink callSink) func(string) (Event, error) {
+	if p, ok := sink.(commandParserSink); ok {
+		return p.commandParser()
+	}
+	return nil
+}
+
+type commandItem struct {
+	ID      string        `json:"id"`
+	Type    string        `json:"type"`
+	Role    string        `json:"role"`
+	Status  string        `json:"status"`
+	Phase   string        `json:"phase"`
+	Content []commandPart `json:"content"`
+}
+
+type commandPart struct {
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Refusal string `json:"refusal"`
+}
+
 // callReader turns the events of one response into calls for the sink. Both
 // transports share it. Without a sink it only validates the final output.
 type callReader struct {
-	sink  callSink
-	sent  time.Time
-	hold  time.Time // a steer may still replace this response
-	queue []*partialCall
-	seen  map[string]bool
-	begun []Event
-	open  *TextStream
-	first time.Duration
+	sink        callSink
+	cmd         *commandReader
+	sent        time.Time
+	hold        time.Time // a steer may still replace this response
+	sawText     bool
+	sawRefusal  bool
+	msgBound    bool
+	msgIndex    int
+	msgID       string
+	msgDone     bool
+	msgPhase    string
+	partBound   bool
+	partIndex   int
+	partDone    bool
+	hasDoneText bool
+	doneText    string
+	nonMsgIdx   map[int]bool
+	streamed    strings.Builder
+	heldText    strings.Builder
+	aborted     bool
+	queue       []*partialCall
+	seen        map[string]bool
+	begun       []Event
+	open        *TextStream
+	first       time.Duration
 }
 
 type partialCall struct {
@@ -357,7 +455,12 @@ type partialCall struct {
 }
 
 func newCallReader(sink callSink) *callReader {
-	return &callReader{sink: sink, sent: time.Now(), seen: make(map[string]bool)}
+	r := &callReader{sink: sink, sent: time.Now(), seen: make(map[string]bool)}
+	if parse := commandParserOf(sink); parse != nil {
+		r.cmd = newCommandReader(parse, sink)
+		r.nonMsgIdx = make(map[int]bool)
+	}
+	return r
 }
 
 // restart reads the response that replaces this one after a steer.
@@ -367,17 +470,399 @@ func (r *callReader) restart() *callReader {
 	return next
 }
 
+// abort notifies a plaintext command reader that the stream ended in error.
+func (r *callReader) abort(err error) {
+	if r.cmd != nil && !r.aborted {
+		r.aborted = true
+		r.cmd.abort(err)
+	}
+}
+
 // report keeps what has already been handed over on every way out.
 func (r *callReader) report(out *responseOutput) {
+	if r.cmd != nil {
+		out.begun = r.cmd.begun()
+		out.open = nil
+		out.first = r.cmd.first()
+		return
+	}
 	out.begun, out.open, out.first = r.begun, r.open, r.first
 }
 
+// hasBegun reports whether any call has already been exposed to the sink.
+func (r *callReader) hasBegun() bool {
+	if r.cmd != nil {
+		return len(r.cmd.begun()) != 0
+	}
+	return len(r.begun) != 0
+}
+
 // busy reports whether the model has started to write a call.
-func (r *callReader) busy() bool { return len(r.queue) != 0 || len(r.begun) != 0 }
+func (r *callReader) busy() bool {
+	if r.cmd != nil {
+		return r.sawText || len(r.cmd.begun()) != 0
+	}
+	return len(r.queue) != 0 || len(r.begun) != 0
+}
+
+func (r *callReader) failCmd(err error) error {
+	if !errors.Is(err, errInvalidOutput) {
+		err = fmt.Errorf("%w: %w", errInvalidOutput, err)
+	}
+	r.abort(err)
+	return err
+}
+
+func (r *callReader) flushHeld() error {
+	if r.cmd == nil || r.heldText.Len() == 0 {
+		return nil
+	}
+	held := r.heldText.String()
+	r.heldText.Reset()
+	r.streamed.WriteString(held)
+	if err := r.cmd.feed(held); err != nil {
+		return r.failCmd(err)
+	}
+	return nil
+}
+
+// afterMessage reports an event that follows the finished command message.
+// A second message often restates the first (phase commentary, then
+// final_answer) and nothing on the wire tells that from a continuation, so
+// running its lines could repeat a click. Only the event type, indexes and
+// known phases are reported, never IDs or text from the provider.
+func (r *callReader) afterMessage(e responseEvent, item commandItem) error {
+	phase := func(p string) string {
+		switch p {
+		case "commentary", "final_answer":
+			return p
+		case "":
+			return "unset"
+		}
+		return "unknown"
+	}
+	return fmt.Errorf("command stream event after message completed: %s output=%d phase=%s, completed output=%d phase=%s, same_id=%t",
+		e.Type, e.OutputIndex, phase(item.Phase), r.msgIndex, phase(r.msgPhase), item.ID != "" && item.ID == r.msgID)
+}
+
+func (r *callReader) bindCommandMessage(e responseEvent, item commandItem) error {
+	outputIndex, itemID := e.OutputIndex, item.ID
+	if outputIndex < 0 {
+		return r.failCmd(errors.New("negative output index in command stream"))
+	}
+	if r.nonMsgIdx[outputIndex] {
+		return r.failCmd(errors.New("command stream output index collides with non-message item"))
+	}
+	if r.msgDone {
+		return r.failCmd(r.afterMessage(e, item))
+	}
+	if r.msgBound {
+		if outputIndex != r.msgIndex {
+			return r.failCmd(errors.New("interleaved output items in command stream"))
+		}
+		if r.msgID != "" && itemID != "" && itemID != r.msgID {
+			return r.failCmd(errors.New("mismatched item ID in command stream"))
+		}
+		if r.msgID == "" && itemID != "" {
+			r.msgID = itemID
+		}
+		return nil
+	}
+	r.msgBound = true
+	r.msgIndex = outputIndex
+	r.msgID = itemID
+	return nil
+}
+
+func (r *callReader) bindCommandPart(contentIndex int, allowDone bool) error {
+	if contentIndex < 0 {
+		return r.failCmd(errors.New("negative content index in command stream"))
+	}
+	if r.sawRefusal {
+		return r.failCmd(errors.New("refusal interleaved with command text"))
+	}
+	if r.partDone && !allowDone {
+		return r.failCmd(errors.New("command text after content part completed"))
+	}
+	if r.partBound {
+		if contentIndex != r.partIndex {
+			return r.failCmd(errors.New("interleaved content parts in command stream"))
+		}
+		return nil
+	}
+	if contentIndex != 0 {
+		return r.failCmd(errors.New("unexpected content index in command stream"))
+	}
+	r.partBound = true
+	r.partIndex = contentIndex
+	return nil
+}
+
+func (r *callReader) validateMessageParts(parts []commandPart, done bool) (text string, hasText, hasRefusal bool, textIdx int, err error) {
+	var textCount, refusalCount int
+	for i, part := range parts {
+		switch part.Type {
+		case "output_text":
+			textCount++
+			if textCount > 1 {
+				return "", false, false, 0, errors.New("multiple output_text parts in command response")
+			}
+			textIdx = i
+			text = part.Text
+		case "refusal":
+			refusalCount++
+		default:
+			return "", false, false, 0, fmt.Errorf("unexpected content part %q in command response", part.Type)
+		}
+	}
+	hasText = textCount > 0
+	hasRefusal = refusalCount > 0
+	if hasRefusal || r.sawRefusal {
+		if hasText || r.sawText || r.partBound {
+			return "", false, false, 0, errors.New("refusal interleaved with command text")
+		}
+		if done && !hasRefusal {
+			return "", false, false, 0, errors.New("missing streamed refusal in completed message")
+		}
+		return "", false, hasRefusal, 0, nil
+	}
+	if !hasText {
+		if done && (r.sawText || r.partBound) {
+			return "", false, false, 0, errors.New("missing streamed output_text in completed message")
+		}
+		return "", false, false, 0, nil
+	}
+	if r.partBound && textIdx != r.partIndex {
+		return "", false, false, 0, errors.New("content index does not match streamed command part")
+	}
+	seen := r.streamed.String() + r.heldText.String()
+	if seen != "" && !strings.HasPrefix(text, seen) {
+		return "", false, false, 0, errors.New("streamed text changed")
+	}
+	if done && r.hasDoneText && text != r.doneText {
+		return "", false, false, 0, errors.New("completed text does not match done event")
+	}
+	return text, true, false, textIdx, nil
+}
+
+func (r *callReader) commandEvent(e responseEvent) error {
+	switch e.Type {
+	case "response.output_text.delta":
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
+			return err
+		}
+		if err := r.bindCommandPart(e.ContentIndex, false); err != nil {
+			return err
+		}
+		if e.Delta == "" {
+			return nil
+		}
+		r.sawText = true
+		if time.Now().Before(r.hold) {
+			r.heldText.WriteString(e.Delta)
+			return nil
+		}
+		if err := r.flushHeld(); err != nil {
+			return err
+		}
+		r.streamed.WriteString(e.Delta)
+		if err := r.cmd.feed(e.Delta); err != nil {
+			return r.failCmd(err)
+		}
+	case "response.output_text.done":
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
+			return err
+		}
+		if err := r.bindCommandPart(e.ContentIndex, true); err != nil {
+			return err
+		}
+		seen := r.streamed.String() + r.heldText.String()
+		if seen != "" && !strings.HasPrefix(e.Text, seen) {
+			return r.failCmd(errors.New("output_text.done does not match streamed text"))
+		}
+		if r.hasDoneText && e.Text != r.doneText {
+			return r.failCmd(errors.New("output_text.done changed text"))
+		}
+		r.partDone = true
+		r.hasDoneText = true
+		r.doneText = e.Text
+	case "response.content_part.added", "response.content_part.done":
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
+			return err
+		}
+		var part commandPart
+		if err := json.Unmarshal(e.Part, &part); err != nil {
+			return r.failCmd(err)
+		}
+		isDone := e.Type == "response.content_part.done"
+		switch part.Type {
+		case "output_text":
+			if err := r.bindCommandPart(e.ContentIndex, isDone); err != nil {
+				return err
+			}
+			if isDone {
+				seen := r.streamed.String() + r.heldText.String()
+				if seen != "" && !strings.HasPrefix(part.Text, seen) {
+					return r.failCmd(errors.New("content_part.done does not match streamed text"))
+				}
+				if r.hasDoneText && part.Text != r.doneText {
+					return r.failCmd(errors.New("content_part.done does not match output_text.done"))
+				}
+				r.partDone = true
+				r.hasDoneText = true
+				r.doneText = part.Text
+			}
+		case "refusal":
+			if e.ContentIndex < 0 {
+				return r.failCmd(errors.New("negative content index in command stream"))
+			}
+			if r.sawText || r.partBound {
+				return r.failCmd(errors.New("refusal interleaved with command text"))
+			}
+			r.sawRefusal = true
+		default:
+			return r.failCmd(fmt.Errorf("unexpected content part %q in command stream", part.Type))
+		}
+	case "response.refusal.delta", "response.refusal.done":
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
+			return err
+		}
+		if e.ContentIndex < 0 {
+			return r.failCmd(errors.New("negative content index in command stream"))
+		}
+		if r.sawText || r.partBound {
+			return r.failCmd(errors.New("refusal interleaved with command text"))
+		}
+		r.sawRefusal = true
+	case "response.output_item.added", "response.output_item.done":
+		if e.OutputIndex < 0 {
+			return r.failCmd(errors.New("negative output index in command stream"))
+		}
+		var item commandItem
+		if err := json.Unmarshal(e.Item, &item); err != nil {
+			return r.failCmd(err)
+		}
+		isDone := e.Type == "response.output_item.done"
+		switch item.Type {
+		case "reasoning":
+			if r.msgBound && e.OutputIndex == r.msgIndex {
+				return r.failCmd(errors.New("reasoning item collides with command message index"))
+			}
+			if isDone {
+				if item.Status != "" && item.Status != "completed" {
+					return r.failCmd(fmt.Errorf("incomplete reasoning item %q", item.Status))
+				}
+			} else if item.Status != "" && item.Status != "in_progress" && item.Status != "completed" {
+				return r.failCmd(fmt.Errorf("invalid reasoning item status %q", item.Status))
+			}
+			r.nonMsgIdx[e.OutputIndex] = true
+		case "message":
+			if item.Role != "" && item.Role != "assistant" {
+				return r.failCmd(fmt.Errorf("unexpected message role %q in command stream", item.Role))
+			}
+			if isDone {
+				if item.Status != "" && item.Status != "completed" {
+					return r.failCmd(fmt.Errorf("incomplete message item %q", item.Status))
+				}
+			} else if item.Status != "" && item.Status != "in_progress" && item.Status != "completed" {
+				return r.failCmd(fmt.Errorf("invalid message item status %q", item.Status))
+			}
+			if err := r.bindCommandMessage(e, item); err != nil {
+				return err
+			}
+			text, hasText, hasRefusal, textIdx, err := r.validateMessageParts(item.Content, isDone)
+			if err != nil {
+				return r.failCmd(err)
+			}
+			if hasRefusal {
+				r.sawRefusal = true
+			}
+			if hasText {
+				if !r.partBound {
+					r.partBound = true
+					r.partIndex = textIdx
+				}
+				if isDone {
+					r.partDone = true
+					r.hasDoneText = true
+					r.doneText = text
+				}
+			}
+			if isDone {
+				r.msgDone, r.msgPhase = true, item.Phase
+			}
+		default:
+			return r.failCmd(fmt.Errorf("unexpected output item %q in command stream", item.Type))
+		}
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done":
+		return r.failCmd(errors.New("unexpected function call in command stream"))
+	}
+	return nil
+}
+
+func (r *callReader) extractCommandText(items []json.RawMessage) (string, error) {
+	var msgCount int
+	var boundIdx int
+	var boundItem commandItem
+	for idx, raw := range items {
+		var item commandItem
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return "", err
+		}
+		switch item.Type {
+		case "reasoning":
+			if item.Status != "" && item.Status != "completed" {
+				return "", fmt.Errorf("incomplete reasoning item %q", item.Status)
+			}
+			if r.msgBound && idx == r.msgIndex {
+				return "", errors.New("output index collision with reasoning item")
+			}
+		case "message":
+			if item.Role != "" && item.Role != "assistant" {
+				return "", fmt.Errorf("unexpected message role %q", item.Role)
+			}
+			if item.Status != "" && item.Status != "completed" {
+				return "", fmt.Errorf("incomplete message item %q", item.Status)
+			}
+			msgCount++
+			if msgCount > 1 {
+				return "", errors.New("multiple message items in command response")
+			}
+			boundIdx, boundItem = idx, item
+		default:
+			return "", fmt.Errorf("unexpected output item %q in command response", item.Type)
+		}
+	}
+	if msgCount == 0 {
+		if r.msgBound || r.sawText || r.sawRefusal {
+			return "", errors.New("missing streamed message in completed response")
+		}
+		return "", nil
+	}
+	if r.msgBound {
+		if boundIdx != r.msgIndex {
+			return "", fmt.Errorf("completed message index %d does not match streamed %d", boundIdx, r.msgIndex)
+		}
+		if r.msgID != "" && boundItem.ID != "" && boundItem.ID != r.msgID {
+			return "", errors.New("completed message ID does not match streamed item")
+		}
+	}
+	text, hasText, _, _, err := r.validateMessageParts(boundItem.Content, true)
+	if err != nil {
+		return "", err
+	}
+	if !hasText {
+		return "", nil
+	}
+	return text, nil
+}
 
 func (r *callReader) event(e responseEvent) error {
 	if r.sink == nil {
 		return nil
+	}
+	if r.cmd != nil {
+		return r.commandEvent(e)
 	}
 	i := slices.IndexFunc(r.queue, func(c *partialCall) bool { return c.index == e.OutputIndex })
 	switch e.Type {
@@ -504,7 +989,31 @@ func (r *callReader) advance() {
 func (r *callReader) complete(data responseData) (responseOutput, error) {
 	out, err := data.validated()
 	if err != nil {
-		return out, fmt.Errorf("%w: %w", errInvalidOutput, err)
+		err = fmt.Errorf("%w: %w", errInvalidOutput, err)
+		r.abort(err)
+		r.report(&out)
+		return out, err
+	}
+	if r.cmd != nil {
+		fail := func(err error) (responseOutput, error) {
+			out.calls = nil
+			err = r.failCmd(err)
+			r.report(&out)
+			return out, err
+		}
+		if len(out.calls) != 0 {
+			return fail(errors.New("unexpected function call in command stream"))
+		}
+		text, err := r.extractCommandText(data.Output)
+		if err != nil {
+			return fail(err)
+		}
+		calls, err := r.cmd.complete(text)
+		if err != nil {
+			return fail(err)
+		}
+		out.calls = calls
+		return out, nil
 	}
 	for i, e := range r.begun {
 		if i >= len(out.calls) || out.calls[i].ID != e.ID || out.calls[i].Name != e.Name {

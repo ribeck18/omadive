@@ -42,7 +42,7 @@ Usage:
   omadive ask <text>          run a typed request
   omadive stop                stop the current task and pause listening
   omadive config              bring the settings file up to date and print its path
-  omadive config-reload       apply desktop preferences, window workspace, pill and cursor settings
+  omadive config-reload       apply desktop preferences, openai_fast_mode, window workspace, pill and cursor settings
   omadive status [--json]     show the daemon state
   omadive watch               print the live event stream
   omadive models [download]   check or download speech models for OpenRouter
@@ -437,18 +437,7 @@ func setup() error {
 		fmt.Println("✓ keyboard/mouse access (/dev/uinput)")
 	}
 
-	if cfg.StopOnMouseMove {
-		switch readable, unreadable := input.PointerAccess(); {
-		case len(unreadable) > 0:
-			fmt.Printf("✗ can't read %s, so Omadive may stop by mistake when Hyprland moves the cursor\n", strings.Join(unreadable, ", "))
-			fmt.Println("  Install the package (it ships a udev rule), then run: sudo udevadm trigger --subsystem-match=input")
-			fmt.Println("  (or log out and back in).")
-		case len(readable) > 0:
-			fmt.Printf("✓ mouse access (%s)\n", strings.Join(readable, ", "))
-		default:
-			fmt.Println("✗ no mouse or touchpad found: moving the cursor yourself is detected by its position only")
-		}
-	}
+	reportPointerAccess(os.Stdout, cfg, input.PointerAccess)
 
 	// Bar plugin
 	if err := pluginInstall(); err != nil {
@@ -468,6 +457,31 @@ func setup() error {
 		return start()
 	}
 	return nil
+}
+
+func reportPointerAccess(w io.Writer, cfg config.Config, pointerAccess func() (readable, unreadable []string)) {
+	if !cfg.StopOnMouseMove && cfg.Provider != "openai" {
+		return
+	}
+	readable, unreadable := pointerAccess()
+	switch {
+	case len(unreadable) > 0:
+		if cfg.Provider == "openai" {
+			fmt.Fprintf(w, "✗ can't read %s; cursor-position fallback can miss stationary clicks, scrolls and button holds\n", strings.Join(unreadable, ", "))
+		} else {
+			fmt.Fprintf(w, "✗ can't read %s, so Omadive may stop by mistake when Hyprland moves the cursor\n", strings.Join(unreadable, ", "))
+		}
+		fmt.Fprintln(w, "  Install the package (it ships a udev rule), then run: sudo udevadm trigger --subsystem-match=input")
+		fmt.Fprintln(w, "  (or log out and back in).")
+	case len(readable) > 0:
+		fmt.Fprintf(w, "✓ mouse access (%s)\n", strings.Join(readable, ", "))
+	default:
+		if cfg.Provider == "openai" {
+			fmt.Fprintln(w, "✗ no mouse or touchpad found: cursor-position fallback can miss stationary clicks, scrolls and button holds")
+		} else {
+			fmt.Fprintln(w, "✗ no mouse or touchpad found: moving the cursor yourself is detected by its position only")
+		}
+	}
 }
 
 func models(download bool) error {

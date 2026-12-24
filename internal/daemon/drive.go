@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"log"
 	"math"
 	"os"
@@ -54,6 +55,40 @@ func flightMs(dist float64, least int) int {
 	return int(min(maxFlight, max(float64(least), 90+0.17*dist)))
 }
 
+func pointerSpeedScale(speed string) float64 {
+	switch speed {
+	case "instant":
+		return 0
+	case "fast":
+		return 0.5
+	case "slow":
+		return 1.8
+	default:
+		return 1
+	}
+}
+
+func flightMsFor(dist float64, least int, speed string) int {
+	scale := pointerSpeedScale(speed)
+	if scale == 0 {
+		return 0
+	}
+	return int(math.Round(float64(flightMs(dist, least)) * scale))
+}
+
+func glideMsFor(dist float64, maxMs int, speed string) int {
+	if maxMs <= 0 || dist < 6 {
+		return 0
+	}
+	scale := pointerSpeedScale(speed)
+	if scale == 0 {
+		return 0
+	}
+	scaledMax := max(1, int(math.Round(float64(maxMs)*scale)))
+	scaledMin := max(1, int(math.Round(45*scale)))
+	return int(math.Min(float64(scaledMax), math.Max(float64(scaledMin), dist*0.1*scale)))
+}
+
 // drawing reports whether an overlay is there to animate anything.
 func (d *Daemon) drawing() bool {
 	d.mu.Lock()
@@ -98,7 +133,10 @@ func (g *glidePointer) fly(x, y, short float64, least int) time.Duration {
 		k := (dist - short) / dist
 		x, y, dist = fx+(x-fx)*k, fy+(y-fy)*k, dist-short
 	}
-	ms := flightMs(dist, least)
+	g.d.mu.Lock()
+	speed := g.d.cfg.PointerSpeedName()
+	g.d.mu.Unlock()
+	ms := flightMsFor(dist, least, speed)
 	if dist < 2 {
 		ms = 0
 	}
@@ -125,18 +163,34 @@ func (g *glidePointer) MoveUnpublished(x, y float64) error {
 	return g.h.MoveCursor(x, y)
 }
 
+// ShowPosition animates the drawn pointer onto the target without blocking
+// checked clicks on the overlay animation.
 func (g *glidePointer) ShowPosition(x, y float64) time.Duration {
-	return g.fly(x, y, 0, landingMs)
+	g.fly(x, y, 0, landingMs)
+	return 0
 }
 
 func (g *glidePointer) MoveCursor(x, y float64) error {
+	return g.MoveCursorContext(context.Background(), x, y)
+}
+
+func (g *glidePointer) MoveCursorContext(ctx context.Context, x, y float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	g.d.beginDrive()
 	g.d.mu.Lock()
-	fast, maxMs := g.d.cfg.Direct() && g.d.cfg.FastCursor, g.d.cfg.CursorGlideMs
+	fast, maxMs, speed := g.d.cfg.Direct() && g.d.cfg.FastCursor, g.d.cfg.CursorGlideMs, g.d.cfg.PointerSpeedName()
 	g.d.mu.Unlock()
-	if fast {
+	if fast || speed == "instant" {
 		// Warp exactly once. Publish queues to subscribers without waiting for
 		// the overlay to render, preserving move order even during a drag.
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		if err := g.h.MoveCursor(x, y); err != nil {
 			return err
 		}
@@ -144,26 +198,47 @@ func (g *glidePointer) MoveCursor(x, y float64) error {
 		return nil
 	}
 	fx, fy, err := g.h.CursorPos()
+	if cerr := context.Cause(ctx); cerr != nil {
+		return cerr
+	}
 	dist := math.Hypot(x-fx, y-fy)
-	if err != nil || maxMs <= 0 || dist < 6 {
+	ms := glideMsFor(dist, maxMs, speed)
+	if err != nil || ms <= 0 {
+		if cerr := context.Cause(ctx); cerr != nil {
+			return cerr
+		}
 		g.d.publishCursor(x, y, 0)
 		return g.h.MoveCursor(x, y)
 	}
-	// Short hops are quicker: ~0.1 ms per px, between 45 ms and the cap.
-	ms := int(math.Min(float64(maxMs), math.Max(45, dist*0.1)))
 	g.d.publishCursor(x, y, ms)
 	const frame = 8 * time.Millisecond
 	steps := max(1, ms/int(frame/time.Millisecond))
 	t0 := time.Now()
+	timer := time.NewTimer(0)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
 	for i := 1; i < steps; i++ {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		t := float64(i) / float64(steps)
 		e := 1 - math.Pow(1-t, 3) // ease-out cubic
 		if err := g.h.MoveCursor(fx+(x-fx)*e, fy+(y-fy)*e); err != nil {
 			break
 		}
 		if wait := time.Duration(i)*frame - time.Since(t0); wait > 0 {
-			time.Sleep(wait)
+			timer.Reset(wait)
+			select {
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			case <-timer.C:
+			}
 		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
 	return g.h.MoveCursor(x, y)
 }
@@ -305,6 +380,9 @@ const warpSlack = 3
 // focus leaves the cursor wherever the user put it, so it still counts, which
 // is why this does not simply forgive any move near a focus event.
 func (d *Daemon) atWarpTarget() bool {
+	if d.hypr == nil {
+		return false
+	}
 	x, y, err := d.hypr.CursorPos()
 	if err != nil {
 		return false

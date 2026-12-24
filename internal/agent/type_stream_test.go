@@ -42,7 +42,7 @@ func TestTypeStreamTypesBeforeTheEnd(t *testing.T) {
 		p, s := newTypist(), stream.NewTextStream()
 		done := make(chan error, 1)
 		go func() {
-			typed, end, err := p.run.typeStream(t.Context(), s, nil)
+			typed, end, err := p.run.typeStream(t.Context(), s, nil, nil)
 			if typed != "Once upon\na time\n\nend\n" || !end.Submit || !end.Last {
 				t.Errorf("%q %+v", typed, end)
 			}
@@ -86,7 +86,7 @@ func TestTypeStreamHoldsRepeats(t *testing.T) {
 					}
 					s.Finish(stream.TextEnd{Submit: tc.submit})
 				}()
-				typed, _, err := p.run.typeStream(t.Context(), s, []string{"hello\n", "help"})
+				typed, _, err := p.run.typeStream(t.Context(), s, []string{"hello\n", "help"}, nil)
 				if !errors.Is(err, tc.err) || typed != tc.want || p.text() != tc.want {
 					t.Fatalf("%q %q %v", typed, p.text(), err)
 				}
@@ -101,7 +101,7 @@ func TestTypeStreamStops(t *testing.T) {
 		p, s := newTypist(), stream.NewTextStream()
 		p.onType = func() { p.window.Address = "b" }
 		s.Append(long)
-		typed, _, err := p.run.typeStream(t.Context(), s, nil)
+		typed, _, err := p.run.typeStream(t.Context(), s, nil, nil)
 		if typed != long[:typePiece] || len(p.pieces) != 1 || err == nil || !strings.Contains(err.Error(), "64 characters") {
 			t.Fatal(typed, err)
 		}
@@ -111,7 +111,7 @@ func TestTypeStreamStops(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		p.onType = cancel
 		s.Append(long)
-		if typed, _, err := p.run.typeStream(ctx, s, nil); len(typed) != typePiece || !errors.Is(err, context.Canceled) {
+		if typed, _, err := p.run.typeStream(ctx, s, nil, nil); len(typed) != typePiece || !errors.Is(err, context.Canceled) {
 			t.Fatal(typed, err)
 		}
 	})
@@ -121,7 +121,7 @@ func TestTypeStreamStops(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			s.Append("half")
-			if typed, _, err := p.run.typeStream(ctx, s, nil); typed != "half" || !errors.Is(err, context.DeadlineExceeded) {
+			if typed, _, err := p.run.typeStream(ctx, s, nil, nil); typed != "half" || !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatal(typed, err)
 			}
 		})
@@ -131,7 +131,7 @@ func TestTypeStreamStops(t *testing.T) {
 		lost := errors.New("connection lost")
 		s.Append(long)
 		s.Finish(stream.TextEnd{Err: lost})
-		typed, _, err := p.run.typeStream(t.Context(), s, nil)
+		typed, _, err := p.run.typeStream(t.Context(), s, nil, nil)
 		if typed != long || !errors.Is(err, lost) || !strings.Contains(err.Error(), `200 characters, ending in "`+long[:40]+`"`) {
 			t.Fatal(typed, err)
 		}
@@ -139,8 +139,44 @@ func TestTypeStreamStops(t *testing.T) {
 	t.Run("nothing written", func(t *testing.T) {
 		p, s := newTypist(), stream.NewTextStream()
 		s.Finish(stream.TextEnd{Err: context.Canceled})
-		if typed, _, err := p.run.typeStream(t.Context(), s, nil); typed != "" || err == nil || !slices.Equal(p.pieces, nil) {
+		if typed, _, err := p.run.typeStream(t.Context(), s, nil, nil); typed != "" || err == nil || !slices.Equal(p.pieces, nil) {
 			t.Fatal(typed, err)
 		}
 	})
+}
+
+func TestStopCaptionHoldsInFlightTyping(t *testing.T) {
+	for _, cancelSpeech := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			p, s := newTypist(), stream.NewTextStream()
+			var hold stopHold
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := p.run.typeStream(ctx, s, nil, &hold)
+				done <- err
+			}()
+			s.Append("one")
+			synctest.Wait()
+			hold.hold()
+			s.Append(" two")
+			s.Finish(stream.TextEnd{Submit: true})
+			synctest.Wait()
+			if p.text() != "one" {
+				t.Fatalf("typed through stop caption: %q", p.text())
+			}
+			if cancelSpeech {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) || p.text() != "one" {
+					t.Fatalf("text after stop %q, err=%v", p.text(), err)
+				}
+			} else {
+				hold.release()
+				if err := <-done; err != nil || p.text() != "one two\n" {
+					t.Fatalf("text after resuming %q, err=%v", p.text(), err)
+				}
+			}
+		})
+	}
 }

@@ -44,21 +44,26 @@ func TestWaylandClickSprint(t *testing.T) {
 	t.Run("GeminiWire", func(t *testing.T) {
 		detector := clickbench.NewDetector(0)
 		defer detector.Close()
-		runSprint(t, duration, standard, stream.Gemini{URL: detector.URL})
+		runSprint(t, duration, standard, 5, stream.Gemini{URL: detector.URL})
 	})
 	t.Run("OpenAIWire", func(t *testing.T) {
 		detector := clickbench.NewOpenAIDetector(0)
 		defer detector.Close()
-		runSprint(t, duration, standard, stream.OpenAI{ResponsesURL: detector.URL})
+		runSprint(t, duration, standard, 5, stream.OpenAI{ResponsesURL: detector.URL})
+	})
+	t.Run("OpenAIWire30FPS", func(t *testing.T) {
+		detector := clickbench.NewOpenAIDetector(0)
+		defer detector.Close()
+		runSprint(t, duration, standard, 30, stream.OpenAI{ResponsesURL: detector.URL})
 	})
 	t.Run("HiDPI", func(t *testing.T) {
 		detector := clickbench.NewDetector(0)
 		defer detector.Close()
-		runSprint(t, duration, hidpi, stream.Gemini{URL: detector.URL})
+		runSprint(t, duration, hidpi, 5, stream.Gemini{URL: detector.URL})
 	})
 }
 
-func runSprint(t *testing.T, duration time.Duration, monitor hypr.Monitor, provider stream.Provider) {
+func runSprint(t *testing.T, duration time.Duration, monitor hypr.Monitor, fps float64, provider stream.Provider) {
 	pointer, browser, id := desktop(t, monitor)
 
 	// The loopback detector sees only JPEGs. It has no access to the
@@ -70,7 +75,7 @@ func runSprint(t *testing.T, duration time.Duration, monitor hypr.Monitor, provi
 		t.Fatal(err)
 	}
 	defer session.Close()
-	capture := nativeCapture(t, monitor)
+	capture := nativeCaptureFPS(t, monitor, fps)
 	defer capture.Close()
 	text := make(chan string, 1)
 	started := false
@@ -159,8 +164,13 @@ func runSprint(t *testing.T, duration time.Duration, monitor hypr.Monitor, provi
 
 func nativeCapture(t *testing.T, monitor hypr.Monitor) screen.Stream {
 	t.Helper()
+	return nativeCaptureFPS(t, monitor, 5)
+}
+
+func nativeCaptureFPS(t *testing.T, monitor hypr.Monitor, fps float64) screen.Stream {
+	t.Helper()
 	return screen.NewStream(screen.StreamOptions{
-		FPSMax: 5,
+		FPSMax: fps,
 		FocusedMonitor: func() (hypr.Monitor, error) {
 			return monitor, nil
 		},

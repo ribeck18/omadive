@@ -7,12 +7,15 @@ One manifest, three kinds:
 
 | kind | entry | what it is |
 |---|---|---|
-| `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor, the reply card (`ReplyCard.qml`) and the floating pill (`Pill.qml`) |
+| `service` | `Service.qml` | the single connection to the daemon, plus the drive-mode glow (`Glow.qml`) on every monitor, the reply card (`ReplyCard.qml`) and the floating pill (`Pill.qml`) and click-through drawings (`Annotations.qml`) |
 | `bar-widget` | `BarWidget.qml` | status glyph and popup (provider, stream health, transcript, reply, listening switch, Stop, Start) |
 | `overlay` | `CommandBar.qml` | typed command bar |
 
-The service subscribes once (`{"v":1,"cmd":"subscribe"}`) and parses the pushed
-NDJSON events; nothing polls a running daemon. While the daemon is down it
+The service subscribes once with `{"v":1,"cmd":"subscribe","annotations":true}`
+and parses pushed NDJSON events. This tells the daemon that temporary
+annotations can be shown. Each monitor renders only its own drawings.
+The overlay lets pointer input through and clears drawings on expiry,
+a clear command or a disconnect. While the daemon is down it
 reconnects with backoff (0.5 s doubling to 8 s). `OMADIVE_SOCKET` overrides the
 socket path (default `$XDG_RUNTIME_DIR/omadive/control.sock`).
 
@@ -20,6 +23,11 @@ Omadive listens continuously by default. A microphone icon means it's ready
 for speech. Click **Stop** or right-click the glyph to cancel the current task
 and pause listening. A crossed microphone shows the pause. You can still
 **Type a command**. Switch **Listen continuously** back on to resume.
+
+With OpenAI, moving, clicking or scrolling the physical mouse during a task
+temporarily hands control back to you. It keeps listening if the microphone
+was on. After two seconds of stillness the task resumes from a new image.
+Use **Stop** to prevent it from resuming.
 
 When the plugin is linked to a checkout, **Start** uses the newer executable
 from `bin/omadive` or `omadive` in that checkout. Packaged plugins and
