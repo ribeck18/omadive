@@ -3,9 +3,11 @@ package stream
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -371,6 +373,179 @@ func TestFastLoopReconcilesAfterTheLastWait(t *testing.T) {
 	r.replies <- waits
 	wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged, "mute the sound")
 	r.noLook("asked once")
+}
+
+// continueAfterDone ends a spoken request early and then lets it ask for more.
+func (p *lookScript) continueAfterDone() {
+	p.t.Helper()
+	fastSpeakStart(p.t, p.openAISession, "u1")
+	p.heardLive("u1", "Arm the round")
+	p.must(p.RespondLive(p.ctx, LiveRequest{ID: "u1", Revision: 1, Text: "Arm the round", JPEG: []byte("A")}))
+	l := receive(p.t, p.looks)
+	p.end(l, does("", "click Arm", "done")(l.decision), nil)
+	for range 2 {
+		e := fastWaitEvent(p.t, p.openAISession, EventToolCall)
+		p.must(p.SendToolResult(p.ctx, e.ID, e.Name, "ok", true))
+	}
+	fastSpeakCommit(p.t, p.openAISession, "u1")
+	fastSpeakFinal(p.t, p.openAISession, "u1", "Arm the round and mute the sound")
+	p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+}
+
+// The screen can be back at a picture that an earlier look has covered. No new
+// look is due then, so the extra one must not count on it.
+func TestFastLoopReconcilesOnCoveredScreen(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		outstanding bool
+		lastIsA     bool
+	}{
+		{"older look ends first", true, false},
+		{"older look ends last", true, true},
+		{"ordinary wait", false, false},
+		{"ordinary wait, older look ends last", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := scriptLooks(t)
+			show := func(jpeg string) {
+				t.Helper()
+				p.must(p.SendFrame(p.ctx, []byte(jpeg)))
+			}
+			still := func(why string) {
+				t.Helper()
+				select {
+				case l := <-p.looks:
+					t.Fatalf("%s, but looked at %q", why, l.jpeg)
+				case <-time.After(30 * time.Millisecond):
+				}
+			}
+			show("A")
+			if c.outstanding {
+				p.continueAfterDone()
+			} else {
+				p.must(p.SendText(p.ctx, "mute the sound when it starts"))
+			}
+			first := receive(t, p.looks)
+			time.Sleep(2 * fastLookInterval)
+			show("B")
+			last := receive(t, p.looks)
+			if string(first.jpeg) != "A" || string(last.jpeg) != "B" {
+				t.Fatalf("looked at %q and %q", first.jpeg, last.jpeg)
+			}
+			show("A")
+			if c.lastIsA {
+				first, last = last, first
+			}
+			p.yield(first)
+			still("another look is still open")
+			p.yield(last)
+			if c.outstanding {
+				extra := receive(t, p.looks)
+				if string(extra.jpeg) != "A" || lookEffort(extra) != fastEffortLow {
+					t.Fatalf("extra look at %q, effort %q", extra.jpeg, lookEffort(extra))
+				}
+				wantAll(t, "extra look", lastMessage(t, extra.request.Input), nudged, "mute the sound")
+				p.yield(extra)
+			}
+			for _, jpeg := range []string{"A", "B", "A"} {
+				show(jpeg)
+				still("nothing new")
+			}
+			show("C")
+			fresh := receive(t, p.looks)
+			if string(fresh.jpeg) != "C" || lookEffort(fresh) != fastEffortNone {
+				t.Fatalf("fresh look at %q, effort %q", fresh.jpeg, lookEffort(fresh))
+			}
+			wantNone(t, "fresh look", lastMessage(t, fresh.request.Input), nudged)
+		})
+	}
+}
+
+// The last wait leaves a changed screen to the look scheduled for it. If the
+// screen changes back first, that look never starts.
+func TestFastLoopReconcilesWhenScheduledLookIsDropped(t *testing.T) {
+	for _, outstanding := range []bool{true, false} {
+		t.Run(fmt.Sprint("outstanding=", outstanding), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := scriptLooks(t)
+				fastLookInterval = 300 * time.Millisecond // restored by scriptLooks
+				show := func(jpeg string) {
+					t.Helper()
+					p.must(p.SendFrame(p.ctx, []byte(jpeg)))
+				}
+				still := func(why string, wait time.Duration) {
+					t.Helper()
+					time.Sleep(wait)
+					synctest.Wait()
+					if len(p.looks) > 0 {
+						t.Fatalf("%s, but looked at %q", why, (<-p.looks).jpeg)
+					}
+				}
+				show("A")
+				if outstanding {
+					p.continueAfterDone()
+				} else {
+					p.must(p.SendText(p.ctx, "mute the sound when it starts"))
+				}
+				first := receive(t, p.looks)
+				show("C")
+				p.yield(first)
+				still("the look at C is not due", fastLookInterval/2)
+				show("A")
+				if outstanding {
+					extra := receive(t, p.looks)
+					if string(extra.jpeg) != "A" || lookEffort(extra) != fastEffortLow {
+						t.Fatalf("extra look at %q, effort %q", extra.jpeg, lookEffort(extra))
+					}
+					wantAll(t, "extra look", lastMessage(t, extra.request.Input), nudged, "mute the sound")
+					show("A")
+					still("the extra look is still open", 2*fastLookInterval)
+					p.yield(extra)
+				}
+				for range 3 { // the same flicker again
+					still("nothing new", 2*fastLookInterval)
+					show("A")
+				}
+				show("C")
+				fresh := receive(t, p.looks)
+				if string(fresh.jpeg) != "C" || lookEffort(fresh) != fastEffortNone {
+					t.Fatalf("fresh look at %q, effort %q", fresh.jpeg, lookEffort(fresh))
+				}
+				wantNone(t, "fresh look", lastMessage(t, fresh.request.Input), nudged)
+			})
+		})
+	}
+}
+
+// Before the first look after an action, a still screen is no reason to ask
+// again. The recovery timer decides when to look.
+func TestFastLoopStillScreenAfterActionKeepsTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := scriptLooks(t)
+		p.must(p.SendFrame(p.ctx, []byte("A")))
+		p.must(p.SendText(p.ctx, "save it"))
+		l := receive(t, p.looks)
+		p.end(l, does("", "click Save")(l.decision), nil)
+		e := fastWaitEvent(t, p.openAISession, EventToolCall)
+		p.must(p.SendToolResult(p.ctx, e.ID, e.Name, "ok", true))
+		synctest.Wait()
+		p.mu.Lock()
+		if r := p.turn.round; r == nil || r.looked || r.recoveryTimer == nil {
+			t.Error("not waiting for the action to show")
+		}
+		p.turn.work.futile = true // the most that could call for an extra look
+		p.mu.Unlock()
+		for range 4 {
+			time.Sleep(fastRecoveryDelay / 5)
+			p.must(p.SendFrame(p.ctx, []byte("A")))
+			synctest.Wait()
+			if len(p.looks) > 0 {
+				t.Fatal("looked before the timer")
+			}
+		}
+		time.Sleep(fastRecoveryDelay / 5)
+		wantNone(t, "timed look", lastMessage(t, receive(t, p.looks).request.Input), nudged)
+	})
 }
 
 func TestFastLoopOrdinaryWaitIsNotQuestioned(t *testing.T) {

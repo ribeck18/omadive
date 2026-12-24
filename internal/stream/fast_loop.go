@@ -57,7 +57,13 @@ type fastRound struct {
 	lastLookWords string
 	looked        bool
 
+	motion    frameMotion
+	seen      []picture // recent frames that needed no action for seenWords
+	seenWords string
+	wordsAt   time.Time // when the live wording last changed
+
 	timer         *time.Timer
+	timerAt       time.Time
 	timerGen      uint64
 	recoveryTimer *time.Timer
 	recoveryGen   uint64
@@ -718,11 +724,12 @@ func (s *openAISession) onFastFrame(frame picture) {
 	if r.revision == 0 && !t.finalized {
 		return
 	}
+	r.motion.observe(frame)
 	// If we were waiting for a post-action screen change before starting the
 	// next round's first look, cancel the recovery timer and start immediately
 	// at effort "none" as soon as a distinct screen arrives.
 	if !r.looked && r.recoveryTimer != nil {
-		if len(frame.jpeg) > 0 && !frame.same(r.lastLook()) {
+		if postActionChanged(r.lastLook(), frame) {
 			r.stopTimers()
 			s.launchFastLook(t, r, frame)
 		}
@@ -906,28 +913,33 @@ func (s *openAISession) maybeScheduleFastLook(t *desktopTurn, r *fastRound, forc
 	if r.revision == 0 && !t.finalized {
 		return
 	}
+	now := time.Now()
+	if forceWords {
+		r.wordsAt = now
+	}
 	frame := s.roundFrame(t, r)
-	wordsChanged := r.asked != r.lastLookWords
-	frameChanged := !frame.same(r.lastLook())
-	if r.looked && !wordsChanged && !frameChanged {
-		return // static screen & unchanged words: never spin paid requests
+	wordsChanged := r.wordsChanged()
+	if r.looked && !wordsChanged && (frame.same(r.lastLook()) || r.covered(frame)) {
+		// A changed screen can be back before its look started. The last
+		// wait counted on that look, so its check is still to be made.
+		s.reconcileYield(t, r)
+		return // nothing else to show: never spin paid requests
 	}
-	if len(r.candidates) >= fastMaxConcurrency {
-		return
+	if !r.hasRoom() {
+		return // the next look to end takes the newest frame and words
 	}
-	if !r.looked || (forceWords && wordsChanged && len(r.candidates) == 0) {
+	active := r.activeLooks()
+	due := now
+	if r.looked && !(forceWords && wordsChanged && active == 0) {
+		due = r.lookDue(t, frame, active)
+	}
+	if !due.After(now) {
 		r.stopTimers()
 		s.launchFastLook(t, r, frame)
 		return
 	}
-	elapsed := time.Since(r.lastLookAt)
-	if elapsed >= fastLookInterval {
-		r.stopTimers()
-		s.launchFastLook(t, r, frame)
-		return
-	}
-	if r.timer == nil {
-		s.armLookTimer(t, r, fastLookInterval-elapsed)
+	if r.timer == nil || due.Before(r.timerAt) {
+		s.armLookTimer(t, r, due.Sub(now))
 	}
 }
 
@@ -938,6 +950,7 @@ func (s *openAISession) armLookTimer(t *desktopTurn, r *fastRound, wait time.Dur
 	}
 	r.timerGen++
 	gen := r.timerGen
+	r.timerAt = time.Now().Add(wait)
 	r.timer = time.AfterFunc(wait, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1257,6 +1270,9 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		if !hasEscalate {
 			out.timing.Dropped = "yield"
 			s.decidedFast(c, out, nil)
+			if c.effort != fastEffortNone {
+				t.effort = fastEffortNone // nothing to fix, watch on at instant
+			}
 		}
 		if c.revision != 0 && t.committed && len(r.candidates) == 0 {
 			// Live yield pending and user stopped talking: release live revision
@@ -1277,6 +1293,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			s.resumeDeferredFinalFast(t)
 			return
 		}
+		r.foundNothing(c)
 		if s.reconcileYield(t, r) {
 			return
 		}
@@ -1598,7 +1615,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	if !immediate {
 		// If no frame exists at all, or a distinct post-action frame already
 		// arrived while the action ran, continue immediately at effort "none".
-		if len(batch.before.jpeg) == 0 || (len(s.frame.jpeg) > 0 && !s.frame.same(batch.before)) {
+		if len(batch.before.jpeg) == 0 || postActionChanged(batch.before, s.frame) {
 			immediate = true
 		}
 	}
