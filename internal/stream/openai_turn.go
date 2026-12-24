@@ -253,6 +253,7 @@ func (s *openAISession) sendText(ctx context.Context, text string, ordered bool)
 	s.speech.reset()
 	s.speech.history.Reset()
 	s.speech.vadSince = s.speech.written
+	s.routerSpeech.reset()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.newTurn("")
@@ -289,14 +290,35 @@ func SameSpeech(live, final string) bool {
 	return openingDestination.MatchString(live) && strings.EqualFold(live, strings.TrimSuffix(final, "."))
 }
 
+// Under s.audioMu. Returns the active live revision slot for req when either
+// OpenAI's sidecar transcriber or routerSpeech owns req.ID, or nil if stale.
+func (s *openAISession) liveRevisionSlot(req LiveRequest) *uint64 {
+	if req.ID == "" || strings.TrimSpace(req.Text) == "" {
+		return nil
+	}
+	if l := &s.speech; l.ready && l.turn != nil && req.ID == l.turn.id {
+		if req.Revision <= l.revision {
+			return nil
+		}
+		return &l.revision
+	}
+	if r := &s.routerSpeech; r.activeID != "" && req.ID == r.activeID {
+		if req.Revision <= r.revision {
+			return nil
+		}
+		return &r.revision
+	}
+	return nil
+}
+
 func (s *openAISession) RespondLive(ctx context.Context, req LiveRequest) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
-	l := &s.speech
-	if !l.ready || l.turn == nil || req.ID != l.turn.id || req.Revision <= l.revision || strings.TrimSpace(req.Text) == "" {
+	revSlot := s.liveRevisionSlot(req)
+	if revSlot == nil {
 		return ErrLiveStale
 	}
 	s.mu.Lock()
@@ -321,7 +343,7 @@ func (s *openAISession) RespondLive(ctx context.Context, req LiveRequest) error 
 	}
 	t.instruction, t.focus, t.jpeg = req.Text, req.Focus, req.JPEG
 	t.window = req.Window
-	l.revision = req.Revision
+	*revSlot = req.Revision
 	if s.FastLoop() {
 		t.setLiveWords(req.ID, req.Text)
 	}
@@ -377,6 +399,91 @@ func (s *openAISession) finishSpeech(t *desktopTurn) error {
 	return s.start(t, 0)
 }
 
+// Under s.mu (with s.audioMu held). Starts a new spoken turn or resumes an
+// unfinished one after a pause.
+func (s *openAISession) startSpeechTurnLocked(id string) {
+	t := s.turn
+	if t != nil && s.turnContinues(t) {
+		// A pause is not a new request. Nothing in progress is cancelled.
+		needsHandoff := t.committed && !t.finalized
+		t.resume(id)
+		if s.FastLoop() {
+			s.onFastSpeechResumed(t)
+		}
+		s.post(t, Event{Kind: EventSpeechStart, ID: id, Continues: true, NeedsHandoff: needsHandoff, Words: t.before()})
+		return
+	}
+	t = s.newTurn(id)
+	s.post(t, Event{Kind: EventSpeechStart, ID: id})
+	if s.FastLoop() {
+		s.prefillFast(t)
+	} else {
+		s.prefill(t)
+	}
+}
+
+// Under s.mu. Marks the current speech segment committed, drops any speculative
+// plan, emits EventSpeechEnd in order, and notifies the fast loop.
+func (s *openAISession) commitSpeechTurnLocked(t *desktopTurn) {
+	t.committed = true
+	t.discardPlan()
+	s.post(t, Event{Kind: EventSpeechEnd, ID: t.id})
+	if s.FastLoop() {
+		s.onFastSpeechCommitted(t)
+	}
+}
+
+// Under s.mu. Applies a completed or failed final transcript for item id,
+// including late transcripts for superseded or archived turns.
+func (s *openAISession) applyFinalTranscriptLocked(id, transcript string, completed bool, failErr error) error {
+	t := s.turn
+	var part *segment
+	if t != nil {
+		part = t.segment(id)
+	}
+	text := strings.TrimSpace(transcript)
+	if completed && (part == nil || !part.final) {
+		s.hear(Heard{ID: id, Text: text, Continues: part != nil && len(t.heard) > 1 && part != &t.heard[0]})
+	}
+	if part == nil {
+		if completed {
+			s.memory.amend(id, text)
+		}
+		return nil
+	}
+	if part.final {
+		return nil
+	}
+	if t.id != id {
+		// The user went on before this arrived. Their live words already
+		// stand in for it. Even so, it can turn out to be a "stop" or edit
+		// a word that an active fast-loop look/batch acted on.
+		if completed {
+			part.text, part.final = text, true
+			final := Event{Kind: EventTranscript, ID: id, Text: text, Words: t.before(), Final: true}
+			if s.FastLoop() {
+				return s.postFinal(t, final, func() error {
+					s.onFastEarlierSegmentFinal(t)
+					return nil
+				})
+			}
+			s.post(t, final)
+		}
+		return nil
+	}
+	if !t.committed {
+		return nil
+	}
+	t.stopAwaiting()
+	if !completed {
+		if ok, err := s.liveStandsIn(t, part); ok {
+			return err
+		}
+		return failErr
+	}
+	return s.settleTranscript(t, part, text)
+}
+
 func (s *openAISession) handle(b []byte) error {
 	var e openAIEvent
 	if err := json.Unmarshal(b, &e); err != nil {
@@ -392,24 +499,7 @@ func (s *openAISession) handle(b []byte) error {
 			return nil
 		}
 		s.mu.Lock()
-		t := s.turn
-		if t != nil && s.turnContinues(t) {
-			// A pause is not a new request. Nothing in progress is cancelled.
-			needsHandoff := t.committed && !t.finalized
-			t.resume(e.ItemID)
-			if s.FastLoop() {
-				s.onFastSpeechResumed(t)
-			}
-			s.post(t, Event{Kind: EventSpeechStart, ID: e.ItemID, Continues: true, NeedsHandoff: needsHandoff, Words: t.before()})
-		} else {
-			t = s.newTurn(e.ItemID)
-			s.post(t, Event{Kind: EventSpeechStart, ID: e.ItemID})
-			if s.FastLoop() {
-				s.prefillFast(t)
-			} else {
-				s.prefill(t)
-			}
-		}
+		s.startSpeechTurnLocked(e.ItemID)
 		s.mu.Unlock()
 		s.speechReady()
 	case "input_audio_buffer.committed":
@@ -422,7 +512,6 @@ func (s *openAISession) handle(b []byte) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		t := s.turn
-		t.committed = true
 		if live == nil {
 			t.liveUnavailable = true
 		} else if _, usable := t.usableProvisional(); s.FastLoop() && !usable {
@@ -430,11 +519,7 @@ func (s *openAISession) handle(b []byte) error {
 		} else {
 			live.cancel()
 		}
-		t.discardPlan()
-		s.post(t, Event{Kind: EventSpeechEnd, ID: t.id})
-		if s.FastLoop() {
-			s.onFastSpeechCommitted(t)
-		}
+		s.commitSpeechTurnLocked(t)
 		wait := finalTranscriptWait
 		s.workers.Go(func() {
 			select {
@@ -455,53 +540,8 @@ func (s *openAISession) handle(b []byte) error {
 	case "conversation.item.input_audio_transcription.completed", "conversation.item.input_audio_transcription.failed":
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		t := s.turn
-		var part *segment
-		if t != nil {
-			part = t.segment(e.ItemID)
-		}
 		completed := e.Type == "conversation.item.input_audio_transcription.completed"
-		text := strings.TrimSpace(e.Transcript)
-		if completed && (part == nil || !part.final) {
-			s.hear(Heard{ID: e.ItemID, Text: text, Continues: part != nil && len(t.heard) > 1 && part != &t.heard[0]})
-		}
-		if part == nil {
-			if completed {
-				s.memory.amend(e.ItemID, e.Transcript)
-			}
-			return nil
-		}
-		if part.final {
-			return nil
-		}
-		if t.id != e.ItemID {
-			// The user went on before this arrived. Their live words already
-			// stand in for it. Even so, it can turn out to be a "stop" or edit
-			// a word that an active fast-loop look/batch acted on.
-			if completed {
-				part.text, part.final = text, true
-				final := Event{Kind: EventTranscript, ID: e.ItemID, Text: text, Words: t.before(), Final: true}
-				if s.FastLoop() {
-					return s.postFinal(t, final, func() error {
-						s.onFastEarlierSegmentFinal(t)
-						return nil
-					})
-				}
-				s.post(t, final)
-			}
-			return nil
-		}
-		if !t.committed {
-			return nil
-		}
-		t.stopAwaiting()
-		if !completed {
-			if ok, err := s.liveStandsIn(t, part); ok {
-				return err
-			}
-			return e.Error
-		}
-		return s.settleTranscript(t, part, text)
+		return s.applyFinalTranscriptLocked(e.ItemID, e.Transcript, completed, e.Error)
 	}
 	return nil
 }
@@ -1087,12 +1127,21 @@ func (s *openAISession) hear(h Heard) {
 func (s *openAISession) heardLive(id, text string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.turn != nil {
-		if part := s.turn.segment(id); part != nil && !part.final {
-			part.text = text
-			if s.FastLoop() {
-				s.onFastHeardLive(s.turn)
-			}
-		}
+	s.heardLiveLocked(id, text)
+}
+
+// Under s.mu.
+func (s *openAISession) heardLiveLocked(id, text string) (*desktopTurn, string, bool) {
+	if s.turn == nil {
+		return nil, "", false
 	}
+	part := s.turn.segment(id)
+	if part == nil || part.final {
+		return nil, "", false
+	}
+	part.text = text
+	if s.FastLoop() {
+		s.onFastHeardLive(s.turn)
+	}
+	return s.turn, s.turn.said(s.turn.heard), true
 }
