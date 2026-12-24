@@ -71,6 +71,35 @@ printf '{ path=%s ; argv[]=%s daemon ; ... }\n' "$UNIT_EXE" "$UNIT_EXE"
 		t.Fatal("unit would lose shell credential")
 	}
 	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OPENROUTER_API_KEY", "unrelated-openrouter-key")
+	if !useUserUnit(exe, cfg) {
+		t.Fatal("unrelated OPENROUTER_API_KEY blocked OpenAI unit")
+	}
+	t.Setenv("OPENROUTER_API_KEY", "")
+
+	// OpenRouter shell overrides: OPENROUTER_API_KEY always bypasses the unit;
+	// DEEPGRAM_API_KEY bypasses the unit only when stt_provider = "deepgram".
+	orCfg := config.Default()
+	orCfg.Provider = "openrouter"
+	orCfg.STTProvider = "inworld"
+	if !useUserUnit(exe, orCfg) {
+		t.Fatal("matching unit was skipped for OpenRouter")
+	}
+	t.Setenv("OPENROUTER_API_KEY", "or-shell-only")
+	if useUserUnit(exe, orCfg) {
+		t.Fatal("unit would lose OpenRouter shell credential")
+	}
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("DEEPGRAM_API_KEY", "dg-shell-only")
+	if !useUserUnit(exe, orCfg) {
+		t.Fatal("DEEPGRAM_API_KEY should not bypass unit when stt_provider=inworld")
+	}
+	orCfg.STTProvider = "deepgram"
+	if useUserUnit(exe, orCfg) {
+		t.Fatal("unit would lose Deepgram shell credential when stt_provider=deepgram")
+	}
+	t.Setenv("DEEPGRAM_API_KEY", "")
+
 	t.Setenv("OMADIVE_SOCKET", filepath.Join(dir, "custom.sock"))
 	if useUserUnit(exe, cfg) {
 		t.Fatal("unit would lose socket override")

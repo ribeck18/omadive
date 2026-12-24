@@ -31,7 +31,7 @@ const usage = `omadive — a voice agent for Omarchy
 
 Omadive listens continuously by default and can act during speech.
 OpenAI receives microphone audio while listening and screenshots with requests.
-OpenRouter receives transcripts and screenshots. Deepgram receives audio if selected.
+OpenRouter receives screenshots and transcripts, plus microphone audio via Inworld realtime STT by default using the same OpenRouter key (may require OpenRouter alpha access; set stt_provider = "local" for on-device Parakeet, or "deepgram" for explicit legacy Deepgram).
 
 Usage:
   omadive start               start Omadive (runs setup first if needed)
@@ -45,7 +45,7 @@ Usage:
   omadive config-reload       apply desktop preferences, openai_fast_mode, window workspace, pill and cursor settings
   omadive status [--json]     show the daemon state
   omadive watch               print the live event stream
-  omadive models [download]   check or download speech models for OpenRouter
+  omadive models [download]   check or download local speech models for OpenRouter (local/deepgram STT)
   omadive plugin install      add the Omarchy bar plugin (uninstall removes it)
   omadive binds               print the keybind cheat sheet the agent sees
   omadive daemon              run the daemon in the foreground
@@ -188,6 +188,10 @@ func printStatus(w io.Writer, s *ipc.Status, asJSON bool) error {
 		field("stream fps", fmt.Sprintf("%.1f", s.StreamFPS))
 	} else {
 		field("always-on", s.AlwaysOn)
+		if s.Provider == "openrouter" {
+			field("connected", s.StreamConnected)
+			field("stream fps", fmt.Sprintf("%.1f", s.StreamFPS))
+		}
 	}
 	if s.STT != "" {
 		field("stt", s.STT)
@@ -222,7 +226,7 @@ func watch() error {
 func useUserUnit(exe string, cfg config.Config) bool {
 	if os.Getenv("OMADIVE_SOCKET") != "" ||
 		os.Getenv(strings.ToUpper(cfg.Provider)+"_API_KEY") != "" ||
-		(!cfg.Direct() && cfg.STTProviderName() == "deepgram" && os.Getenv("DEEPGRAM_API_KEY") != "") {
+		(cfg.Provider == "openrouter" && cfg.STTProviderName() == "deepgram" && os.Getenv("DEEPGRAM_API_KEY") != "") {
 		return false
 	}
 	out, err := exec.Command("systemctl", "--user", "show", "--property=ExecStart", "--value", "omadive.service").Output()
@@ -250,13 +254,21 @@ func needsSetup(cfg config.Config) bool {
 	if cfg.ResolveProviderKey() == "" {
 		return true
 	}
-	if cfg.Direct() {
-		return false // Direct providers handle speech recognition.
+	switch cfg.Provider {
+	case "openai":
+		return false
+	case "openrouter":
+		switch cfg.STTProviderName() {
+		case "inworld":
+			return false
+		case "deepgram":
+			return cfg.ResolveDeepgramAPIKey() == "" || !voice.CoreModelsPresent(cfg.ModelsDir)
+		default:
+			return !voice.ModelsPresent(cfg.ModelsDir)
+		}
+	default:
+		return true
 	}
-	if cfg.STTProviderName() == "deepgram" {
-		return cfg.ResolveDeepgramAPIKey() == "" || !voice.CoreModelsPresent(cfg.ModelsDir)
-	}
-	return !voice.ModelsPresent(cfg.ModelsDir)
 }
 
 func start() error {
@@ -312,7 +324,8 @@ func start() error {
 	for i := 0; i < 150; i++ {
 		rep, err := callReply(ipc.Request{Cmd: "status"})
 		if err == nil && rep.Status != nil {
-			if rep.Status.Error != "" && !(rep.Status.Ready && rep.Status.AlwaysLive && !rep.Status.StreamConnected) {
+			listening := rep.Status.AlwaysLive || rep.Status.AlwaysOn
+			if rep.Status.Error != "" && !(rep.Status.Ready && listening && !rep.Status.StreamConnected) {
 				return errors.New(rep.Status.Error)
 			}
 			if rep.Status.Ready && rep.Status.STT != "" {
@@ -384,14 +397,24 @@ func notify(msg string) {
 
 func listeningHint(cfg config.Config) string {
 	mode := "Listens continuously from startup."
-	if (cfg.Direct() && !cfg.AlwaysLive) || (!cfg.Direct() && !cfg.AlwaysOn) {
+	if (cfg.Provider == "openai" && !cfg.AlwaysLive) || (cfg.Provider == "openrouter" && !cfg.AlwaysOn) {
 		mode = "Starts paused. Use omadive live on to listen."
 	}
-	sharing := "OpenRouter receives transcripts and screenshots."
-	if cfg.Direct() {
+	var sharing string
+	switch cfg.Provider {
+	case "openai":
+		sharing = "openai receives microphone audio while listening and screenshots with requests."
+	case "openrouter":
+		switch cfg.STTProviderName() {
+		case "inworld":
+			sharing = "OpenRouter receives microphone audio via Inworld STT while listening and screenshots with requests."
+		case "deepgram":
+			sharing = "OpenRouter receives transcripts and screenshots. Deepgram receives microphone audio."
+		default:
+			sharing = "OpenRouter receives transcripts and screenshots. Speech recognition stays local (Parakeet)."
+		}
+	default:
 		sharing = fmt.Sprintf("%s receives microphone audio while listening and screenshots with requests.", cfg.Provider)
-	} else if cfg.STTProviderName() == "deepgram" {
-		sharing += " Deepgram receives microphone audio."
 	}
 	return mode + " " + sharing + " Use omadive stop to pause."
 }
@@ -416,12 +439,10 @@ func setup() error {
 		if err := checkCapture(cfg); err != nil {
 			fmt.Println("✗ screen access:", err)
 		}
-		if cfg.Provider == "openai" {
-			if err := checkClickTools(); err != nil {
-				fmt.Println("✗ visual click fallback unavailable,", err)
-			} else {
-				fmt.Println("✓ local screen label recognition available")
-			}
+		if err := checkClickTools(); err != nil {
+			fmt.Println("✗ visual click fallback unavailable,", err)
+		} else {
+			fmt.Println("✓ local screen label recognition available")
 		}
 	}
 	if err := speechModels(cfg, true); err != nil {
@@ -460,13 +481,13 @@ func setup() error {
 }
 
 func reportPointerAccess(w io.Writer, cfg config.Config, pointerAccess func() (readable, unreadable []string)) {
-	if !cfg.StopOnMouseMove && cfg.Provider != "openai" {
+	if !cfg.StopOnMouseMove && !cfg.Direct() {
 		return
 	}
 	readable, unreadable := pointerAccess()
 	switch {
 	case len(unreadable) > 0:
-		if cfg.Provider == "openai" {
+		if cfg.Direct() {
 			fmt.Fprintf(w, "✗ can't read %s; cursor-position fallback can miss stationary clicks, scrolls and button holds\n", strings.Join(unreadable, ", "))
 		} else {
 			fmt.Fprintf(w, "✗ can't read %s, so Omadive may stop by mistake when Hyprland moves the cursor\n", strings.Join(unreadable, ", "))
@@ -476,7 +497,7 @@ func reportPointerAccess(w io.Writer, cfg config.Config, pointerAccess func() (r
 	case len(readable) > 0:
 		fmt.Fprintf(w, "✓ mouse access (%s)\n", strings.Join(readable, ", "))
 	default:
-		if cfg.Provider == "openai" {
+		if cfg.Direct() {
 			fmt.Fprintln(w, "✗ no mouse or touchpad found: cursor-position fallback can miss stationary clicks, scrolls and button holds")
 		} else {
 			fmt.Fprintln(w, "✗ no mouse or touchpad found: moving the cursor yourself is detected by its position only")
@@ -493,28 +514,39 @@ func models(download bool) error {
 }
 
 func speechModels(cfg config.Config, download bool) error {
-	if cfg.Direct() {
-		fmt.Println("Direct streaming needs no local speech model.")
+	return speechModelsTo(os.Stdout, cfg, download)
+}
+
+func speechModelsTo(w io.Writer, cfg config.Config, download bool) error {
+	if cfg.Provider == "openai" {
+		fmt.Fprintln(w, "OpenAI streaming needs no local speech model.")
+		return nil
+	}
+	if cfg.Provider == "openrouter" && cfg.STTProviderName() == "inworld" {
+		fmt.Fprintln(w, "OpenRouter Inworld STT needs no local speech model.")
 		return nil
 	}
 	if cfg.STTProviderName() == "deepgram" {
 		if voice.CoreModelsPresent(cfg.ModelsDir) {
-			fmt.Println("✓ speech activity model present in", cfg.ModelsDir)
+			fmt.Fprintln(w, "✓ speech activity model present in", cfg.ModelsDir)
 			return nil
 		}
-		if download {
-			fmt.Println("Downloading speech activity model to", cfg.ModelsDir)
-			return downloadModels(cfg.ModelsDir, voice.EnsureCoreModels)
+		if !download {
+			fmt.Fprintln(w, "✗ speech activity model missing; run `omadive models download`")
+			return nil
 		}
-	} else if voice.ModelsPresent(cfg.ModelsDir) {
-		fmt.Println("✓ speech models present in", cfg.ModelsDir)
+		fmt.Fprintln(w, "Downloading speech activity model to", cfg.ModelsDir)
+		return downloadModels(cfg.ModelsDir, voice.EnsureCoreModels)
+	}
+	if voice.ModelsPresent(cfg.ModelsDir) {
+		fmt.Fprintln(w, "✓ speech models present in", cfg.ModelsDir)
 		return nil
 	}
 	if !download {
-		fmt.Println("✗ speech models missing; run `omadive models download`")
+		fmt.Fprintln(w, "✗ speech models missing; run `omadive models download`")
 		return nil
 	}
-	fmt.Println("Downloading speech models (≈700 MB, once) to", cfg.ModelsDir)
+	fmt.Fprintln(w, "Downloading speech models (≈700 MB, once) to", cfg.ModelsDir)
 	return downloadModels(cfg.ModelsDir, voice.EnsureModels)
 }
 

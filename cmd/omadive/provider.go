@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,7 +17,6 @@ import (
 
 	"github.com/ribeck18/omadive/internal/config"
 	"github.com/ribeck18/omadive/internal/hypr"
-	"github.com/ribeck18/omadive/internal/llm"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
 	"golang.org/x/sys/unix"
@@ -75,6 +75,15 @@ func selectProvider(cfg *config.Config, name string) error {
 	return nil
 }
 
+func selectSTTProvider(cfg *config.Config, name string) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if !slices.Contains(config.STTProviders, name) {
+		return fmt.Errorf("choose speech recognition from %s", strings.Join(config.STTProviders, ", "))
+	}
+	cfg.STTProvider = name
+	return nil
+}
+
 func readLine(in *bufio.Reader) (string, error) {
 	line, err := in.ReadString('\n')
 	if errors.Is(err, io.EOF) && len(line) > 0 {
@@ -130,7 +139,11 @@ func readSecret(in *bufio.Reader, label string) (string, error) {
 type validateSession func(context.Context, string, stream.SessionConfig) error
 
 func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSession) error {
-	fmt.Printf("Provider (%s) [%s]: ", strings.Join(config.Providers, "/"), cfg.Provider)
+	return setupProviderTo(os.Stdout, in, cfg, validate)
+}
+
+func setupProviderTo(out io.Writer, in *bufio.Reader, cfg *config.Config, validate validateSession) error {
+	fmt.Fprintf(out, "Provider (%s) [%s]: ", strings.Join(config.Providers, "/"), cfg.Provider)
 	choice, err := readLine(in)
 	if err != nil {
 		return err
@@ -140,25 +153,90 @@ func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSessio
 			return err
 		}
 	}
-	fmt.Println(listeningHint(*cfg))
-	fmt.Println("Actions including typing, submissions and commands can run while you speak.")
-	if cfg.Direct() {
-		fmt.Println("OpenAI transcribes speech on live and final transcription connections. The desktop model receives text, screenshots, focused window titles and action results. No voice replies.")
-		fmt.Println("Some clicks send a 384 × 224 close-up of the control to OpenAI to check the location.")
-		fmt.Println("The setup check sends synthetic text. Setup, transcription and desktop requests can incur API charges.")
+	if cfg.Provider == "openrouter" {
+		curSTT := cfg.STTProviderName()
+		options := "inworld/local"
+		fmt.Fprintln(out, "  inworld: realtime cloud STT via OpenRouter (sends mic audio through OpenRouter; may require OpenRouter alpha access — choose local if unavailable)")
+		fmt.Fprintln(out, "  local:   on-device Parakeet (keeps mic audio on this machine; downloads local speech models)")
+		if curSTT == "deepgram" {
+			options = "inworld/local/deepgram"
+			fmt.Fprintln(out, "  deepgram: explicit legacy Deepgram streaming (sends mic audio to Deepgram; requires a second API key)")
+		}
+		fmt.Fprintf(out, "Speech recognition (%s) [%s]: ", options, curSTT)
+		sttChoice, err := readLine(in)
+		if err != nil {
+			return err
+		}
+		if sttChoice != "" {
+			if err := selectSTTProvider(cfg, sttChoice); err != nil {
+				return err
+			}
+		} else {
+			cfg.STTProvider = curSTT
+		}
+
+		curModel := strings.TrimSpace(cfg.Model)
+		if curModel == "" {
+			curModel = config.Default().Model
+		}
+		fmt.Fprintf(out, "OpenRouter model (model ID or @preset/...) [%s]: ", curModel)
+		modelChoice, err := readLine(in)
+		if err != nil {
+			return err
+		}
+		if modelChoice != "" {
+			cfg.Model = modelChoice
+		} else {
+			cfg.Model = curModel
+		}
+
+		curDeep := strings.TrimSpace(cfg.DeepModel)
+		if curDeep == "" {
+			curDeep = cfg.Model
+		}
+		fmt.Fprintf(out, "OpenRouter escalation model (model ID or @preset/...) [%s]: ", curDeep)
+		deepChoice, err := readLine(in)
+		if err != nil {
+			return err
+		}
+		if deepChoice != "" {
+			cfg.DeepModel = deepChoice
+		} else {
+			cfg.DeepModel = curDeep
+		}
+	}
+	fmt.Fprintln(out, listeningHint(*cfg))
+	fmt.Fprintln(out, "Actions including typing, submissions and commands can run while you speak.")
+	switch cfg.Provider {
+	case "openai":
+		fmt.Fprintln(out, "OpenAI transcribes speech on live and final transcription connections. The desktop model receives text, screenshots, focused window titles and action results. No voice replies.")
+		fmt.Fprintln(out, "Some clicks send a 384 × 224 close-up of the control to OpenAI to check the location.")
+		fmt.Fprintln(out, "The setup check sends synthetic text. Setup, transcription and desktop requests can incur API charges.")
+	case "openrouter":
+		switch cfg.STTProviderName() {
+		case "inworld":
+			fmt.Fprintln(out, "OpenRouter streams microphone audio to Inworld realtime STT using your OpenRouter API key (no 2nd key or local speech model needed; may require OpenRouter alpha access — choose local if unavailable). The desktop model receives text, screenshots, focused window titles and action results. No voice replies.")
+		case "deepgram":
+			fmt.Fprintln(out, "Explicit legacy Deepgram transcribes microphone audio using a second Deepgram API key. OpenRouter receives transcripts, screenshots, focused window titles and action results. No voice replies.")
+		default:
+			fmt.Fprintln(out, "On-device Parakeet transcribes speech locally (mic audio stays on this machine). OpenRouter receives transcripts, screenshots, focused window titles and action results. No voice replies.")
+		}
+		fmt.Fprintln(out, "Some clicks send a 384 × 224 close-up of the control to OpenRouter to check the location.")
+		fmt.Fprintln(out, "The setup check verifies OpenRouter authentication via GET /key (not configured model or Inworld STT access; custom endpoints may fall back to a synthetic text check on 404). Transcription (when cloud STT is selected) and desktop requests can incur API charges.")
 	}
 	if err := setupKey(in, cfg, validate); err != nil {
 		return err
 	}
-	fmt.Println("✓", cfg.Provider, "key ready")
-	if !cfg.Direct() && cfg.STTProviderName() == "deepgram" && cfg.ResolveDeepgramAPIKey() == "" {
-		fmt.Println("Get a Deepgram key at https://console.deepgram.com")
+	fmt.Fprintln(out, "✓", cfg.Provider, "key ready")
+	if cfg.Provider == "openrouter" && cfg.STTProviderName() == "deepgram" && cfg.ResolveDeepgramAPIKey() == "" {
+		fmt.Fprintln(out, "A second API key is only needed for explicit legacy Deepgram STT.")
+		fmt.Fprintln(out, "Get a Deepgram key at https://console.deepgram.com")
 		k, err := readSecret(in, "Deepgram")
 		if err != nil {
 			return err
 		}
 		if err := config.StoreDeepgramKey(k); err != nil {
-			fmt.Println("Keyring unavailable. Saving the Deepgram key to", config.Path())
+			fmt.Fprintln(out, "Keyring unavailable. Saving the Deepgram key to", config.Path())
 			cfg.DeepgramAPIKey = k
 		}
 	}
@@ -167,9 +245,6 @@ func setupProvider(in *bufio.Reader, cfg *config.Config, validate validateSessio
 
 func setupKey(in *bufio.Reader, cfg *config.Config, validate validateSession) error {
 	if key := cfg.ResolveProviderKey(); key != "" {
-		if !cfg.Direct() {
-			return nil
-		}
 		err := checkKey(*cfg, key, validate)
 		if err == nil {
 			return nil
@@ -181,11 +256,11 @@ func setupKey(in *bufio.Reader, cfg *config.Config, validate validateSession) er
 		fmt.Println(err)
 		fmt.Println("Enter a replacement key or leave it blank to cancel.")
 	}
-	url := map[string]string{
+	keyURL := map[string]string{
 		"openai":     "https://platform.openai.com/api-keys",
 		"openrouter": "https://openrouter.ai/keys",
 	}[cfg.Provider]
-	fmt.Println("Get a key at", url)
+	fmt.Println("Get a key at", keyURL)
 	key, err := readSecret(in, cfg.Provider)
 	if err != nil {
 		return err
@@ -210,24 +285,43 @@ func setupKey(in *bufio.Reader, cfg *config.Config, validate validateSession) er
 	return nil
 }
 
-// Confirm the server accepts this model and the daemon's request format.
+// Confirm the provider accepts the API key.
 // OpenAI checks transcription and the fast plain-command Responses shape
 // with a synthetic, billable text-only request (no desktop data, shortcuts,
 // history or JSON tools).
+// OpenRouter checks authentication via GET /key (not configured model or STT
+// access); custom OpenRouter-compatible endpoints may fall back to a synthetic
+// text check if GET /key returns 404.
 func checkKey(cfg config.Config, key string, validate validateSession) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	var err error
-	if cfg.Direct() {
-		// Direct is OpenAI: check the fast loop's request shape, at the configured tier.
+	switch cfg.Provider {
+	case "openai":
 		err = validate(ctx, cfg.Provider, stream.SessionConfig{
-			APIKey: key, Model: cfg.ProviderModel(), OpenAIFastMode: cfg.OpenAIFastMode,
+			APIKey:         key,
+			Model:          cfg.ProviderModel(),
+			OpenAIFastMode: cfg.OpenAIFastMode,
 		})
-	} else {
-		_, err = llm.New(cfg.BaseURL, key).Warm(ctx)
+	case "openrouter":
+		err = validate(ctx, cfg.Provider, stream.SessionConfig{
+			APIKey:        key,
+			Model:         cfg.Model,
+			BaseURL:       cfg.BaseURL,
+			STTProvider:   cfg.STTProviderName(),
+			DeepModel:     cfg.DeepModel,
+			Reasoning:     cfg.Reasoning,
+			DeepReasoning: cfg.DeepEffort,
+			ProviderSort:  cfg.ProviderSort,
+			ProviderOrder: slices.Clone(cfg.ProviderOrder),
+		})
+	default:
+		return fmt.Errorf("unsupported provider %q", cfg.Provider)
 	}
 	if err != nil {
-		return fmt.Errorf("could not verify %s (%s): %s", cfg.Provider, cfg.ProviderModel(), strings.ReplaceAll(err.Error(), key, "[redacted]"))
+		msg := strings.ReplaceAll(err.Error(), url.QueryEscape(key), "[redacted]")
+		msg = strings.ReplaceAll(msg, key, "[redacted]")
+		return fmt.Errorf("could not verify %s (%s): %s", cfg.Provider, cfg.ProviderModel(), msg)
 	}
 	return nil
 }
