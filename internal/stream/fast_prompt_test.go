@@ -36,6 +36,12 @@ func TestFastPrompt(t *testing.T) {
 		"scroll up|down|left|right",
 		"type TEXT",
 		"key COMBO",
+		"key COMBO [N]",
+		"1..100",
+		"key Right 66",
+		"32 command lines",
+		"repeated keys",
+		"omit done",
 		"hold key COMBO MS",
 		"hold button left|right|middle MS",
 		"launch APP",
@@ -68,6 +74,10 @@ func TestFastPrompt(t *testing.T) {
 		"same model at low effort",
 		"at most once",
 		"required for unlabeled icons",
+		"purpose and appearance",
+		"back to inbox arrow",
+		"bare points",
+		"canvas",
 		"irreversible controls",
 		"Preserve the user's browser",
 		"corrections",
@@ -92,5 +102,11 @@ func TestFastPrompt(t *testing.T) {
 
 	if strings.Contains(base, "User preferences") || strings.Contains(base, "Live Hyprland") || strings.Contains(base, "Allowed Omarchy") {
 		t.Fatal("empty optional sections should be omitted")
+	}
+
+	// Changing optional tail sections must not perturb the static cache prefix.
+	alt := FastPrompt("SUPER+T — Terminal", "audio mute", "Use dark mode.")
+	if !strings.HasPrefix(alt, base) {
+		t.Fatal("FastPrompt static prefix drifted across optional inputs")
 	}
 }

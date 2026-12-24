@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -147,6 +148,46 @@ func TestValidateOpenAIUsesFastShapeWithSyntheticText(t *testing.T) {
 		if setup, _ := json.Marshal(v.setup[0]); strings.Contains(string(setup), "PRIVATE") {
 			t.Fatal("transcription setup carried the prompt")
 		}
+	}
+}
+
+func TestValidateOpenAIUsesProductionCacheMode(t *testing.T) {
+	const input = `[{"role":"developer","content":[{"type":"input_text","text":"Reply only OK.","prompt_cache_breakpoint":{"mode":"explicit"}}]},` +
+		`{"role":"user","content":[{"type":"input_text","text":"Connection check."}]}]`
+	for model, options := range map[string]string{
+		terraModel: `{"mode":"explicit"}`,
+		"gpt-test": "", // the options are left out entirely
+	} {
+		t.Run(model, func(t *testing.T) {
+			v := newValidationServer(t)
+			memory := NewMemory()
+			memory.add(pastRequest{text: "PRIVATE EARLIER REQUEST", at: time.Now(), finished: true})
+			if err := v.provider().Validate(t.Context(), SessionConfig{APIKey: validateKey, Model: model, Memory: memory}); err != nil {
+				t.Fatal(err)
+			}
+			raw, req := v.onlyPost(t)
+			var want any
+			if err := json.Unmarshal([]byte(input), &want); err != nil {
+				t.Fatal(err)
+			}
+			if req["model"] != model || !reflect.DeepEqual(req["input"], want) {
+				t.Fatalf("wrong model or input: %s", raw)
+			}
+			got, present := req["prompt_cache_options"]
+			if options == "" {
+				if present {
+					t.Fatalf("non-Terra request set cache options: %s", raw)
+				}
+				return
+			}
+			var wantOptions any
+			if err := json.Unmarshal([]byte(options), &wantOptions); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, wantOptions) {
+				t.Fatalf("prompt_cache_options = %v: %s", got, raw)
+			}
+		})
 	}
 }
 

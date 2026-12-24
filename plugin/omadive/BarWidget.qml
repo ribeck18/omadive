@@ -4,7 +4,8 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Omadive in the bar: one glyph for what Omadive is doing, and a card with the last
-// transcript and reply, stream health, listening control, Stop, and Start.
+// transcript and reply, stream health, listening control, Stop, Start,
+// and the estimated cost.
 BarWidget {
   id: root
   moduleName: "omadive.panel"
@@ -349,6 +350,14 @@ BarWidget {
                 if (root.bar && root.bar.shell) root.bar.shell.summon("omadive.panel", "{}")
               }
             }
+          }
+
+          // Last, so a short screen never pushes the controls out of reach.
+          UsageView {
+            width: parent.width
+            visible: root.direct && !!root.omadive.usage
+            usage: root.omadive.usage
+            catalog: strings
           }
         }
       }

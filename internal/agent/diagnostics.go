@@ -28,13 +28,16 @@ func actionArguments(a Action) string {
 	case "type", "browser_type":
 		return fmt.Sprintf("bytes=%d submit=%t", len(a.Text), a.Submit || strings.HasSuffix(a.Text, "\n"))
 	case "key":
+		kind := "key"
 		if switchesTab(a) {
-			return "tab-switch"
+			kind = "tab-switch"
+		} else if switchesWindow(a) {
+			kind = "window-switch"
 		}
-		if switchesWindow(a) {
-			return "window-switch"
+		if a.Count > 1 {
+			kind += fmt.Sprintf(" count=%d", a.Count)
 		}
-		return "key"
+		return kind
 	case "click":
 		if a.Label != "" {
 			return fmt.Sprintf("label=%08x", uint32(maphash.String(diagnosticSeed, a.Label)))
@@ -88,7 +91,7 @@ func failureReason(err error) string {
 		return "lookup-unavailable"
 	case errors.Is(err, accessibility.ErrActivation):
 		return "activation-uncertain"
-	case errors.Is(err, errBatchFailed):
+	case errors.Is(err, errBatchFailed), errors.Is(err, errContextChanged):
 		return "dependency-failed"
 	case errors.Is(err, errRecheck):
 		return "recheck"

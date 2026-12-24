@@ -194,7 +194,12 @@ func terraDeveloperMessage(prompt string) any {
 
 func terraBuildPlainRequest(c responsesClient, shared, effort, text, imgURL string) responseRequest {
 	req := c.request("", effort, nil)
-	req.Input = []any{terraDeveloperMessage(shared), userMessage(text, imgURL)}
+	if len(shared) >= minExplicitCacheChars {
+		req.addFastPrefix(shared, NewMemory()) // as the fast loop sends it
+	} else {
+		req.Input = append(req.Input, terraDeveloperMessage(shared))
+	}
+	req.Input = append(req.Input, userMessage(text, imgURL))
 	return req
 }
 
@@ -1487,7 +1492,7 @@ func TestTerraBenchConfigTasksAndPlainRequest(t *testing.T) {
 	}
 	c := newResponsesClient("http://example.invalid", SessionConfig{APIKey: "k"})
 	b, _ := json.Marshal(terraBuildPlainRequest(c, shared, "none", "Click SAVE", "data:image/jpeg;base64,AA=="))
-	if s := string(b); !strings.Contains(s, `"role":"developer"`) || !strings.Contains(s, `"prompt_cache_breakpoint":{"mode":"explicit"}`) ||
+	if s := string(b); !strings.Contains(s, `"role":"developer"`) || !strings.Contains(s, `"prompt_cache_breakpoint":{"mode":"explicit"}`) || !strings.Contains(s, `"prompt_cache_options":{"mode":"explicit"}`) ||
 		!strings.Contains(s, `"store":false`) || strings.Contains(s, `"tools"`) {
 		t.Fatalf("unexpected plain request: %s", s)
 	}

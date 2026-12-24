@@ -1,6 +1,6 @@
 pkgbase = omadive
 	pkgdesc = Continuous voice control for the Omarchy desktop (Hyprland)
-	pkgver = 0.3.0
+	pkgver = 0.3.1
 	pkgrel = 1
 	url = https://github.com/ribeck18/omadive
 	install = omadive.install
@@ -22,7 +22,7 @@ pkgbase = omadive
 	optdepends = chromium: faster browser control through DevTools (--remote-debugging-port=9222)
 	options = !lto
 	options = !debug
-	source = omadive-0.3.0.tar.gz
+	source = omadive-0.3.1.tar.gz
 	source = omadive.service
 	source = omadive.desktop
 	source = omadive.svg

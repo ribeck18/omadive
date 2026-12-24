@@ -147,3 +147,18 @@ func TestLogDecisionWritesUsageAndEffort(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionLineMarksFailedDrains(t *testing.T) {
+	for _, outcome := range []string{"failed", "retry", "drained"} {
+		line := decisionLine("openai", stream.DecisionTiming{Outcome: outcome, DrainCause: "failed"})
+		if !strings.Contains(line, " drain_for=failed ") {
+			t.Fatalf("missing drain marker: %s", line)
+		}
+	}
+	for _, cause := range []string{"", "cancelled", "failed injected=1"} {
+		line := decisionLine("openai", stream.DecisionTiming{Outcome: "drained", DrainCause: cause})
+		if strings.Contains(line, "drain_for=") || strings.Contains(line, "injected") {
+			t.Fatalf("unexpected marker: %s", line)
+		}
+	}
+}

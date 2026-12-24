@@ -274,15 +274,38 @@ func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 		if p.Submit && !strings.HasSuffix(a.Text, "\n") {
 			a.Text += "\n"
 		}
-	case "key", "launch", "open_url", "omarchy", "shell", "reply", "done":
-		var p struct{ Combo, App, URL, Command, Text, Say string }
+	case "key":
+		var p struct {
+			Combo string
+			Count json.RawMessage
+		}
+		if err := decode(&p); err != nil {
+			return Action{}, err
+		}
+		if strings.TrimSpace(p.Combo) == "" {
+			return Action{}, fmt.Errorf("key needs a nonempty argument")
+		}
+		a.Keys = p.Combo
+		if len(p.Count) > 0 {
+			if strings.ContainsAny(p.Combo, "\r\n\x00") {
+				return Action{}, fmt.Errorf("key needs a valid combo")
+			}
+			if _, err := input.ParseCombo(p.Combo); err != nil {
+				return Action{}, fmt.Errorf("key combo: %w", err)
+			}
+			n, err := decodeStrictKeyCount(p.Count)
+			if err != nil {
+				return Action{}, err
+			}
+			a.Count = n
+		}
+	case "launch", "open_url", "omarchy", "shell", "reply", "done":
+		var p struct{ App, URL, Command, Text, Say string }
 		if err := decode(&p); err != nil {
 			return Action{}, err
 		}
 		var arg string
 		switch name {
-		case "key":
-			a.Keys, arg = p.Combo, p.Combo
 		case "launch":
 			a.App, arg = p.App, p.App
 			a.URL = p.URL
@@ -344,6 +367,17 @@ func parseStreamTool(name string, args json.RawMessage) (Action, error) {
 		return Action{}, fmt.Errorf("unknown tool %q", name)
 	}
 	return canonicalBrowserAction(a)
+}
+
+func decodeStrictKeyCount(raw json.RawMessage) (int, error) {
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, fmt.Errorf("key count must be an integer in 1..%d", maxKeyRepeat)
+	}
+	if n < 1 || n > maxKeyRepeat {
+		return 0, fmt.Errorf("key count must be in 1..%d", maxKeyRepeat)
+	}
+	return n, nil
 }
 
 func validPoint(x, y *float64) bool {

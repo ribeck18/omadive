@@ -62,7 +62,8 @@ type desktopTurn struct {
 
 	// Fast-loop state (unused when ParseCommand == nil).
 	invalidated     chan struct{}
-	effort          string // effective reasoning effort ("none" or "low")
+	effort          string // effective reasoning effort ("none", "low" or "medium")
+	recovery        fastRecovery
 	linkEffort      string // effective effort active on link.id
 	linkPromptVer   uint64 // promptVer active on link.id
 	work            fastWork
@@ -230,7 +231,7 @@ func (s *openAISession) newTurn(id string) *desktopTurn {
 		id: id, ctx: ctx, cancel: cancel, started: time.Now(),
 		heard:       []segment{{id: id}},
 		invalidated: make(chan struct{}),
-		effort:      fastEffortNone,
+		effort:      fastEffortLow,
 	}
 	return s.turn
 }
@@ -434,11 +435,12 @@ func (s *openAISession) handle(b []byte) error {
 		if s.FastLoop() {
 			s.onFastSpeechCommitted(t)
 		}
+		wait := finalTranscriptWait
 		s.workers.Go(func() {
 			select {
 			case <-t.ctx.Done():
 				return
-			case <-time.After(finalTranscriptWait):
+			case <-time.After(wait):
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				if t == s.turn && t.id == e.ItemID && !t.transcribed {

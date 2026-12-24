@@ -120,7 +120,7 @@ Item {
     duration: Style.duration(280); easing.type: Easing.OutCubic }
 
   NumberAnimation { id: morphIn; target: root; property: "morph"; to: 1
-    duration: Style.duration(200); easing.type: Easing.OutCubic }
+    duration: Style.duration(60); easing.type: Easing.OutCubic }
   SequentialAnimation {
     id: morphOut
     PauseAnimation { duration: Style.duration(140) }
@@ -142,6 +142,8 @@ Item {
   property double _lastMove: 0
   property double _lastFrame: 0
   property var _ringList: []
+  property bool _clickOnArrival: false
+  property bool _returnAfterClick: false
 
   function flyTo(x, y, ms) {
     _fromX = orbX
@@ -160,8 +162,15 @@ Item {
     } else {
       _flightMs = d
       _flown = 0
-      _startVX = _velX * d
-      _startVY = _velY * d
+      // Keep forward momentum on a redirect. Carrying the old velocity
+      // through a reversal or a short landing can overshoot the control.
+      var dx = x - orbX, dy = y - orbY
+      var dist2 = dx * dx + dy * dy
+      var v = dist2 > 0 ? d * (_velX * dx + _velY * dy) / dist2 : 0
+      v = Math.max(0, Math.min(2, v))
+      _startVX = dx * v
+      _startVY = dy * v
+      _lastFrame = Date.now()
       flying = true
     }
     wake()
@@ -184,8 +193,20 @@ Item {
     return v + t * t * (3 * (10 * d - 6 * v) + t * (4 * (8 * v - 15 * d) + t * 5 * (6 * d - 3 * v)))
   }
 
-  function step() {
-    var now = Date.now()
+  function land(now) {
+    orbX = _toX
+    orbY = _toY
+    _velX = 0
+    _velY = 0
+    flying = false
+    if (_clickOnArrival) {
+      _clickOnArrival = false
+      showClick(orbX, orbY, now)
+      if (_returnAfterClick) endDrive()
+    }
+  }
+
+  function step(now) {
     // Growing the window to the whole screen can stall a frame. Slow down for
     // it instead of skipping part of the flight.
     var dt = Math.min(40, Math.max(0, now - _lastFrame))
@@ -195,11 +216,7 @@ Item {
       _flown += dt
       var t = Math.min(1, _flown / _flightMs)
       if (t >= 1) {
-        orbX = _toX
-        orbY = _toY
-        _velX = 0
-        _velY = 0
-        flying = false
+        land(now)
       } else {
         var dx = _toX - _fromX, dy = _toY - _fromY
         orbX = _fromX + glide(t, dx, _startVX)
@@ -215,7 +232,9 @@ Item {
     var rkeep = []
     for (var m = 0; m < _ringList.length; m++) {
       var q = _ringList[m]
-      var ra = (now - q.t0) / Style.duration(460)
+      var duration = Style.duration(460)
+      if (duration <= 0) continue
+      var ra = Math.max(0, now - q.t0) / duration
       if (ra >= 1) continue
       rkeep.push(q)
       var re = 1 - Math.pow(1 - ra, 3)
@@ -233,7 +252,7 @@ Item {
     }
   }
 
-  FrameAnimation { running: root.ticking; onTriggered: root.step() }
+  FrameAnimation { running: root.ticking; onTriggered: root.step(Date.now()) }
 
   // ---- events --------------------------------------------------------------------
   // Stay out for a moment in case another request follows, then head home.
@@ -243,6 +262,8 @@ Item {
   function endDrive() {
     linger.stop()
     if (!drive) return
+    _clickOnArrival = false
+    _returnAfterClick = false
     drive = false
     morphIn.stop()
     if (!shown) {
@@ -266,6 +287,12 @@ Item {
   function onCursor(x, y, ms) {
     if (!shown || !working) return
     linger.stop()
+    _returnAfterClick = false
+    // If two actions arrive within a frame, start the next move at the
+    // previous click, never transfer its feedback to the new destination.
+    var now = Date.now()
+    if (_clickOnArrival) land(now)
+    else if (flying) step(now)
     morphOut.stop()
     if (!drive) {
       drive = true
@@ -275,14 +302,20 @@ Item {
     flyTo(x, y, ms)
   }
 
+  function showClick(x, y, now) {
+    _ringList.push({ x: x, y: y, t0: now })
+    if (_ringList.length > ringMax) _ringList.shift()
+    clickAnim.restart()
+    wake()
+  }
+
   function onAction(op, hasPoint, x, y) {
     if (!shown) return
     if (drive) {
-      if (hasPoint && op !== "move" && op !== "scroll") {
-        _ringList.push({ x: x, y: y, t0: Date.now() })
-        if (_ringList.length > ringMax) _ringList.shift()
-        clickAnim.restart()
-        wake()
+      if (hasPoint && op !== "move" && op !== "scroll" && op !== "drag") {
+        // Input never waits on us. Start both effects on the landing frame.
+        if (flying && x === _toX && y === _toY) _clickOnArrival = true
+        else showClick(x, y, Date.now())
       } else if (!hasPoint || op === "scroll") {
         hop(false)
       }
@@ -307,6 +340,7 @@ Item {
       // The companion needs to be back before it shows a reply or an error,
       // and must return home promptly on physical pointer takeover.
       if (drive && omadiveState === "idle" && !replyPending) linger.restart()
+      else if (omadiveState === "idle" && _clickOnArrival) _returnAfterClick = true
       else endDrive()
       if (omadiveState === "paused") {
         happyLook = false

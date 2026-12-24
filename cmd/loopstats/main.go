@@ -73,6 +73,12 @@ type usageOnlyStats struct {
 	drainedWithUsage int
 	prefillWithUsage int
 
+	// WebSocket attempts whose decision is the HTTP row that follows.
+	retry              int
+	retryWithUsage     int
+	retryAwaitingDrain int
+	failedDrains       int // of drainedWithUsage, the ones for a failed look
+
 	inSum         int64
 	outSum        int64
 	cachedSum     int64
@@ -90,7 +96,7 @@ type usageOnlyStats struct {
 type decisionStats struct {
 	total int
 
-	// Real decision categories (excludes usage-only drained/prefill rows).
+	// Real decision categories (excludes usage-only drained/prefill/retry rows).
 	terra   int
 	local   int
 	preview int
@@ -156,7 +162,7 @@ type decisionStats struct {
 	// Separate preview latency metric (transport=preview, completed).
 	elapsedPreviewCompleted []time.Duration
 
-	// Observed token usage across all billable rows (terra, preview, drained, prefill).
+	// Observed token usage across all billable rows (terra, preview, drained, prefill, retry).
 	inTokens         tokenMetric
 	outTokens        tokenMetric
 	cachedTokens     tokenMetric
@@ -175,6 +181,7 @@ type decisionStats struct {
 	canceledDrainableNoUsage int
 	canceledHTTPPreviewNoUse int
 	failedNoUsage            int
+	failedAwaitingDrain      int
 }
 
 type tokenMetric struct {
@@ -184,6 +191,8 @@ type tokenMetric struct {
 	missingCanceledNonDrainable int
 	missingCanceledDrainable    int
 	observedDrained             int
+	missingFailedDrainable      int
+	observedFailedDrained       int
 }
 
 func (m *tokenMetric) add(v int64) {
@@ -192,10 +201,9 @@ func (m *tokenMetric) add(v int64) {
 }
 
 func (m *tokenMetric) missing() int {
-	unmatched := m.missingCanceledDrainable - m.observedDrained
-	if unmatched < 0 {
-		unmatched = 0
-	}
+	// Matched separately, so a late failure cannot stand in for a cancellation.
+	unmatched := max(0, m.missingCanceledDrainable-m.observedDrained) +
+		max(0, m.missingFailedDrainable-m.observedFailedDrained)
 	return m.missingNonCanceled + m.missingCanceledNonDrainable + unmatched
 }
 
@@ -207,19 +215,26 @@ const (
 	usageRowLocalOrSkipped
 	usageRowDrained
 	usageRowPrefill
+	usageRowAwaitingFailedDrain
+	usageRowFailedDrained
 )
 
 func (m *tokenMetric) record(kind usageRowKind, isCanceled, drainableCancel, present bool, val int64) {
 	if present {
 		m.add(val)
-		if kind == usageRowDrained {
+		switch kind {
+		case usageRowDrained:
 			m.observedDrained++
+		case usageRowFailedDrained:
+			m.observedFailedDrained++
 		}
 		return
 	}
 	switch kind {
-	case usageRowDrained, usageRowLocalOrSkipped:
-		// Drained rows only supply delayed usage for an already-counted canceled WS decision;
+	case usageRowAwaitingFailedDrain:
+		m.missingFailedDrainable++
+	case usageRowDrained, usageRowFailedDrained, usageRowLocalOrSkipped:
+		// Drained rows only supply delayed usage for an already-counted WS look;
 		// local/skipped rows are $0 and never billed.
 	case usageRowPrefill:
 		m.missingNonCanceled++
@@ -249,6 +264,7 @@ type toolStats struct {
 	duplicate    int
 	early        int
 	duringSpeech int
+	skipped      map[string]int // never attempted, by reason
 
 	standaloneWaits int
 	clickWithWait   int
@@ -288,6 +304,7 @@ func newSummary() *summary {
 			ops:       make(map[string]int),
 			methods:   make(map[string]int),
 			failures:  make(map[string]int),
+			skipped:   make(map[string]int),
 			waitModes: make(map[string]int),
 			waitEnded: make(map[string]int),
 		},
@@ -576,7 +593,8 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 		hasOutcome bool
 		outcome    string
 
-		yieldReason bool
+		yieldReason     bool
+		drainForFailure bool
 
 		hasTransport bool
 		transport    string
@@ -625,6 +643,8 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 			if !hasOutcome {
 				outcome, hasOutcome = v, true
 			}
+		case "drain_for":
+			drainForFailure = v == "failed"
 		case "transport":
 			if !hasTransport && v != "" {
 				transport, hasTransport = v, true
@@ -739,27 +759,44 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 		}
 	}
 
-	// Usage-only rows (drained WS sibling completions and WS prefills, or dedicated
-	// prefill transport) retain token sums but are excluded from decision counts,
-	// outcomes, tier, effort, transport, planning, calls, and latency metrics.
+	// Usage-only rows (drained WS looks, WS prefills, dedicated prefill transport,
+	// and WS attempts retried over HTTP) retain token sums but are excluded from
+	// decision counts, outcomes, tier, effort, transport, planning, calls, and
+	// latency metrics.
 	isPrefill := outcome == "prefill" || safeTransport == "prefill"
-	isDrained := !isPrefill && outcome == "drained"
-	if isPrefill || isDrained {
+	awaitingFailedDrain := drainForFailure && !hasAnyToken
+	if isPrefill || outcome == "drained" || outcome == "retry" {
 		u.total++
-		if isPrefill {
+		var withUsage *int
+		switch {
+		case isPrefill:
 			u.prefill++
+			withUsage = &u.prefillWithUsage
 			recordUsage(usageRowPrefill, false, false)
-		} else {
+		case outcome == "retry":
+			u.retry++
+			withUsage = &u.retryWithUsage
+			if awaitingFailedDrain {
+				u.retryAwaitingDrain++
+				recordUsage(usageRowAwaitingFailedDrain, false, false)
+			} else {
+				recordUsage(usageRowTerra, false, false)
+			}
+		default:
 			u.drained++
-			recordUsage(usageRowDrained, false, false)
+			withUsage = &u.drainedWithUsage
+			if drainForFailure {
+				if hasAnyToken {
+					u.failedDrains++
+				}
+				recordUsage(usageRowFailedDrained, false, false)
+			} else {
+				recordUsage(usageRowDrained, false, false)
+			}
 		}
 		if hasAnyToken {
 			u.withUsage++
-			if isPrefill {
-				u.prefillWithUsage++
-			} else {
-				u.drainedWithUsage++
-			}
+			*withUsage++
 			if hasIn {
 				u.inSum += inVal
 				u.hasIn = true
@@ -972,6 +1009,12 @@ func (s *summary) consumeDecision(fields string, legacy bool) {
 	drainableCancel := isCanceled && !hasAnyToken && safeTransport != "http" && safeTransport != "http-fallback"
 	if hasAnyToken {
 		d.terraWithUsage++
+	} else if awaitingFailedDrain {
+		// The outcome may still be cancelled, if that came right after the failure.
+		d.failedNoUsage++
+		d.failedAwaitingDrain++
+		recordUsage(usageRowAwaitingFailedDrain, false, false)
+		return
 	} else if isCanceled {
 		d.canceledNoUsage++
 		if drainableCancel {
@@ -1114,6 +1157,13 @@ func (s *summary) consumeTool(fields string) {
 			}
 		}
 	})
+
+	// Calls dropped before they ran have a timing row but no outcome or latency.
+	switch failure {
+	case "dependency-failed", "context-changed":
+		t.skipped[failure]++
+		return
+	}
 
 	safeOp := sanitizeOp(op)
 	t.ops[safeOp]++
@@ -1324,7 +1374,7 @@ func sanitizeFailure(v string) string {
 		"close-up-rejected", "close-up-unavailable", "outside-window",
 		"target-changed", "target-not-found", "ambiguous-target",
 		"blocked-target", "lookup-unavailable", "activation-uncertain",
-		"dependency-failed", "recheck", "previous-window",
+		"recheck", "previous-window",
 		"invalid-call", "execution-failed":
 		return v
 	}
@@ -1469,8 +1519,12 @@ func (s *summary) writeReport(w io.Writer) error {
 		fmt.Fprintf(&b, "  looks (terra completed): actionable=%d (wait_calls=%d wait_only=%d) yielded=%d (bare_wait=%d dropped_yield=%d) escalated=%d final_done=%d\n",
 			d.terraActionable, d.terraWaitCalls, d.terraWaitOnly, d.yieldedLooks, d.bareWaitYields, d.terraDroppedYields, d.escalatedLooks, d.finalDone)
 	}
-	fmt.Fprintf(&b, "  usage-only (excluded from decisions): total=%d (drained=%d prefill=%d)\n",
+	fmt.Fprintf(&b, "  usage-only (excluded from decisions): total=%d (drained=%d prefill=%d",
 		u.total, u.drained, u.prefill)
+	if u.retry > 0 {
+		fmt.Fprintf(&b, " retry=%d", u.retry)
+	}
+	fmt.Fprintln(&b, ")")
 	fmt.Fprintf(&b, "  transport: %s\n", formatCounts(d.transports, d.missingTransport))
 	if d.steered > 0 {
 		fmt.Fprintf(&b, "  planning (terra): %s (steered=%d)\n", formatCounts(d.planning, d.missingPlanning), d.steered)
@@ -1502,6 +1556,9 @@ func (s *summary) writeReport(w io.Writer) error {
 	if u.total > 0 || d.preview > 0 || d.local > 0 || d.skipped > 0 {
 		fmt.Fprintf(&b, "    sources (rows with usage): terra=%d preview=%d drained=%d prefill=%d",
 			d.terraWithUsage, d.previewWithUsage, u.drainedWithUsage, u.prefillWithUsage)
+		if u.retry > 0 {
+			fmt.Fprintf(&b, " retry=%d", u.retryWithUsage)
+		}
 		if d.local > 0 || d.skipped > 0 {
 			var excl []string
 			if d.local > 0 {
@@ -1543,6 +1600,9 @@ func (s *summary) writeReport(w io.Writer) error {
 	fmt.Fprintf(&b, "Tools: total=%d\n", t.total)
 	fmt.Fprintf(&b, "  outcomes: succeeded=%d failed=%d duplicate=%d early=%d during_speech=%d\n",
 		t.succeeded, t.failed, t.duplicate, t.early, t.duringSpeech)
+	if len(t.skipped) > 0 {
+		fmt.Fprintf(&b, "  skipped (never attempted): %s\n", formatCounts(t.skipped, 0))
+	}
 	waitParts := fmt.Sprintf("standalone=%d, click_with_wait=%d", t.standaloneWaits, t.clickWithWait)
 	if t.otherWithWait > 0 {
 		waitParts += fmt.Sprintf(", other=%d", t.otherWithWait)
@@ -1576,12 +1636,13 @@ func (s *summary) writeReport(w io.Writer) error {
 }
 
 func writeUsageCaveats(b *strings.Builder, d *decisionStats, u *usageOnlyStats) {
-	unrecoveredDrainable := d.canceledDrainableNoUsage - u.drainedWithUsage
+	canceledDrains := u.drainedWithUsage - u.failedDrains
+	unrecoveredDrainable := d.canceledDrainableNoUsage - canceledDrains
 	if unrecoveredDrainable < 0 {
 		unrecoveredDrainable = 0
 	}
 	unrecoveredCanceled := d.canceledHTTPPreviewNoUse + unrecoveredDrainable
-	extraDrained := u.drainedWithUsage - d.canceledDrainableNoUsage
+	extraDrained := canceledDrains - d.canceledDrainableNoUsage
 	if extraDrained < 0 {
 		extraDrained = 0
 	}
@@ -1589,22 +1650,31 @@ func writeUsageCaveats(b *strings.Builder, d *decisionStats, u *usageOnlyStats) 
 	if d.canceledNoUsage > 0 {
 		if unrecoveredCanceled > 0 {
 			fmt.Fprintf(b, "    caveat: %d canceled decision(s) have unknown usage (canceled_without_usage=%d, drained_with_usage=%d",
-				unrecoveredCanceled, d.canceledNoUsage, u.drainedWithUsage)
+				unrecoveredCanceled, d.canceledNoUsage, canceledDrains)
 			if d.canceledHTTPPreviewNoUse > 0 {
 				fmt.Fprintf(b, ", non_drainable_http_or_preview=%d", d.canceledHTTPPreviewNoUse)
 			}
 			fmt.Fprintln(b, "); canceled HTTP/preview requests, closed sockets, or unfinished drains are not logged — reconcile actual charges with provider usage.")
 		} else {
 			fmt.Fprintf(b, "    caveat: %d canceled decision(s) without inline usage matched by %d drained WS row(s); failed drains, disconnects, or canceled HTTP/preview requests still have unknown server-side usage — reconcile actual charges with provider usage.\n",
-				d.canceledNoUsage, u.drainedWithUsage)
+				d.canceledNoUsage, canceledDrains)
 		}
 	}
 	if extraDrained > 0 {
 		fmt.Fprintf(b, "    caveat: %d drained usage-only row(s) had no matching canceled decision in this log window (log may start mid-turn).\n",
 			extraDrained)
 	}
-	if d.failedNoUsage > 0 {
-		fmt.Fprintf(b, "    caveat: %d failed decision(s) omitted usage; partial server-side usage may be unlogged — reconcile with provider usage.\n",
-			d.failedNoUsage)
+	awaiting := d.failedAwaitingDrain + u.retryAwaitingDrain
+	if extra := u.failedDrains - awaiting; extra > 0 {
+		fmt.Fprintf(b, "    caveat: %d drained usage-only row(s) had no matching failed decision in this log window (log may start mid-turn).\n",
+			extra)
+	}
+	if n := d.failedNoUsage + u.retry - u.retryWithUsage - min(awaiting, u.failedDrains); n > 0 {
+		kind := "decision(s)"
+		if u.retry > 0 {
+			kind = "decision(s) or retried attempt(s)"
+		}
+		fmt.Fprintf(b, "    caveat: %d failed %s omitted usage; partial server-side usage may be unlogged — reconcile with provider usage.\n",
+			n, kind)
 	}
 }

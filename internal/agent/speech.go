@@ -40,6 +40,7 @@ type desktopRequest struct {
 	changedSinceSpeech bool          // an action decided on the final words has run
 	provisional        string        // wording of the last action decided before those
 	provisionalBatch   *streamBatch  // and the response it came from
+	interrupted        []Action      // presses of repeated keys that were cut short
 	refused            *streamBatch  // last response that was told not to repeat something
 	part               atomic.Uint64 // speech items so far, counting on after a pause
 	completed          atomic.Uint64 // part+1 once the request is finished
@@ -157,7 +158,7 @@ func (r *streamRun) resumeSpeech(e stream.Event) {
 	}
 	d.handoffPending.Store(false)
 	d.speechEnded.Store(0)
-	r.steps = 0
+	r.restartSteps()
 	old := r.speech
 	r.beginSpeech(e.ID)
 	t := r.speech
@@ -315,7 +316,7 @@ func (r *streamRun) advanceSpeech(pending int) <-chan time.Time {
 	}
 	fast := r.fastLoop()
 	look := r.observed != nil && changed && t.looks > 0
-	if t.unavailable || t.text == "" || (!t.dirty && !t.follow && !look) || frame == nil || (r.MaxSteps > 0 && r.steps >= r.MaxSteps) {
+	if t.unavailable || t.text == "" || (!t.dirty && !t.follow && !look) || frame == nil || (r.MaxSteps > 0 && r.spent() >= r.MaxSteps) {
 		return nil
 	}
 	if t.ready != nil {
@@ -551,7 +552,8 @@ func (d *desktopRequest) repeatedLive(a Action, text string, revision uint64) bo
 	switch a.Op {
 	case "type", "omarchy", "shell":
 	case "key":
-		if !strings.EqualFold(a.Keys, "Return") && !strings.EqualFold(a.Keys, "Enter") {
+		again := a.Count > 1 && a.Count == d.progress[len(d.progress)-1].Count // the same repeat, proposed anew
+		if !again && !strings.EqualFold(a.Keys, "Return") && !strings.EqualFold(a.Keys, "Enter") {
 			return false
 		}
 	default:
@@ -617,6 +619,25 @@ func (d *desktopRequest) mayRepeat(j *streamJob, a Action) bool {
 // then press Enter" asks for one Return. An action the words do not name, like
 // the Tab of "fill in every field", can only be told apart by such words alone.
 func (d *desktopRequest) asksForMore(words string, a Action) (asks, named bool) {
+	expected, named, rest := timesNamed(plainWords(words), a)
+	for _, done := range d.progress {
+		if sameEffect(a, done) {
+			if done.Op == "key" {
+				expected -= max(1, done.Count)
+			} else {
+				expected--
+			}
+		}
+	}
+	if expected > 0 || repeatInstruction.MatchString(strings.Join(rest, " ")) {
+		return true, named
+	}
+	return !named && slices.ContainsFunc(rest, func(w string) bool { return repeatWords[w] }), named
+}
+
+// timesNamed adds up how often the words ask for a by name. It also returns
+// the words that do not belong to it.
+func timesNamed(said []string, a Action) (times int, named bool, rest []string) {
 	var name string
 	switch a.Op {
 	case "type":
@@ -626,7 +647,7 @@ func (d *desktopRequest) asksForMore(words string, a Action) (asks, named bool) 
 	case "key":
 		name = a.Keys[strings.LastIndexByte(a.Keys, '+')+1:]
 	}
-	said, nameWords, rest := plainWords(words), plainWords(name), []string(nil)
+	nameWords := plainWords(name)
 	if a.Op == "key" {
 		for i, w := range said {
 			if w == "enter" {
@@ -637,26 +658,17 @@ func (d *desktopRequest) asksForMore(words string, a Action) (asks, named bool) 
 			nameWords[0] = "return"
 		}
 	}
-	expected := 0
 	for len(said) > 0 {
 		if len(nameWords) > 0 && len(said) >= len(nameWords) && slices.Equal(said[:len(nameWords)], nameWords) {
 			said = said[len(nameWords):]
 			n, used := repeatsAfter(said)
-			expected, said = expected+n, said[used:]
+			times, said = times+n, said[used:]
 			named = true
 			continue
 		}
 		rest, said = append(rest, said[0]), said[1:]
 	}
-	for _, done := range d.progress {
-		if sameEffect(a, done) {
-			expected--
-		}
-	}
-	if expected > 0 || repeatInstruction.MatchString(strings.Join(rest, " ")) {
-		return true, named
-	}
-	return !named && slices.ContainsFunc(rest, func(w string) bool { return repeatWords[w] }), named
+	return times, named, rest
 }
 
 // repeatsAfter reads how often the words just named are asked for, and how

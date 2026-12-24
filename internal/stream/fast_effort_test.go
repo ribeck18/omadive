@@ -107,10 +107,10 @@ func TestFastLoopDataIsNotControl(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.look(calls(shellCall()))
-			r.effort("none")
+			r.effort("low")
 			e := fastWaitEvent(t, r.s, EventToolCall)
 			r.ack(e, data)
-			r.nextEffort("none")
+			r.nextEffort("low")
 			if r.finished() {
 				t.Fatal("data stopped the request")
 			}
@@ -126,7 +126,7 @@ func TestFastLoopDataBeginningWithErrorDoesNotStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.look(calls(shellCall()))
-	r.effort("none")
+	r.effort("low")
 	r.ack(fastWaitEvent(t, r.s, EventToolCall), "ERROR: stopped after 3 files")
 	r.nextEffort("low") // a step that failed, but still not the executor's stop
 	if r.finished() {
@@ -137,13 +137,14 @@ func TestFastLoopDataBeginningWithErrorDoesNotStop(t *testing.T) {
 // The executor's own words keep their effect.
 func TestFastLoopControlResultsStillCount(t *testing.T) {
 	for _, c := range []struct {
-		name, args, result, effort string
+		name, args, result string
+		failed             bool
 	}{
-		{"scroll", `{"direction":"down"}`, ResultScrollUnmoved + " Try Page_Down.", "low"},
-		{"key", `{"combo":"Tab"}`, ResultAlreadyPerformed, "low"},
-		{"type", `{"text":"hi"}`, ResultAlreadyTyped, "low"},
-		{"key", `{"combo":"Tab"}`, "ERROR: Save not found", "low"},
-		{"key", `{"combo":"Tab"}`, "ok", "none"},
+		{"scroll", `{"direction":"down"}`, ResultScrollUnmoved + " Try Page_Down.", true},
+		{"key", `{"combo":"Tab"}`, ResultAlreadyPerformed, true},
+		{"type", `{"text":"hi"}`, ResultAlreadyTyped, true},
+		{"key", `{"combo":"Tab"}`, "ERROR: Save not found", true},
+		{"key", `{"combo":"Tab"}`, "ok", false},
 	} {
 		t.Run(c.name+" "+c.result, func(t *testing.T) {
 			r := newFastRig(t)
@@ -151,18 +152,21 @@ func TestFastLoopControlResultsStillCount(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.look(calls(call(c.name, c.args)))
-			r.effort("none")
+			r.effort("low")
 			r.ran(c.name, c.result)
-			if c.effort == "none" {
-				return // a plain success waits for the screen, see TestFastLoopAdaptiveReasoning
+			r.nextEffort("low")
+			r.s.mu.Lock()
+			failed := r.s.turn.work.futile
+			r.s.mu.Unlock()
+			if failed != c.failed {
+				t.Fatalf("failed = %v, want %v", failed, c.failed)
 			}
-			r.nextEffort(c.effort)
 		})
 	}
 }
 
 // A call cut short by a correction, a pause or a cancellation did not fail, so
-// the look that follows is no reason to think harder. A real failure still is.
+// only an earlier failure should count toward a medium retry.
 func TestFastLoopCutStepsDoNotRaiseEffort(t *testing.T) {
 	for name, tail := range map[string]string{
 		"corrected":     "ERROR: " + CutSpeechChanged,
@@ -180,10 +184,13 @@ func TestFastLoopCutStepsDoNotRaiseEffort(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.look(calls(shellCall(), shellCall()))
-			r.effort("none")
+			r.effort("low")
 			r.ran("shell", "ok")
 			r.ran("shell", tail)
-			r.nextEffort("none")
+			r.look(calls(shellCall()))
+			r.effort("low")
+			r.ran("shell", "ERROR: grep: no such directory")
+			r.nextEffort("low")
 		})
 		t.Run(name+" after a failure", func(t *testing.T) {
 			r := newFastRig(t)
@@ -191,10 +198,67 @@ func TestFastLoopCutStepsDoNotRaiseEffort(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.look(calls(shellCall(), shellCall()))
-			r.effort("none")
+			r.effort("low")
 			r.ran("shell", "ERROR: grep: no such directory")
 			r.ran("shell", tail)
-			r.nextEffort("low")
+			r.look(calls(shellCall()))
+			r.effort("low")
+			r.ran("shell", "ERROR: grep: no such directory")
+			r.nextEffort("medium")
 		})
+	}
+}
+
+func TestFastLoopWatchEndsAfterAction(t *testing.T) {
+	r := newFastRig(t)
+	if err := r.s.SendText(r.s.ctx, "click Ready when it appears and continue"); err != nil {
+		t.Fatal(err)
+	}
+	r.nextEffort("low")
+	r.frame("ready")
+	r.look(does("watch", "click Ready"))
+	r.effort("none")
+	r.frame("next")
+	r.ran("click", "ok")
+	d := r.look(waits)
+	r.effort("low")
+	if d.parent.id != "watch" || lastConfigEffort(d.delta) != fastEffortLow || lastConfigEffort(d.request.Input) != fastEffortLow {
+		t.Fatal("expected low effort on both linked and standalone continuations")
+	}
+}
+
+func TestFastLoopWatchEndsOnNewSpeech(t *testing.T) {
+	r := newFastRig(t)
+	r.speak("a")
+	r.live("a", 1, "click Ready")
+	r.nextEffort("low")
+	r.frame("loading")
+	r.nextEffort("none")
+
+	const more = "click Ready and then Save"
+	r.s.heardLive("a", more)
+	r.s.UpdateLive(r.s.ctx, LiveRequest{ID: "a", Revision: 1, Text: more})
+	r.nextEffort("low")
+	r.frame("still loading")
+	r.nextEffort("none")
+
+	r.stopTalking("a")
+	r.handOff("a", "", "")
+	r.nextEffort("low")
+}
+
+func TestFastLoopLateWaitCannotLowerEffortForNewWords(t *testing.T) {
+	p := scriptLooks(t)
+	p.moveScreen()
+	fastSpeakStart(t, p.openAISession, "u")
+	p.heardLive("u", "click Ready")
+	p.must(p.RespondLive(p.ctx, LiveRequest{ID: "u", Revision: 1, Text: "click Ready"}))
+	earlier := receive(t, p.looks)
+	speakLive(t, p.openAISession, "click Ready and then Save")
+	current := receive(t, p.looks)
+	p.yield(earlier)
+	fresh := p.next()
+	if fresh.words != current.words || lookEffort(fresh) != fastEffortLow {
+		t.Fatalf("look after a stale wait used %q effort for %q", lookEffort(fresh), fresh.words)
 	}
 }

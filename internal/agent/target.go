@@ -248,13 +248,13 @@ func (r *streamRun) pointFrame(ctx context.Context, saw, prev *screen.Shot, minA
 	return shot, nil
 }
 
-func (r *streamRun) settledPointFrame(ctx context.Context, saw, prev *screen.Shot, x, y float64) (*screen.Shot, error) {
+func (r *streamRun) settledPointFrame(ctx context.Context, spot *grounding.Spot, saw, prev *screen.Shot) (*screen.Shot, error) {
 	for range 4 {
 		next, err := r.pointFrame(ctx, saw, prev, time.Time{})
 		if err != nil {
 			return nil, err
 		}
-		if grounding.Unchanged(prev, next, x, y) {
+		if spot.Unchanged(prev, next) {
 			return next, nil
 		}
 		prev = next
@@ -275,6 +275,18 @@ func (r *streamRun) underOverlay(s *screen.Shot, gx, gy float64) bool {
 		}
 	}
 	return false
+}
+
+const controlWidth, controlHeight = 384, 224
+
+// Keep the drawn tip and glow out of the exact comparison patch. A
+// close-up covers more pixels, especially on downsampled screenshots.
+func approachClearance(s *screen.Shot, closeup bool) float64 {
+	if !closeup {
+		return 90
+	}
+	w, h := s.Monitor.LogicalSize()
+	return 90 + math.Hypot(controlWidth*w/(2*float64(s.Width)), controlHeight*h/(2*float64(s.Height)))
 }
 
 func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) {
@@ -326,9 +338,17 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if r.underOverlay(saw, gx, gy) || outside && (pinned || w != nil && w.Monitor != saw.Monitor.ID) {
 		return "", errOutsideWindow
 	}
-	needsCheck := pointNeedsVerify(a, j.instruction)
+	var needsCheck bool
 	switch {
-	case a.Icon != "":
+	case !r.fastLoop():
+		needsCheck = pointNeedsVerify(a, j.instruction)
+	case outside:
+		needsCheck = fastPointNeedsVerify(a, j.instruction, nil)
+	default:
+		needsCheck = fastPointNeedsVerify(a, j.instruction, w)
+	}
+	switch {
+	case a.Icon != "" && needsCheck:
 		j.timing.Targeting = "icon"
 	case needsCheck:
 		j.timing.Targeting = "point-check"
@@ -380,11 +400,28 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		r.publishPointMismatch(ctx, shot, x, y, gx, gy, current)
 		return errTargetChanged
 	}
+	// Decode the model's frame while the fresh one is being captured.
+	spot := grounding.NewSpot(x, y)
+	go spot.Decode(saw)
+	drawn, _ := r.Hands.Pointer.(deferredCursor)
+	if drawn != nil {
+		// Move only the drawing until the fresh frame confirms the point.
+		if err := context.Cause(ctx); err != nil {
+			return "", err
+		}
+		if err := j.abortedErr(); err != nil {
+			return "", err
+		}
+		if j.superseded() {
+			return "", errSpeechChanged
+		}
+		drawn.Approach(gx, gy, approachClearance(saw, needsCheck))
+	}
 	before, err := r.pointFrame(ctx, saw, nil, time.Time{})
 	if err != nil {
 		return "", err
 	}
-	if !grounding.Unchanged(saw, before, x, y) {
+	if !spot.Unchanged(saw, before) {
 		return "", mismatch(before)
 	}
 	if r.underOverlay(before, gx, gy) {
@@ -393,7 +430,10 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if err := current(); err != nil {
 		return "", err
 	}
-	if needsCheck {
+	// A close-up of the resting icon is wasted once hover restyles it. Check
+	// the hovered control instead, unless even a hover needs prior approval.
+	hoverFirst := needsCheck && w != nil && !outside && iconHoverFirst(a, j.instruction)
+	if needsCheck && !hoverFirst {
 		verifyStart := time.Now()
 		if err := verifyControl(ctx, verifier, before, x, y, a, j.instruction); err != nil {
 			return "", err
@@ -405,7 +445,7 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		if !grounding.Unchanged(saw, rechecked, x, y) || !grounding.Unchanged(before, rechecked, x, y) {
+		if !spot.Unchanged(saw, rechecked) || !spot.Unchanged(before, rechecked) {
 			return "", mismatch(rechecked)
 		}
 		if r.underOverlay(rechecked, gx, gy) {
@@ -419,10 +459,10 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		if err != nil {
 			return err
 		}
-		if grounding.Unchanged(before, after, x, y) {
+		if spot.Unchanged(before, after) {
 			return nil
 		}
-		if after, err = r.settledPointFrame(ctx, saw, after, x, y); err != nil {
+		if after, err = r.settledPointFrame(ctx, spot, saw, after); err != nil {
 			return err
 		}
 		if err := current(); err != nil {
@@ -436,15 +476,61 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		if err != nil {
 			return errTargetChanged
 		}
-		if !grounding.Unchanged(after, still, x, y) {
+		if !spot.Unchanged(after, still) {
 			return mismatch(still)
 		}
 		before = still
 		return nil
 	}
-	drawn, _ := r.Hands.Pointer.(deferredCursor)
+	// checkHoveredIcon presses only on a frame that the close-up confirmed and
+	// a later capture still matches exactly.
+	checkHoveredIcon := func() error {
+		after, err := r.pointFrame(ctx, saw, before, warpAt)
+		if err != nil {
+			return err
+		}
+		for try := 0; ; try++ {
+			// Two equal captures: hover styling may start a frame late.
+			if after, err = r.settledPointFrame(ctx, spot, saw, after); err != nil {
+				return err
+			}
+			if r.underOverlay(after, gx, gy) {
+				return errOutsideWindow
+			}
+			if err := current(); err != nil {
+				return err
+			}
+			verifyStart := time.Now()
+			if err := verifyControl(ctx, verifier, after, x, y, a, j.instruction); err != nil {
+				return err
+			}
+			if err := current(); err != nil {
+				return err
+			}
+			still, err := r.pointFrame(ctx, saw, after, verifyStart)
+			if err != nil {
+				return err
+			}
+			if spot.Unchanged(after, still) {
+				before = still
+				return nil
+			}
+			// A tooltip can appear beside the icon during the close-up. Check
+			// the new frame once more, but only if the icon itself is
+			// identical. Otherwise something else may have moved here.
+			if try > 0 || !spot.CoreUnchanged(after, still) {
+				return mismatch(still)
+			}
+			after = still
+		}
+	}
 	beforePress := func() error {
-		if needsCheck {
+		switch {
+		case hoverFirst:
+			if err := checkHoveredIcon(); err != nil {
+				return err
+			}
+		case needsCheck:
 			if err := checkHover(); err != nil {
 				return err
 			}
@@ -586,7 +672,8 @@ func (r *streamRun) clickOnce(j *streamJob) (string, error) {
 	if !validPoint(hintX, hintY) || !reachable(*hintX, *hintY) {
 		hintX, hintY = nil, nil
 	} else if drawn != nil {
-		drawn.Approach(before.ToGlobalNorm(*hintX, *hintY))
+		gx, gy := before.ToGlobalNorm(*hintX, *hintY)
+		drawn.Approach(gx, gy, approachClearance(before, true))
 	}
 	verifier, canVerify := r.Session.(stream.Previewer)
 	var x, y float64
@@ -807,7 +894,7 @@ func controlCrop(shot *screen.Shot, x, y float64) ([]byte, error) {
 	if err != nil || src.Bounds().Dx() != shot.Width || src.Bounds().Dy() != shot.Height {
 		return nil, errTargetChanged
 	}
-	const w, h = 384, 224
+	const w, h = controlWidth, controlHeight
 	cx := min(int(x*float64(shot.Width)/1000), shot.Width-1)
 	cy := min(int(y*float64(shot.Height)/1000), shot.Height-1)
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))

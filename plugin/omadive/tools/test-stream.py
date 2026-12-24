@@ -1,6 +1,7 @@
 """Exercise the bar widget, floating pill, and control socket offscreen without the user's daemon."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,12 +13,52 @@ shell = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "shell"
 test = """
 import QtQuick
 import Quickshell
+import qs.Commons as Commons
 
 ShellRoot {
   id: root
   property var widget
   property int step: -1
   Item { id: host }
+  Commons.Translations { id: catalog; directory: Quickshell.env("CATALOG_URL") }
+
+  function displayed(item) {
+    let values = "text" in item ? [item.text] : []
+    for (const child of item.children) values = values.concat(displayed(child))
+    return values
+  }
+
+  function checkUsage(client) {
+    const component = Qt.createComponent(Quickshell.env("USAGE_URL"))
+    if (component.status !== Component.Ready) throw new Error(component.errorString())
+    const u = client.usage
+    if (!u) throw new Error("missing usage")
+    const markup = "<img src='https://example.invalid/usage'>"
+    const view = component.createObject(host, {width: 280, catalog: catalog, usage: u})
+    const cases = [
+      [{}, "$0.48|Est. per active min|$2.91|Session|$1.86 canceled · 51% cached|Low effort · Fast"],
+      [{active_seconds: 0, session_usd: 0, canceled_usd: 0.003, input_tokens: 0, effort: "none", tier: "default"},
+       "—|Est. per active min|$0.00|Session|<$0.01 canceled · — cached|No reasoning · Standard"],
+      [{incomplete: true, canceled_usd: 0}, "$0.48+|Partial est. per active min|$2.91+|Session|— canceled · 51% cached|Low effort · Fast"],
+      [{missing: 2, session_usd: 0}, "$0.48+|Partial est. per active min|—|Session|$1.86+ canceled · 51% cached|Low effort · Fast"],
+      [{session_usd: markup, active_per_min: -1, canceled_usd: null, cached_tokens: markup, effort: markup, tier: markup},
+       "—|Est. per active min|—|Session|— canceled · — cached|"],
+    ]
+    for (const [change, want] of cases) {
+      view.usage = Object.assign({}, u, change)
+      const got = displayed(view).join("|")
+      if (got !== want) throw new Error("usage shows " + got + ", want " + want)
+    }
+    view.usage = null
+    if (/undefined|NaN/.test(displayed(view).join("|"))) throw new Error("unmarked unknown usage")
+    view.destroy()
+    for (const s of [{provider: "openai"}, {provider: "openai", usage: markup}, {provider: "openrouter", usage: u}]) {
+      client.applyStatus({provider: "openai", usage: u})
+      client.applyStatus(s)
+      if (client.usage !== null) throw new Error("stale usage")
+    }
+  }
+
   Timer {
     interval: 50
     repeat: true
@@ -31,6 +72,13 @@ ShellRoot {
       var widget = root.widget
       var client = widget.omadive
       var provider = Quickshell.env("TEST_PROVIDER")
+      if (root.step === 6) {
+        if (client.connected) return
+        if (client.usage !== null) throw new Error("usage survived a disconnect")
+        console.log("STREAM_TEST_OK")
+        Qt.quit()
+        return
+      }
       if (!client.connected || client.provider !== provider) return
       var direct = provider !== "openrouter"
       var button = widget.children.find(item => "tooltipText" in item)
@@ -150,13 +198,15 @@ ShellRoot {
         if (client.state !== "idle" || client.listeningEnabled || client.streamConnected) return
         if (widget.liveState !== "paused" || widget.glyph !== "\\u{F036D}" || widget.stateLabel !== "Paused")
           throw new Error("emergency stop from pointer pause did not return to muted idle")
+        if (direct) checkUsage(client)
+        else if (client.usage !== null) throw new Error("usage shown for " + provider)
         var markup = "<img src='https://example.invalid/widget'>"
         client.applyStatus({provider: markup, state: markup})
         if (widget.direct || client.listeningEnabled || client.streamConnected || widget.providerName !== "")
           throw new Error("stale direct session")
         if (button.tooltipText.indexOf("<") >= 0) throw new Error("unsafe tooltip")
-        console.log("STREAM_TEST_OK")
-        Qt.quit()
+        client.applyStatus({provider: "openai", usage: {session_usd: 1}})
+        client.autoConnect = false
       }
       root.step++
     }
@@ -204,13 +254,47 @@ ShellRoot {
           || Math.abs(pill._toX - 900) > 0.5 || Math.abs(pill._toY - 500) > 0.5)
         throw new Error("pill did not enter drive mode: drive=" + pill.drive + " working=" + pill.working)
 
+      // Accelerating into a short landing must never carry the tip past
+      // the button. Input may already have arrived before the next frame.
+      pill.onCursor(0, 0, 0)
+      pill.onCursor(500, 0, 70)
+      pill.step(pill._lastFrame + 35)
+      if (Math.abs(pill.orbX - 250) > 0.01) throw new Error("missing intermediate frame")
+      pill.flyTo(260, 0, 20)
+      client.handleLine(JSON.stringify({ type: "action", op: "click", x: 260, y: 0 }))
+      for (let t = 0; t < 19; t++) {
+        let prev = pill.orbX
+        pill.step(pill._lastFrame + 1)
+        if (pill.orbX < prev || pill.orbX > 260 || pill.rings.length)
+          throw new Error("overshoot or early click feedback")
+      }
+      pill.step(pill._lastFrame + 1)
+      if (pill.orbX !== 260 || pill.flying || pill.rings.length !== 1 || pill.rings[0].x !== 260)
+        throw new Error("click feedback did not land with the tip")
+
+      // Back-to-back cursor events must leave feedback at the click.
+      pill.onCursor(270, 0, 18)
+      pill.onAction("click", true, 270, 0)
+      pill.onCursor(260, 0, 0)
+      if (pill._clickOnArrival || pill._ringList.length !== 2 || pill._ringList[1].x !== 270)
+        throw new Error("rapid redirect misplaced click feedback")
+
+      // A reversal must immediately move toward the new target.
+      pill.onCursor(900, 500, 100)
+      pill.step(pill._lastFrame + 30)
+      let fromX = pill.orbX
+      pill.flyTo(10, 500, 36)
+      pill.step(pill._lastFrame + 5)
+      if (pill.orbX >= fromX) throw new Error("reversal moved away from the new target")
+      pill.onAction("click", true, 10, 500)
+
       // Physical pointer takeover sends state "paused": must endDrive() promptly, not linger.
       client.applyStatus({
         provider: "openai", ready: true, state: "paused",
         always_live: true, stream_connected: true, stream_fps: 2.0,
         pill: { enabled: true, character: "pill", palette: "aurora", position: "bottom-center" }
       })
-      if (pill.drive) throw new Error("pill stayed in drive mode during pointer pause")
+      if (pill.drive || pill._clickOnArrival) throw new Error("pill stayed in drive mode during pointer pause")
       if (pill.working) throw new Error("pill reported working during pointer pause")
       if (Math.abs(pill._toX - pill.homeX) > 0.5 || Math.abs(pill._toY - pill.homeY) > 0.5
           || (!pill.flying && (Math.abs(pill.orbX - pill.homeX) > 0.5 || Math.abs(pill.orbY - pill.homeY) > 0.5)))
@@ -322,6 +406,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (work / "shell.qml").write_text(test)
     env = dict(os.environ, OMADIVE_SOCKET=str(work / "fake.sock"),
                WIDGET_URL=(plugin / "BarWidget.qml").as_uri(),
+               USAGE_URL=(plugin / "UsageView.qml").as_uri(),
+               CATALOG_URL=(plugin / "i18n").as_uri(),
                QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                QT_QPA_PLATFORMTHEME="", QT_STYLE_OVERRIDE="", XDG_RUNTIME_DIR=tmp)
     for provider in ("openai", "openrouter"):
@@ -337,4 +423,41 @@ with tempfile.TemporaryDirectory() as tmp:
             finally:
                 daemon.terminate()
 
+def run_start_test():
+    """start.sh runs the checkout's newest build, or the installed command without one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, installed = Path(tmp, "checkout"), Path(tmp, "path")
+        for folder in ("plugin/omadive", "cmd/omadive", "bin"):
+            (root / folder).mkdir(parents=True)
+        installed.mkdir()
+        (root / "go.mod").touch()
+        (root / "cmd/omadive/main.go").touch()
+        shutil.copy(plugin / "start.sh", root / "plugin/omadive")
+        env = dict(os.environ, PATH=f"{installed}:{os.environ['PATH']}")
+
+        def build(path, age):
+            path.write_text(f'#!/bin/bash\necho "{path.relative_to(tmp)} $1"\n')
+            path.chmod(0o755)
+            os.utime(path, (age, age))
+
+        def expect(want):
+            got = subprocess.check_output(["bash", root / "plugin/omadive/start.sh"], env=env, text=True).strip()
+            if got != want + " start":
+                sys.exit(f"start.sh ran {got}, want {want}")
+
+        build(installed / "omadive", 9000)
+        expect("path/omadive")
+        build(root / "bin/omadive-fast", 1000)
+        expect("checkout/bin/omadive-fast")
+        link = root / "bin/omadive"
+        link.symlink_to("omadive-fast")
+        expect("checkout/bin/omadive-fast")
+        link.unlink()
+        for age, name in ((2000, "bin/omadive"), (3000, "omadive"), (4000, "bin/omadive-fast")):
+            build(root / name, age)
+            expect("checkout/" + name)
+        print("start.sh build selection passed")
+
+
 run_pill_test()
+run_start_test()

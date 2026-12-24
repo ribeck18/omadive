@@ -46,6 +46,7 @@ type openAILiveTurn struct {
 	cancel context.CancelFunc
 	id     string
 	pcm    chan []byte // closed by awaitCaption once speech has ended
+	report func(string, time.Duration)
 }
 
 // A short request can end before its first caption arrives. This bounds the
@@ -151,7 +152,7 @@ func (s *openAISession) newTranscriber() *openAILiveTurn {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	t := &openAILiveTurn{ctx: ctx, cancel: cancel, pcm: make(chan []byte, 250)}
+	t := &openAILiveTurn{ctx: ctx, cancel: cancel, pcm: make(chan []byte, 250), report: s.asrUsage.report}
 	l.workers.Go(func() {
 		defer cancel()
 		err := t.run(l.endpoint, s.client.key, func(text string, complete bool) bool {
@@ -323,6 +324,8 @@ func (t *openAILiveTurn) run(endpoint, key string, heard func(text string, compl
 	if err != nil {
 		return err
 	}
+	usage := newLiveSpeechUsage()
+	defer usage.finish(t.report)
 	conn.run(func(b []byte) error {
 		var e openAIEvent
 		if err := json.Unmarshal(b, &e); err != nil {
@@ -336,6 +339,7 @@ func (t *openAILiveTurn) run(endpoint, key string, heard func(text string, compl
 				conn.emit(Event{Kind: EventTranscript, Text: e.Delta})
 			}
 		case "conversation.item.input_audio_transcription.completed":
+			usage.completed(b)
 			conn.emit(Event{Kind: EventTranscript, Text: e.Transcript, Final: true})
 		}
 		return nil
@@ -360,6 +364,7 @@ func (t *openAILiveTurn) run(endpoint, key string, heard func(text string, compl
 			if err := send(pcm); err != nil {
 				return err
 			}
+			usage.sent += int64(len(pcm))
 		case event, ok := <-conn.Events():
 			if !ok {
 				return errors.New("live transcription connection closed")

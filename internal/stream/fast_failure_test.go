@@ -219,7 +219,7 @@ func TestMalformedOutputIsRetriedOnce(t *testing.T) {
 		first, second := p.overlap()
 		p.fail(first, errMalformed)
 		retry := p.next()
-		if lookEffort(second) != fastEffortNone || lookEffort(retry) != fastEffortLow {
+		if lookEffort(second) != fastEffortLow || lookEffort(retry) != fastEffortLow {
 			t.Fatalf("effort %s, then %s", lookEffort(second), lookEffort(retry))
 		}
 		p.fail(second, errMalformed) // was in flight already

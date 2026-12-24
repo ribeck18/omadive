@@ -165,6 +165,10 @@ func luminance(shot *screen.Shot) *image.Gray {
 // around the spot, allowing independent screen updates such as a clock ticking
 // elsewhere.
 func Unchanged(before, after *screen.Shot, nx, ny float64) bool {
+	return unchanged(before, after, nx, ny, decode)
+}
+
+func unchanged(before, after *screen.Shot, nx, ny float64, decode func(*screen.Shot) image.Image) bool {
 	if before == nil || after == nil || before.Monitor != after.Monitor ||
 		before.Width <= 0 || before.Height <= 0 ||
 		before.Width != after.Width || before.Height != after.Height ||

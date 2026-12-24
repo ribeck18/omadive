@@ -29,13 +29,14 @@ const (
 	CutSuperseded    = "action superseded by a newer update or pause"
 	CutBatchFailed   = "skipped after earlier action failed or was cancelled. Inspect the screen and try another approach"
 	CutMonitor       = "skipped after switching monitors. Inspect the new display before continuing"
+	CutContext       = "skipped after switching or submitting. Continue from the current screen"
 	CutNoEffect      = "skipped because the preceding action had no visible effect. Inspect the current screen and try another approach"
 )
 
 var (
 	executorLimit = regexp.MustCompile(`^ERROR: stopped after \d+ actions$`)
 	cutTexts      = []string{
-		CutSpeechChanged, CutPaused, CutSuperseded, CutBatchFailed, CutMonitor, CutNoEffect,
+		CutSpeechChanged, CutPaused, CutSuperseded, CutBatchFailed, CutMonitor, CutContext, CutNoEffect,
 		context.Canceled.Error(),
 	}
 )

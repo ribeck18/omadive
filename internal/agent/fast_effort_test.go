@@ -38,14 +38,14 @@ func TestFastLoopCorrectionDoesNotRaiseEffort(t *testing.T) {
 	if r == nil {
 		t.Fatal("no look at the corrected request")
 	}
-	if strings.Contains(r.rawBody, `"effort":"low"`) {
-		t.Errorf("a call cut short by the correction raised the effort:\n%s", r.rawBody)
+	if !strings.Contains(r.rawBody, `"effort":"low"`) || strings.Contains(r.rawBody, `"effort":"medium"`) {
+		t.Errorf("expected low effort after the correction:\n%s", r.rawBody)
 	}
 	s.release()
 }
 
 // A step that really fails still earns another look at low effort.
-func TestFastLoopFailedStepRaisesEffort(t *testing.T) {
+func TestFastLoopFailedStepRetriesAtLow(t *testing.T) {
 	h := newFastSpeechHarness(t, false)
 	h.keys.failOnce("Tab", errors.New("no focus"))
 	h.text <- "Press Tab then Return"
@@ -54,8 +54,8 @@ func TestFastLoopFailedStepRaisesEffort(t *testing.T) {
 	if r == nil {
 		t.Fatal("no look after the failed step")
 	}
-	if !strings.Contains(r.rawBody, `"effort":"low"`) {
-		t.Errorf("a failed step did not raise the effort:\n%s", r.rawBody)
+	if !strings.Contains(r.rawBody, `"effort":"low"`) || strings.Contains(r.rawBody, `"effort":"medium"`) {
+		t.Errorf("expected a low-effort retry after the failed step:\n%s", r.rawBody)
 	}
 }
 

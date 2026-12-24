@@ -128,8 +128,10 @@ func TestFastLoopIdenticalDisplayAfterActionIsNew(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Only the look after waiting in vain for a change has more effort.
-			if waited := strings.Contains(string(body), "configuration_update"); waited == tc.fresh {
+			s.mu.Lock()
+			waited := s.turn.recovery.stalled
+			s.mu.Unlock()
+			if waited == tc.fresh {
 				t.Errorf("waited for a screen change: %v", waited)
 			}
 			if unchanged := strings.Contains(string(body), "Screen unchanged"); unchanged == tc.fresh {

@@ -244,6 +244,11 @@ func TestPointFirstDoesNotWaitOnDrawnPointer(t *testing.T) {
 		r, _, saw, _ := newPointFirstRig(t)
 		p, k := &drawnPointer{}, &timedKeys{}
 		r.s.Hands.Pointer, r.s.Hands.Keys = p, k
+		capture := r.s.CapturePoint
+		r.s.CapturePoint = func(ctx context.Context, m hypr.Monitor) (*screen.Shot, error) {
+			p.log = append(p.log, "capture")
+			return capture(ctx, m)
+		}
 		a, err := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
 		if err != nil {
 			t.Fatal(err)
@@ -258,8 +263,11 @@ func TestPointFirstDoesNotWaitOnDrawnPointer(t *testing.T) {
 		if elapsed := k.at.Sub(start); elapsed != 0 {
 			t.Fatalf("fast click waited %v for drawn pointer", elapsed)
 		}
-		if !slices.Equal(p.log, []string{"warp", "land"}) {
-			t.Fatalf("pointer log = %v, want [warp land]", p.log)
+		if p.clearance != 90 {
+			t.Fatalf("ordinary point clearance = %v", p.clearance)
+		}
+		if !slices.Equal(p.log, []string{"approach", "capture", "warp", "land"}) {
+			t.Fatalf("pointer log = %v, want [approach capture warp land]", p.log)
 		}
 	})
 }
@@ -343,7 +351,8 @@ func TestPointFirstIrreversibleAndIconRequireCloseupAndRecheck(t *testing.T) {
 		{"delete-label", "click", `{"label":"Delete","x":250,"y":500}`, "", "point-check", "Delete"},
 		{"buy-label", "click", `{"label":"Buy now","x":250,"y":500}`, "", "point-check", "Buy now"},
 		{"bare-irreversible-instruction", "click", `{"x":512,"y":340}`, "send the email", "point-check", "send the email"},
-		{"click-icon", "click_icon", `{"target":"pencil","x":500,"y":500}`, "", "icon", "pencil"},
+		{"irreversible-icon", "click_icon", `{"target":"trash can","x":500,"y":500}`, "", "icon", "trash can"},
+		{"icon-for-irreversible-instruction", "click_icon", `{"target":"pencil","x":500,"y":500}`, "send the email", "icon", "pencil"},
 	}
 
 	for _, tc := range cases {
@@ -444,7 +453,7 @@ func TestPointFirstHoverChecksOnVerifiedClick(t *testing.T) {
 					return cloneShotWithTime(hovered, time.Now()), nil
 				}
 			}
-			a, _ := ParseStreamTool("click_icon", []byte(`{"target":"pencil","x":500,"y":500}`))
+			a, _ := ParseStreamTool("click_icon", []byte(`{"target":"trash can","x":500,"y":500}`))
 			d := newDesktopRequest(t.Context())
 			defer d.cancel()
 			run := streamRun{StreamSession: &r.s}
@@ -721,6 +730,8 @@ func TestPointFirstSupersededAndCanceledDuringVerify(t *testing.T) {
 		r, v, saw, _ := newPointFirstRig(t)
 		d := newDesktopRequest(t.Context())
 		defer d.cancel()
+		p := &drawnPointer{}
+		r.s.Hands.Pointer = p
 		v.onVerify = func(int, stream.PreviewRequest) {
 			d.invalidLive.Store(3)
 		}
@@ -729,6 +740,10 @@ func TestPointFirstSupersededAndCanceledDuringVerify(t *testing.T) {
 		_, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, early: true, revision: 3, action: a, saw: saw, shot: saw})
 		if !errors.Is(err, errSpeechChanged) || len(r.keys.log) != 0 {
 			t.Fatalf("got err=%v clicks=%v", err, r.keys.log)
+		}
+		// One image pixel spans four logical pixels on this monitor.
+		if !slices.Equal(p.log, []string{"approach"}) || p.clearance < math.Hypot(192*4, 112*4)+35 {
+			t.Fatalf("superseded close-up: log=%v clearance=%v", p.log, p.clearance)
 		}
 	})
 

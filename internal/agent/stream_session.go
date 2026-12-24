@@ -36,6 +36,7 @@ var (
 	errPaused          = errors.New(stream.CutPaused)
 	errInvalidated     = errors.New(stream.CutSuperseded)
 	errMonitorChanged  = errors.New(stream.CutMonitor)
+	errContextChanged  = errors.New(stream.CutContext)
 	errMonitorMoved    = errors.New("screen changed monitors or is not ready")
 	errNoEffect        = errors.New(stream.CutNoEffect)
 	errUnrequestedWait = errors.New("timed wait or shell sleep is only allowed when the user explicitly requests a duration; do not wait for page readiness, use bare wait to yield")
@@ -126,6 +127,7 @@ type StreamSession struct {
 	// Retain the step budget and recent IDs across a resumed WebSocket.
 	recent      [256]string
 	next, steps int
+	extra       *atomic.Int64 // presses of repeated keys beyond the first
 	seenVAD     bool
 
 	readText func(string) func(context.Context, *screen.Shot) (bool, error) // replaces text recognition in tests
@@ -158,6 +160,10 @@ type streamBatch struct {
 	visualAt time.Time
 	before   view      // the screen just before the last visual action
 	acted    time.Time // when that action ran
+
+	unseen bool // focus moved somewhere the model has not seen in this response
+
+	keysFailed bool // a repeated key was cut short, and the steps after it never ran
 
 	provisional bool // dispatch only: the response began before the final transcript
 }
@@ -192,6 +198,9 @@ type streamJob struct {
 	heard                      uint64       // what the user had said when the call arrived
 	unheard                    bool         // and that already went beyond this decision
 	step                       int
+	extra                      *atomic.Int64 // see streamRun.spent
+	attempts, presses          int           // repeated key: presses tried, and completed
+	pastLimit                  bool          // unless the steps queued before it never run
 	result                     string
 	visualAt                   time.Time
 	more                       bool
@@ -720,7 +729,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 		stopPauseTimer()
 		stopSnap()
 	}
-	unpauseSessionForNewTask := func() {
+	unpauseSession := func() {
 		if !sessionPaused {
 			return
 		}
@@ -792,7 +801,8 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 		}
 		r.cancelling.Unlock()
 		r.request, r.speech = newDesktopRequest(ctx), nil
-		active, r.steps, transcript, reply, latestWords, hadTool, finishing = authorized, 0, "", "", "", false, false
+		active, transcript, reply, latestWords, hadTool, finishing = authorized, "", "", "", false, false
+		r.restartSteps()
 		finishingReq, finishingPart = nil, 0
 		batch = new(streamBatch)
 	}
@@ -889,7 +899,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 			if req.ordered {
 				textStarts++
 			} else if !keepPause {
-				unpauseSessionForNewTask()
+				unpauseSession()
 			}
 			if keepPause {
 				r.pausing.Lock()
@@ -955,7 +965,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					textStarts--
 					active = textStarts == 0
 					if active && !paused {
-						unpauseSessionForNewTask()
+						unpauseSession()
 					}
 				}
 				if e.Kind != stream.EventError || e.Obsolete != nil {
@@ -1026,7 +1036,7 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					r.resumeSpeech(e)
 				} else {
 					reset(false)
-					unpauseSessionForNewTask()
+					unpauseSession()
 					r.beginSpeech(speechID)
 				}
 				if r.speech != nil {
@@ -1231,12 +1241,16 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 					hadTool, batch = false, new(streamBatch)
 					continue
 				}
-				// A provider turn can end in the middle of a sequence of tools.
-				if active && !hadTool && !inSpeech && r.speech == nil && !r.request.handoffPending.Load() && !paused && !r.request.finished() {
+				// A pause interrupts an ordinary turn. A definitive reply
+				// has already closed the provider request and cannot resume.
+				if active && !hadTool && !inSpeech && r.speech == nil && !r.request.handoffPending.Load() && (!paused || e.Final) && !r.request.finished() {
 					// Even a silent final turn must release the desktop.
 					// Drain any pending cancellation before handing back.
 					doneReq, donePart := r.request, r.request.part.Load()
 					reset(false)
+					if e.Final {
+						unpauseSession()
+					}
 					finishing = len(pending) > 0
 					if finishing {
 						finishingReq, finishingPart = doneReq, donePart
@@ -1331,6 +1345,10 @@ func (r *streamRun) dispatch(ctx context.Context) error {
 func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time, active, alreadyAborted bool, latestWords string) *streamJob {
 	j := &streamJob{request: r.request, early: e.Live != 0, stale: e.Stale, instruction: e.Asked, part: r.request.part.Load(), frame: e.Frame,
 		timing: StreamTiming{ID: e.ID, Name: e.Name, Received: received, Early: e.Live != 0}}
+	if r.extra == nil {
+		r.extra = new(atomic.Int64)
+	}
+	j.extra = r.extra
 	j.heard = r.request.heard.Load()
 	unheard := e.Stale
 	if r.fastLoop() && e.Stale && e.Live == 0 {
@@ -1370,10 +1388,13 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 		j.action = Action{Op: "type", typing: e.Typing}
 	} else {
 		j.action, j.timing.Err = ParseStreamTool(e.Name, e.Args)
+		if j.timing.Err == nil {
+			j.timing.Err = r.checkKeyRepeat(j.action)
+		}
 	}
 	if j.timing.Err != nil {
 		r.steps++
-		j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
+		j.terminal = r.MaxSteps > 0 && r.spent() >= r.MaxSteps
 		j.complete = j.terminal
 		return j
 	}
@@ -1387,14 +1408,14 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 				if !plain {
 					j.timing.Err = errUnrequestedWait
 					r.steps++
-					j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
+					j.terminal = r.MaxSteps > 0 && r.spent() >= r.MaxSteps
 					j.complete = j.terminal
 					return j
 				}
 				if dur <= 0 || dur > maxTimeWait {
 					j.timing.Err = fmt.Errorf("wait duration must be between 1ms and %s", maxTimeWait)
 					r.steps++
-					j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
+					j.terminal = r.MaxSteps > 0 && r.spent() >= r.MaxSteps
 					j.complete = j.terminal
 					return j
 				}
@@ -1406,7 +1427,7 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 			if j.action.wait == nil || j.action.wait.mode != "time" || j.waitBudget <= 0 {
 				j.timing.Err = errUnrequestedWait
 				r.steps++
-				j.terminal = r.MaxSteps > 0 && r.steps >= r.MaxSteps
+				j.terminal = r.MaxSteps > 0 && r.spent() >= r.MaxSteps
 				j.complete = j.terminal
 				return j
 			}
@@ -1420,8 +1441,9 @@ func (r *streamRun) prepare(e stream.Event, frame *sentFrame, received time.Time
 		j.complete, j.terminal = true, true
 	case j.action.Op == "yield":
 		j.terminal = j.early
-	case r.MaxSteps > 0 && r.steps >= r.MaxSteps:
-		j.timing.Err = fmt.Errorf("stopped after %d actions", r.steps)
+	case r.MaxSteps > 0 && r.spent() >= r.MaxSteps:
+		j.timing.Err = fmt.Errorf("stopped after %d actions", r.spent())
+		j.pastLimit = true
 		j.complete, j.terminal = true, true
 	case r.Allow != nil && !r.Allow(j.action):
 		j.timing.Err = errors.New("action not allowed")
@@ -1542,10 +1564,16 @@ func (r *streamRun) execute(ctx context.Context) error {
 					if j.request.finished() {
 						j.timing.Err = errors.New("wait for a user request")
 						j.terminal, j.complete = true, false
-					} else if j.batch.failed && j.timing.Err == nil {
+					} else if (j.timing.Err == nil || j.pastLimit && j.batch.keysFailed) && (j.batch.failed || j.batch.unseen && blindInput(j.action)) {
+						if !j.batch.failed {
+							j.batch.failed, j.batch.dropErr = true, errContextChanged
+						}
 						// A terminal call in the same response was planned before the
 						// model knew the result. Return the error and let it recover.
 						j.timing.Err = j.batch.dropError()
+						if j.batch.keysFailed && j.step > 0 {
+							j.extra.Add(-1)
+						}
 						j.complete, j.terminal = false, false
 					} else if j.request.recoveryPending && j.complete && j.closing() && j.timing.Err == nil {
 						// Give the model one opportunity to correct a premature
@@ -1608,7 +1636,12 @@ func (r *streamRun) perform(j *streamJob) {
 	if d := j.request; d.progressPart != j.part {
 		// Repeating something after a pause is a new wish, not a replay.
 		d.progressPart, d.progress, d.changedSinceSpeech = j.part, nil, false
-		d.provisional, d.provisionalBatch, d.refused = "", nil, nil
+		d.provisional, d.provisionalBatch, d.refused, d.interrupted = "", nil, nil, nil
+	}
+	if t.Err == nil && !j.complete && r.stepsLeft(j) <= 0 {
+		// Repeated keys queued before this call have used up the limit.
+		t.Err = fmt.Errorf("stopped after %d actions", r.MaxSteps)
+		j.complete, j.terminal = true, true
 	}
 	// Coordinates only mean something on the frame the model took them from.
 	// The last one sent can already show another display.
@@ -1660,7 +1693,7 @@ func (r *streamRun) perform(j *streamJob) {
 		}
 	} else if t.Err == nil && a.Op == "yield" {
 		j.result = "ok"
-	} else if t.Err == nil && ((j.early && j.request.repeatedLive(a, j.instruction, j.revision)) || (!j.early && j.request.alreadyPerformed(a) && (navigationAction(a) || !j.request.mayRepeat(j, a)))) {
+	} else if t.Err == nil && j.request.replays(j, &a) {
 		j.result = stream.ResultAlreadyTyped
 		j.replayed = true
 	} else if t.Err == nil {
@@ -1720,6 +1753,8 @@ func (r *streamRun) perform(j *streamJob) {
 			j.result, t.Err = r.checkedScroll(j, a, ref)
 		case a.Op == "wait" && a.wait != nil:
 			j.result = r.holdRequested(j, *a.wait)
+		case a.Op == "key" && a.Count > 1:
+			j.result, t.Err = r.repeatKey(j, a)
 		default:
 			j.result, t.Err = r.Hands.Exec(j.ctx, a, ref)
 		}
@@ -1764,6 +1799,9 @@ func (r *streamRun) perform(j *streamJob) {
 				j.request.provisional, j.request.provisionalBatch = j.instruction, j.batch
 			} else if !j.early {
 				j.request.changedSinceSpeech = true
+				if a.Op == "key" {
+					j.request.interrupted = nil // gone on from there
+				}
 			}
 			if r.GroundClicks && a.Op == "click" {
 				// Control lookup and activation may span several frames.
@@ -1774,6 +1812,9 @@ func (r *streamRun) perform(j *streamJob) {
 				started = time.Now()
 			}
 			j.request.afterAction(j.ctx, r.Hands, a, origin)
+			if r.fastLoop() {
+				j.batch.trackContext(a)
+			}
 			j.batch.visualAt = started
 			if !j.pressed.IsZero() {
 				j.batch.acted = j.pressed // only later frames can show its effect
@@ -1808,12 +1849,15 @@ func (r *streamRun) perform(j *streamJob) {
 		j.request.recoveryPending = false
 	}
 	t.Operation, t.Arguments, t.Failure, t.Replayed = a.Op, actionArguments(a), failureReason(t.Err), j.replayed
+	if t.Err != nil && j.attempts > 0 {
+		t.Arguments += fmt.Sprintf(" pressed=%d", j.presses)
+	}
 	if t.Err != nil && a.Op == "" && t.Failure == "execution-failed" {
 		t.Failure = "invalid-call"
 	}
 	// Snapshot the latest visual action in this batch for the writer.
 	j.visualAt = j.batch.visualAt
-	if j.visual || refresh {
+	if j.visual || refresh || j.presses > 0 {
 		r.Screen.Kick()
 	}
 	if t.Err != nil {

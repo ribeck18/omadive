@@ -15,6 +15,7 @@ import (
 const (
 	fastEffortNone     = "none"
 	fastEffortLow      = "low"
+	fastEffortMedium   = "medium"
 	fastMaxConcurrency = 5
 	// Looks in a row that may fail. Those in flight often fail together, so
 	// only the one after a full burst shows that the trouble persists.
@@ -49,7 +50,6 @@ type fastRound struct {
 	candidates map[*fastCandidate]struct{}
 	winner     *fastCandidate
 	winnerDone bool
-	winnerErr  error
 
 	lastLookAt    time.Time
 	lastLookFrame []byte
@@ -57,7 +57,13 @@ type fastRound struct {
 	lastLookWords string
 	looked        bool
 
+	motion    frameMotion
+	seen      []picture // recent frames that needed no action for seenWords
+	seenWords string
+	wordsAt   time.Time // when the live wording last changed
+
 	timer         *time.Timer
+	timerAt       time.Time
 	timerGen      uint64
 	recoveryTimer *time.Timer
 	recoveryGen   uint64
@@ -121,7 +127,6 @@ type fastBatch struct {
 	local     bool
 	sentStale bool // the last call can't close the request
 	failed    bool // a step failed or was cut short, so the rest of the batch is dropped
-	faulted   bool // a step really failed, not merely cut short by a correction or pause
 	noEffect  bool
 	stopped   bool // executor signaled MaxSteps or unauthorized stop
 	records   []fastActionRecord
@@ -378,8 +383,8 @@ func (t *desktopTurn) lookedAt(p picture) { t.saw, t.sawFrom = p.jpeg, p.source 
 func (r *fastRound) lastLook() picture { return picture{r.lastLookFrame, r.lastLookFrom} }
 
 func capEffort(effort string) string {
-	if effort == fastEffortLow {
-		return fastEffortLow
+	if effort == fastEffortLow || effort == fastEffortMedium {
+		return effort
 	}
 	return fastEffortNone
 }
@@ -718,15 +723,19 @@ func (s *openAISession) onFastFrame(frame picture) {
 	if r.revision == 0 && !t.finalized {
 		return
 	}
+	r.motion.observe(frame)
 	// If we were waiting for a post-action screen change before starting the
 	// next round's first look, cancel the recovery timer and start immediately
-	// at effort "none" as soon as a distinct screen arrives.
+	// as soon as a distinct screen arrives.
 	if !r.looked && r.recoveryTimer != nil {
-		if len(frame.jpeg) > 0 && !frame.same(r.lastLook()) {
+		if postActionChanged(r.lastLook(), frame) {
 			r.stopTimers()
 			s.launchFastLook(t, r, frame)
 		}
 		return
+	}
+	if postActionChanged(r.lastLook(), frame) {
+		t.screenMoved()
 	}
 	s.maybeScheduleFastLook(t, r, false)
 }
@@ -860,6 +869,11 @@ func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, f
 	if s.paused {
 		return nil
 	}
+	t.recoverFor(words)
+	if t.recovery.spent(words) {
+		s.giveUp(t, revision)
+		return nil
+	}
 	t.closeFastRound(nil)
 	rctx, rcancel := context.WithCancelCause(t.ctx)
 	r := &fastRound{
@@ -906,28 +920,33 @@ func (s *openAISession) maybeScheduleFastLook(t *desktopTurn, r *fastRound, forc
 	if r.revision == 0 && !t.finalized {
 		return
 	}
+	now := time.Now()
+	if forceWords {
+		r.wordsAt = now
+	}
 	frame := s.roundFrame(t, r)
-	wordsChanged := r.asked != r.lastLookWords
-	frameChanged := !frame.same(r.lastLook())
-	if r.looked && !wordsChanged && !frameChanged {
-		return // static screen & unchanged words: never spin paid requests
+	wordsChanged := r.wordsChanged()
+	if r.looked && !wordsChanged && (frame.same(r.lastLook()) || r.covered(frame)) {
+		// A changed screen can be back before its look started. The last
+		// wait counted on that look, so its check is still to be made.
+		s.reconcileYield(t, r)
+		return // nothing else to show: never spin paid requests
 	}
-	if len(r.candidates) >= fastMaxConcurrency {
-		return
+	if !r.hasRoom() {
+		return // the next look to end takes the newest frame and words
 	}
-	if !r.looked || (forceWords && wordsChanged && len(r.candidates) == 0) {
+	active := r.activeLooks()
+	due := now
+	if r.looked && !(forceWords && wordsChanged && active == 0) {
+		due = r.lookDue(t, frame, active)
+	}
+	if !due.After(now) {
 		r.stopTimers()
 		s.launchFastLook(t, r, frame)
 		return
 	}
-	elapsed := time.Since(r.lastLookAt)
-	if elapsed >= fastLookInterval {
-		r.stopTimers()
-		s.launchFastLook(t, r, frame)
-		return
-	}
-	if r.timer == nil {
-		s.armLookTimer(t, r, fastLookInterval-elapsed)
+	if r.timer == nil || due.Before(r.timerAt) {
+		s.armLookTimer(t, r, due.Sub(now))
 	}
 }
 
@@ -938,6 +957,7 @@ func (s *openAISession) armLookTimer(t *desktopTurn, r *fastRound, wait time.Dur
 	}
 	r.timerGen++
 	gen := r.timerGen
+	r.timerAt = time.Now().Add(wait)
 	r.timer = time.AfterFunc(wait, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -949,7 +969,7 @@ func (s *openAISession) armLookTimer(t *desktopTurn, r *fastRound, wait time.Dur
 	})
 }
 
-// Under s.mu. Arms at most one low-effort timed recovery look if the previous
+// Under s.mu. Arms at most one timed recovery look if the previous
 // visual action produces no screen change within fastRecoveryDelay.
 func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 	if r.recoveryDone || r.recoveryTimer != nil {
@@ -965,19 +985,31 @@ func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 		}
 		r.recoveryTimer = nil
 		r.recoveryDone = true
-		t.effort = fastEffortLow
+		t.effort = t.recovery.unmoved()
+		if t.recovery.spent(r.asked) {
+			s.giveUp(t, r.revision)
+			return
+		}
 		s.launchFastLook(t, r, s.roundFrame(t, r))
 	})
 }
 
 // Under s.mu.
 func (s *openAISession) launchFastLook(t *desktopTurn, r *fastRound, frame picture) {
-	s.launchLook(t, r, frame, t.effort, "")
+	// A wait applies only to screen updates for the same wording in this round.
+	if t.effort == fastEffortNone && (!r.looked || r.wordsChanged()) {
+		t.effort = fastEffortLow
+	}
+	effort, nudge := t.effort, ""
+	if effort == fastEffortMedium {
+		t.effort, nudge = fastEffortLow, fastRetryNudge // for a single look
+	}
+	s.launchLook(t, r, frame, effort, nudge)
 }
 
 // Under s.mu. A nudge is for this look only and follows everything else.
 func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, effort, nudge string) {
-	if s.ctx.Err() != nil || s.paused || r.closed || r.winner != nil || len(r.candidates) >= fastMaxConcurrency {
+	if s.ctx.Err() != nil || s.paused || r.closed || r.winner != nil || !r.hasRoom() {
 		return
 	}
 	effort = capEffort(effort)
@@ -1024,17 +1056,18 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge
 	// Top-level reasoning.effort stays "none", top-level instructions stays
 	// empty (developer message is item 0), and no JSON tools are offered.
 	req := client.request("", fastEffortNone, nil)
-	if prompt != "" {
-		req.Input = append(req.Input, fastDeveloperMessage(prompt))
-	}
-	past, memory := s.memory.items()
-	req.Input = append(req.Input, past...)
+	hasPast, memory := req.addFastPrefix(prompt, s.memory)
 
 	words, focus := r.asked, r.focus
-	opening, update := t.requestText(r, len(past) != 0)
+	opening, update := t.requestText(r, hasPast)
 	req.Input = append(req.Input, userMessage(opening, ""))
+	history := len(req.Input)
 	for _, x := range t.history {
 		req.Input = append(req.Input, x.items...)
+	}
+	if r.revision == 0 {
+		// While speech goes on, the opening before it changes with every look.
+		req.markEnd(req.Input[history:])
 	}
 
 	// Reapply / switch effective effort before changed user content on full input.
@@ -1228,17 +1261,17 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			return
 		}
 		t.finished = true
-		s.post(t, Event{Kind: EventTurnEnd, Decision: out.timing})
+		s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: out.timing})
 		return
 	}
 
-	// Escalate: never executed; bump effective effort to low (capped at low).
+	// Escalate: never executed; bump effective effort from none to low.
 	if hasEscalate {
 		s.decidedFast(c, out, nil)
 		t.effort = fastEffortLow
-		if c.effort != fastEffortLow {
+		if c.effort == fastEffortNone {
 			for other := range r.candidates {
-				if other.effort != fastEffortLow {
+				if other.effort == fastEffortNone {
 					other.cancel(errEscalated)
 				}
 			}
@@ -1247,7 +1280,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			s.launchFastLook(t, r, s.roundFrame(t, r))
 			return
 		}
-		// Already at low (cap): fall through to yield semantics without spinning.
+		// Already thinking: only a failure raises it further. Fall through to yield semantics without spinning.
 		hasYield = true
 	}
 
@@ -1256,6 +1289,9 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		if !hasEscalate {
 			out.timing.Dropped = "yield"
 			s.decidedFast(c, out, nil)
+			if c.effort != fastEffortNone && fastWordsMatch(c.asked, r.asked) {
+				t.effort = fastEffortNone // watch for changes to this request
+			}
 		}
 		if c.revision != 0 && t.committed && len(r.candidates) == 0 {
 			// Live yield pending and user stopped talking: release live revision
@@ -1276,6 +1312,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			s.resumeDeferredFinalFast(t)
 			return
 		}
+		r.foundNothing(c)
 		if s.reconcileYield(t, r) {
 			return
 		}
@@ -1352,7 +1389,6 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	out.timing.Effort = c.effort
 	s.decidedFast(c, out, err)
 	r.winnerDone = true
-	r.winnerErr = err
 	t.worked = time.Now()
 
 	// Refresh completed arguments on already-delivered records (e.g. streamed
@@ -1404,7 +1440,8 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	}
 
 	// Preserve WS link only on clean response completion with unchanged prompt.
-	if err == nil && !c.broken && c.ctx.Err() == nil && out.link.id != "" && c.promptVer == s.promptVer {
+	// After a cut, the model would take the dropped commands for done.
+	if err == nil && !out.cut && !c.broken && c.ctx.Err() == nil && out.link.id != "" && c.promptVer == s.promptVer {
 		t.link = out.link
 		t.linkEffort = c.effort
 		t.linkPromptVer = c.promptVer
@@ -1444,9 +1481,6 @@ func (s *openAISession) acknowledgeFast(ctx context.Context, id, name, result st
 	if failed {
 		if t.fastBatch != nil {
 			t.fastBatch.failed = true
-			if !isCutResult(result) {
-				t.fastBatch.faulted = true
-			}
 			if isExecutorStopError(result) {
 				t.fastBatch.stopped = true
 			}
@@ -1514,21 +1548,12 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 		return
 	}
 
-	// Update adaptive reasoning effort: low on failure/no effect/broken stream,
-	// none after success, capped at low. A step cut short by a correction, a
-	// pause or a cancellation is no failure, and neither is the stream we broke.
-	streamErr := r != nil && r.winnerErr != nil && (r.winner == nil || !r.winner.broken)
-	switch {
-	case batch.faulted || batch.noEffect || streamErr:
-		t.effort = fastEffortLow
-	default:
-		t.effort = fastEffortNone
-	}
+	t.effort = t.recovery.record(batch)
 
 	if batch.stopped {
 		t.finished = true
 		if batch.sentStale {
-			s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
+			s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 		}
 		return
 	}
@@ -1550,7 +1575,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	}
 	if t.instruction == "" && t.isTranscribed() {
 		t.finished = true
-		s.post(t, Event{Kind: EventTurnEnd})
+		s.post(t, Event{Kind: EventTurnEnd, Final: true})
 		return
 	}
 
@@ -1576,7 +1601,7 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 		// provisional done that was subsequently confirmed), send a silent
 		// TurnEnd so the executor releases the desktop.
 		if batch.local || batch.sentStale {
-			s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
+			s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 		}
 		return
 	}
@@ -1596,8 +1621,8 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	immediate := batch.failed || batch.noEffect || wordsChanged || t.due || !batch.expectsVisualChange()
 	if !immediate {
 		// If no frame exists at all, or a distinct post-action frame already
-		// arrived while the action ran, continue immediately at effort "none".
-		if len(batch.before.jpeg) == 0 || (len(s.frame.jpeg) > 0 && !s.frame.same(batch.before)) {
+		// arrived while the action ran, continue immediately.
+		if len(batch.before.jpeg) == 0 || postActionChanged(batch.before, s.frame) {
 			immediate = true
 		}
 	}
@@ -1624,12 +1649,7 @@ func (s *openAISession) flushDrainedFastBatch(t *desktopTurn) {
 			t.modelActed = true
 		}
 	}
-	switch {
-	case batch.faulted || batch.noEffect:
-		t.effort = fastEffortLow
-	default:
-		t.effort = fastEffortNone
-	}
+	t.effort = t.recovery.record(batch)
 	t.lookedAt(batch.before)
 }
 
@@ -1659,14 +1679,14 @@ func (s *openAISession) resumeDeferredFinalFast(t *desktopTurn) {
 	if t.instruction == "" {
 		if t.isTranscribed() {
 			t.finished = true
-			s.post(t, Event{Kind: EventTurnEnd})
+			s.post(t, Event{Kind: EventTurnEnd, Final: true})
 		}
 		return
 	}
 	if t.settledFor(t.instruction) {
 		if t.isTranscribed() {
 			t.finished = true
-			s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
+			s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 		}
 		return
 	}
@@ -1895,12 +1915,12 @@ func (s *openAISession) finishSpeechFast(t *desktopTurn) error {
 	t.due = false
 	if t.instruction == "" {
 		t.finished = true
-		s.post(t, Event{Kind: EventTurnEnd})
+		s.post(t, Event{Kind: EventTurnEnd, Final: true})
 		return nil
 	}
 	if t.settledFor(t.instruction) {
 		t.finished = true
-		s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
+		s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 		return nil
 	}
 	if s.paused {
@@ -1983,7 +2003,7 @@ func (s *openAISession) onFastFinalTranscript(t *desktopTurn, finalWords string)
 			}
 			if len(t.pending) == 0 {
 				t.finished = true
-				s.post(t, Event{Kind: EventTurnEnd})
+				s.post(t, Event{Kind: EventTurnEnd, Final: true})
 			} else {
 				t.due = true
 			}
@@ -1997,7 +2017,7 @@ func (s *openAISession) onFastFinalTranscript(t *desktopTurn, finalWords string)
 				if t.settledFor(finalWords) {
 					t.due = false
 					t.finished = true
-					s.post(t, Event{Kind: EventTurnEnd, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
+					s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 					return nil
 				}
 				if t.due {
@@ -2074,8 +2094,11 @@ func (s *openAISession) onFastFinalTranscript(t *desktopTurn, finalWords string)
 	return nil
 }
 
-// Under s.mu. Prefills the warm WS prefix using the fast-loop developer message
-// with explicit cache breakpoint, effort "none", and no JSON tools.
+// Under s.mu. Prefills the rules while the first words are transcribed, so the
+// first look continues from them. A prefill is billed as plain input and is
+// not cached. Once there are earlier requests, their looks have cached the
+// rules and the history, so the next look reads those instead. A prefill that
+// went unused, such as after a noise, serves the next speech.
 func (s *openAISession) prefillFast(t *desktopTurn) {
 	if s.live == nil || s.ctx.Err() != nil {
 		return
@@ -2103,16 +2126,20 @@ func (s *openAISession) prefillFast(t *desktopTurn) {
 			s.mu.Unlock()
 			return
 		}
-		prompt := s.prompt
 		req := s.requestClient().request("", fastEffortNone, nil)
-		s.mu.Unlock()
-
 		// Memory may have been corrected or expired during the handshake.
-		if prompt != "" {
-			req.Input = append(req.Input, fastDeveloperMessage(prompt))
+		hasPast, memory := req.addFastPrefix(s.prompt, s.memory)
+		warm := s.live.prefix
+		reuse := !hasPast && warm.link.id != "" && warm.link.memory == memory && warm.promptVer == promptVer
+		if reuse {
+			// If the server no longer has it, the look sends everything.
+			t.link, t.linkEffort, t.linkPromptVer = warm.link, fastEffortNone, promptVer
 		}
-		past, memory := s.memory.items()
-		req.Input = append(req.Input, past...)
+		s.mu.Unlock()
+		if hasPast || reuse {
+			return
+		}
+
 		req.Input = append(req.Input, userMessage("A spoken request is starting.", ""))
 		out, err := s.live.respond(ctx, decision{request: req, prefill: true, memory: memory})
 		if err != nil || len(out.items) != 0 {
@@ -2120,6 +2147,7 @@ func (s *openAISession) prefillFast(t *desktopTurn) {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		s.live.prefix = warmPrefix{out.link, promptVer}
 		if pending() {
 			t.link = out.link
 			t.linkEffort = fastEffortNone

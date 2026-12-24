@@ -24,10 +24,14 @@ type SessionConfig struct {
 	ParseCommand      func(string) (Event, error)
 	LocalCommand      func(string) (Event, bool)
 
-	// Diagnostics. Both may run on any goroutine and with session locks
+	// Diagnostics. These may run on any goroutine and with session locks
 	// held, so they must return promptly and never call the session.
 	OnDecision func(DecisionTiming) // every decision that ended, including cancelled ones, and other usage
 	OnHeard    func(Heard)          // every final transcript, even of an interrupted request
+
+	// Billed duration of a transcription, or an estimate from audio boundaries
+	// or bytes sent if none was reported. Negative means unavailable.
+	OnSpeechUsage func(model string, duration time.Duration)
 }
 
 // ToolDecl describes a function whose arguments follow a JSON object schema.
@@ -76,7 +80,7 @@ type Event struct {
 	Source       FrameSource     // the executor's record of Frame, from a FrameSourceSender or LiveRequest
 	IDs          []string        // cancelled calls, empty cancels all pending calls
 	Text         string          // transcript or reply text delta
-	Final        bool            // Text contains the complete transcript
+	Final        bool            // Text contains the complete transcript. EventTurnEnd: the request is over for good
 	Audio        []byte          // 24 kHz mono signed PCM16 LE
 	ResumeHandle string          // EventResume or EventGoAway
 	Err          error           // EventError
@@ -92,6 +96,7 @@ type DecisionTiming struct {
 	Depth       int
 	Steered     bool
 	Dropped     string // why a decision made during speech was not used
+	DrainCause  string // "cancelled" or "failed" on a look that ended before its usage arrived, and on its later "drained" report
 
 	// Observed token usage reported by OpenAI. Nil means omitted by the response.
 	InputTokens      *int
@@ -104,10 +109,16 @@ type DecisionTiming struct {
 	// Set for OnDecision only.
 	Revision uint64        // zero for final or typed work
 	Words    string        // what the user had said when it was made
-	Outcome  string        // "completed", "cancelled" or "failed". Only usage: "drained" or "prefill"
+	Outcome  string        // "completed", "cancelled" or "failed". Only usage: "drained", "prefill" or "retry"
 	Reason   string        // why it was cancelled or failed
 	Calls    []string      // names of the tools it called
 	First    time.Duration // until the first call or typed text, zero if none
+}
+
+// HasUsage distinguishes zero tokens from missing provider data.
+func (m DecisionTiming) HasUsage() bool {
+	return m.InputTokens != nil || m.OutputTokens != nil || m.CachedTokens != nil ||
+		m.CacheWriteTokens != nil || m.TotalTokens != nil || m.ReasoningTokens != nil
 }
 
 // Heard is one final transcript.

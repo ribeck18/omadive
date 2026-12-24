@@ -138,7 +138,7 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 		return false
 	}
 	frame := s.roundFrame(t, r)
-	if !frame.same(r.lastLook()) {
+	if !frame.same(r.lastLook()) && !r.covered(frame) {
 		return false // something is happening, look at that first
 	}
 	t.reconciled = r.asked

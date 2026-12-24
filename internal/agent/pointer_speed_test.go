@@ -29,14 +29,18 @@ func TestRiskyLabels(t *testing.T) {
 // drawnPointer records the order of drawn and real pointer events.
 type drawnPointer struct {
 	fakePointer
-	log []string
+	log       []string
+	clearance float64
 }
 
 func (p *drawnPointer) MoveUnpublished(x, y float64) error {
 	p.log = append(p.log, "warp")
 	return p.fakePointer.MoveCursor(x, y)
 }
-func (p *drawnPointer) Approach(float64, float64) { p.log = append(p.log, "approach") }
+func (p *drawnPointer) Approach(_, _, clearance float64) {
+	p.clearance = clearance
+	p.log = append(p.log, "approach")
+}
 func (p *drawnPointer) ShowPosition(float64, float64) time.Duration {
 	p.log = append(p.log, "land")
 	return 150 * time.Millisecond

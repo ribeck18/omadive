@@ -87,6 +87,11 @@ them to resolve references, never to resume them unasked.
    image, coalescing updates roughly every 300 ms. It sends the time
    since the last action so a slow page need not get a second click.
    A static image with the same words never creates a polling loop.
+   The [motion check](../internal/stream/fast_schedule.go) reuses the
+   capture thumbnail. While another look runs, a small repeating change
+   can wait up to 1.2 seconds. A new signal keeps the ordinary cadence.
+   A growing caption can race three wordings before the first action
+   and two afterward. Corrections bypass this delay.
 4. The [line reader](../internal/stream/command_reader.go) and
    [command parser](../internal/agent/fast_commands.go) turn streamed
    text into validated events. The first actionable command wins.
@@ -96,13 +101,27 @@ them to resolve references, never to resume them unasked.
    commands through `agent.Hands` and acknowledges the result of each.
    A failed step drops the rest of the batch. A correction, stop or
    pointer pause can also interrupt execution before the next line.
-   The next step uses the results of completed actions. The default
-   `max_steps = 0` imposes no action count limit.
-6. A changed frame after a visual action can trigger the next look
-   immediately. A missing change after 500 ms triggers a low-effort
-   recovery attempt. Failed actions, an unmoved scroll and `escalate`
-   also select low effort. Success restores `none`. The scheduler never
-   asks Terra for a higher level.
+   A [focus change](../internal/agent/stream_context.go) cuts off input
+   into an unseen destination until a checked click, a predictable
+   focus shortcut or a new look. Each reply can run up to 32 commands,
+   including `done`. Extra lines are discarded. When that happens, the
+   next look uses the recorded results and a fresh screen. Omadive drops
+   the response link so the model cannot mistake discarded lines for work
+   it completed. Reaching the limit alone does not trigger recovery.
+   A [repeated key](../internal/agent/key_repeat.go) such as `key Shift+Left 12`
+   takes one command slot and allows 1 to 100 presses. Each press counts
+   toward a configured step limit. The default `max_steps = 0` imposes
+   no action count limit.
+6. Decisions start at `low`. After a bare `wait`, the loop watches for
+   screen changes at `none` until the wording changes or an action runs.
+   A changed frame after a visual action can trigger the next look
+   immediately. A failed action, an unmoved scroll or 500 ms without
+   a visible effect triggers [recovery](../internal/stream/fast_recovery.go).
+   The first failure selects `low`. The second failure of the same action
+   selects `medium` for one look, with no competing looks. The third ends
+   the request locally, as do six failures without progress. The model's
+   own `escalate` requests only `low`. Progress and corrections reset
+   recovery. A bare wait preserves the failure count.
 
 The [command list](../internal/stream/fast_prompt.go) includes screen input,
 clipboard, apps, browser controls, shell and the allowed Omarchy routes.
@@ -173,11 +192,21 @@ causes a new decision. The normal path skips label lookup and never
 waits for the companion animation. A stable point can still be the wrong
 control.
 
-Icons and [irreversible labels](../internal/agent/risk.go) also require a
-separate 384 × 224 close-up. An unlabeled point can inherit the risk
-from the instruction. The crop is sent to an isolated verifier that
-cannot take desktop actions. Another local check catches changes during
-verification. Ordinary Save and OK buttons use the local check alone.
+Omadive requests a separate 384 × 224 close-up for
+[irreversible labels and ambiguous icons](../internal/agent/risk.go).
+Ordinary Save and OK buttons and clearly described navigation icons such
+as Back to inbox, Older and Search use the local check alone. A bare
+point can inherit risk from the instruction. When the focused browser
+title identifies Excalidraw or tldraw, a request to erase and then draw
+can place points inside that window without a close-up. A control
+labeled Delete still requires one. Titles and icon descriptions are
+hints and cannot establish what is under a point.
+
+An isolated verifier that cannot take desktop actions receives the crop.
+Another local check catches changes during verification.
+When a low-risk icon needs verification, Omadive hovers first so one close-up
+covers its hover styling. Icons that may be irreversible are checked at rest
+before the pointer moves, and again if hovering changes them.
 The compatibility path for label-only calls retains DevTools, AT-SPI and
 local text recognition.
 
@@ -218,7 +247,11 @@ the fast loop. A change to this prefix invalidates old response links.
 A compatible previous response can accept just new words, results and
 a changed image. The chain is rebuilt from bounded local history at
 24 links. Effort changes use configuration updates so the reusable
-prefix stays the same.
+prefix stays the same. Terra [cache writes](../internal/stream/fast_cache.go)
+mark the rules and reusable history. New screenshots, changing captions
+and elapsed times stay outside the last breakpoint. Speech can warm the
+rules before a first request. Later speech skips this prefill when it
+can reuse a warm response or include earlier requests.
 
 `openai_fast_mode` requests the paid `fast` tier for subsequent decisions.
 By default the client omits `service_tier`. Configuration reload updates

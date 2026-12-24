@@ -93,6 +93,16 @@ example, a still desktop can produce this status.
   says nothing about microphone sharing.
 - `ready` reports setup readiness. Use `error` for failure details and
   `step` for the current task step. `pill` describes companion appearance.
+- OpenAI status can include `usage`, an in-memory estimate since daemon
+  startup. `session_usd` includes `canceled_usd` and `speech_usd`.
+  `active_per_min` divides this total by active task minutes. Treat it
+  as unavailable when `active_seconds` is zero. `session_seconds` also
+  includes idle and paused time. `incomplete` flags unknown charges and
+  `missing` counts unresolved reports. Late usage can change both.
+- Inside `usage`, `input_tokens` includes `cached_tokens` and
+  `cache_write_tokens`. `decisions` excludes previews, warmups, retries
+  and late usage reports. `effort` and `tier` describe the last completed
+  decision. Empty strings mean unknown.
 
 ### Events
 

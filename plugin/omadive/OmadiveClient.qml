@@ -28,6 +28,8 @@ Item {
   property bool alwaysLive: false
   property bool streamConnected: false
   property real streamFPS: 0
+  // OpenAI cost estimate from the latest status, or null when there is none.
+  property var usage: null
   property string transcript: ""
   property string reply: ""
   property string errorText: ""
@@ -120,6 +122,7 @@ Item {
     ready = s.ready === true
     if (typeof s.model === "string") model = s.model
     provider = typeof s.provider === "string" ? s.provider : ""
+    usage = provider === "openai" && s.usage && typeof s.usage === "object" ? s.usage : null
     alwaysLive = s.always_live === true
     streamConnected = s.stream_connected === true
     streamFPS = streamConnected && typeof s.stream_fps === "number" && isFinite(s.stream_fps)
@@ -211,6 +214,7 @@ Item {
         root.alwaysLive = false
         root.streamConnected = false
         root.streamFPS = 0
+        root.usage = null
         root.state = "idle"
         root.level = 0
         root.hearing = false
