@@ -205,7 +205,7 @@ func (s *openAISession) handleInworld(b []byte) error {
 	// result.speechStopped is informational only (silence does NOT finalize).
 	if tr := msg.Result.Transcription; tr != nil {
 		if tr.IsFinal {
-			return s.routerSpeechFinal(tr.Transcript)
+			return s.routerSpeechFinal(tr.Transcript, true)
 		}
 		return s.routerSpeechPartial(tr.Transcript, true)
 	}

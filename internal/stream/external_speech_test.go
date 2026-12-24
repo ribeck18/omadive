@@ -238,6 +238,77 @@ func TestTranscriptSenderDiscardedSegmentInvalidatesAndNeverExecutes(t *testing.
 		}
 	})
 
+	t.Run("discard followed by late partial and late final before next SpeechStart never executes", func(t *testing.T) {
+		var looks atomic.Int32
+		asked := make(chan string, 4)
+		s := newFastTestSession(t, SessionConfig{})
+		s.externalSpeech = true
+		s.inferFn = func(_ context.Context, _ *desktopTurn, _ uint64, d decision) (responseOutput, error) {
+			looks.Add(1)
+			asked <- d.words
+			call := Event{Kind: EventToolCall, ID: "done-next", Name: "done", Args: json.RawMessage(`{}`)}
+			d.sink.call(call)
+			return responseOutput{calls: []Event{call}, begun: []Event{call}}, nil
+		}
+
+		if err := s.SendTranscript(s.ctx, EventSpeechStart, ""); err != nil {
+			t.Fatal(err)
+		}
+		start := fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.SendTranscript(s.ctx, EventLiveTranscript, "delete files"); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventLiveTranscript)
+		if err := s.SendTranscript(s.ctx, EventSpeechEnd, ""); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechEnd)
+		fastWaitEvent(t, s, EventTranscript)
+		if err := s.FinalizeSpeech(s.ctx, start.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if te := fastWaitEvent(t, s, EventTurnEnd); !te.Final {
+			t.Fatalf("expected final TurnEnd on discard, got %+v", te)
+		}
+
+		// Stray late partial and late final after discard with no new EventSpeechStart must be ignored.
+		if err := s.SendTranscript(s.ctx, EventLiveTranscript, "delete files now"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SendTranscript(s.ctx, EventTranscript, "delete files now"); err != nil {
+			t.Fatal(err)
+		}
+		fastAssertNoEvent(t, s, 50*time.Millisecond)
+		if looks.Load() != 0 {
+			t.Fatalf("stray post-discard events executed %d looks", looks.Load())
+		}
+
+		// A fresh EventSpeechStart starts cleanly and executes normally.
+		if err := s.SendTranscript(s.ctx, EventSpeechStart, ""); err != nil {
+			t.Fatal(err)
+		}
+		next := fastWaitEvent(t, s, EventSpeechStart)
+		if next.ID == "" || next.ID == start.ID || next.Continues {
+			t.Fatalf("unexpected fresh start after discard: %+v", next)
+		}
+		if err := s.SendTranscript(s.ctx, EventTranscript, "click save"); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventSpeechEnd)
+		fastWaitEvent(t, s, EventTranscript)
+		if err := s.FinalizeSpeech(s.ctx, next.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-asked; got != "click save" {
+			t.Fatalf("fresh turn asked %q, want click save", got)
+		}
+		call := fastWaitEvent(t, s, EventToolCall)
+		fastWaitEvent(t, s, EventTurnEnd)
+		if err := s.SendToolResult(s.ctx, call.ID, call.Name, "ok", true); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("multi-segment noise discard preserves earlier segment words", func(t *testing.T) {
 		s := newFastTestSession(t, SessionConfig{})
 		s.externalSpeech = true
@@ -433,22 +504,28 @@ func TestTranscriptSenderTypedSupersessionAndConcurrentRaces(t *testing.T) {
 		}
 	})
 
-	t.Run("orphan partial without start is ignored", func(t *testing.T) {
+	t.Run("orphan partial or final without start is ignored", func(t *testing.T) {
 		s := newFastTestSession(t, SessionConfig{})
 		s.externalSpeech = true
 		if err := s.SendTranscript(s.ctx, EventLiveTranscript, "orphan partial"); err != nil {
 			t.Fatal(err)
 		}
+		if err := s.SendTranscript(s.ctx, EventTranscript, "orphan final"); err != nil {
+			t.Fatal(err)
+		}
 		fastAssertNoEvent(t, s, 40*time.Millisecond)
 	})
 
-	t.Run("final without prior partial or start does not panic", func(t *testing.T) {
+	t.Run("final after explicit start without prior partial does not panic", func(t *testing.T) {
 		s := newFastTestSession(t, SessionConfig{})
 		s.externalSpeech = true
-		if err := s.SendTranscript(s.ctx, EventTranscript, "stop"); err != nil {
+		if err := s.SendTranscript(s.ctx, EventSpeechStart, ""); err != nil {
 			t.Fatal(err)
 		}
 		start := fastWaitEvent(t, s, EventSpeechStart)
+		if err := s.SendTranscript(s.ctx, EventTranscript, "stop"); err != nil {
+			t.Fatal(err)
+		}
 		end := fastWaitEvent(t, s, EventSpeechEnd)
 		final := fastWaitEvent(t, s, EventTranscript)
 		if start.ID == "" || end.ID != start.ID || final.ID != start.ID || !final.Final || final.Text != "stop" {

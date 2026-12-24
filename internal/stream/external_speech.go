@@ -64,7 +64,7 @@ func (s *openAISession) SendTranscript(ctx context.Context, kind EventKind, text
 	case EventLiveTranscript:
 		return s.routerSpeechPartial(text, false)
 	case EventTranscript:
-		return s.routerSpeechFinal(text)
+		return s.routerSpeechFinal(text, false)
 	case EventSpeechEnd:
 		return s.routerSpeechDiscard()
 	default:
@@ -138,7 +138,7 @@ func (s *openAISession) routerSpeechPartial(text string, autoStart bool) error {
 	return nil
 }
 
-func (s *openAISession) routerSpeechFinal(text string) error {
+func (s *openAISession) routerSpeechFinal(text string, autoStart bool) error {
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
 	if err := s.ctx.Err(); err != nil {
@@ -161,7 +161,7 @@ func (s *openAISession) routerSpeechFinal(text string) error {
 	defer s.mu.Unlock()
 	id := r.activeID
 	if id == "" {
-		if text == "" {
+		if !autoStart || text == "" {
 			return nil
 		}
 		// Guard against duplicate isFinal:true frames after commit.
