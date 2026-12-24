@@ -753,7 +753,7 @@ func TestOpenRouterFastLoopNoDuplicateAfterDisconnectOrRetraction(t *testing.T) 
 				h.screen.Kick()
 				req2 := h.nextReq(t)
 				req2.assertWireContract(t, backend, h.prompt, backend.model,
-					"Press Tab and type copper sky", `key {"combo":"Tab"}`, "type copper sky", "- key: ok", "- type: ok")
+					"Press Tab and type copper sky", "key Tab", "type copper sky", "- key: ok", "- type: ok")
 
 				// Recovery finishes only the remaining step; neither Tab nor "copper sky" is repeated.
 				req2.sendDeltas("key Return\n", "done\n")
@@ -802,7 +802,7 @@ func TestOpenRouterFastLoopNoDuplicateAfterDisconnectOrRetraction(t *testing.T) 
 
 				// Recovery launches automatically with prior Tab recorded and must not repeat Tab.
 				req2 := h.nextReq(t)
-				req2.assertWireContract(t, backend, h.prompt, backend.model, `key {"combo":"Tab"}`, "- key: ok")
+				req2.assertWireContract(t, backend, h.prompt, backend.model, "key Tab", "- key: ok")
 				req2.sendDeltas("key Escape\n", "done\n")
 
 				h.waitKey(t, "Escape")
@@ -860,6 +860,45 @@ func TestOpenRouterFastLoopNoDuplicateAfterDisconnectOrRetraction(t *testing.T) 
 					t.Fatalf("doneCount = %d, want 1 (retracted task must not emit done)", got)
 				}
 			})
+		})
+	}
+}
+
+func TestOpenRouterFastLoopPlaintextCommandHistory(t *testing.T) {
+	const task = "Focus address bar and drag slider"
+	const wantHistory = "key ctrl+l\ndrag 200 300 600 450"
+	for _, backend := range httpFastBackends {
+		t.Run(backend.name, func(t *testing.T) {
+			h := newHTTPFastHarness(t, backend)
+			h.text <- task
+			req1 := h.nextReq(t)
+			req1.assertWireContract(t, backend, "", backend.model, task)
+			req1.sendDeltas("key ctrl+l\n", "drag 200 300 600 450\n")
+			h.waitKey(t, "ctrl+l")
+			for _, op := range []string{"key", "drag"} {
+				if tm := h.waitTiming(t, op); tm.Err != nil || tm.Replayed {
+					t.Fatalf("%s: unexpected %s timing: %+v", backend.name, op, tm)
+				}
+			}
+			h.waitDecision(t)
+			h.screen.Kick()
+
+			req2 := h.nextReq(t)
+			req2.assertWireContract(t, backend, "", backend.model, task)
+			var assistant []string
+			for _, raw := range req2.payload.Input {
+				var item struct{ Role, Content string }
+				if json.Unmarshal(raw, &item) == nil && item.Role == "assistant" {
+					assistant = append(assistant, item.Content)
+				}
+			}
+			if !slices.Equal(assistant, []string{wantHistory}) {
+				t.Fatalf("%s: request #2 assistant history = %q, want %q", backend.name, assistant, []string{wantHistory})
+			}
+			req2.sendDeltas("done\n")
+			h.waitDone(t)
+			h.waitDecision(t)
+			h.stop()
 		})
 	}
 }
