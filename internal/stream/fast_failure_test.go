@@ -227,8 +227,11 @@ func TestMalformedOutputIsRetriedOnce(t *testing.T) {
 		fastAssertNoEvent(t, p.openAISession, 0)
 		last := p.next()
 		p.fail(retry, errMalformed)
-		if e := fastWaitEvent(t, p.openAISession, EventError); !errors.Is(e.Err, errInvalidOutput) {
-			t.Fatal(e.Err)
+		if e := fastWaitEvent(t, p.openAISession, EventReply); e.Text != fastUnreadable {
+			t.Fatalf("reply %q, want %q", e.Text, fastUnreadable)
+		}
+		if e := fastWaitEvent(t, p.openAISession, EventTurnEnd); !e.Final {
+			t.Fatalf("expected final TurnEnd, got %+v", e)
 		}
 		p.over(last)
 	})
@@ -243,8 +246,11 @@ func TestMalformedOutputIsRetriedOnce(t *testing.T) {
 			t.Fatalf("retried %q at %s", retry.jpeg, lookEffort(retry))
 		}
 		p.fail(retry, errMalformed)
-		if e := fastWaitEvent(t, p.openAISession, EventError); !errors.Is(e.Err, errInvalidOutput) {
-			t.Fatal(e.Err)
+		if e := fastWaitEvent(t, p.openAISession, EventReply); e.Text != fastUnreadable {
+			t.Fatalf("reply %q, want %q", e.Text, fastUnreadable)
+		}
+		if e := fastWaitEvent(t, p.openAISession, EventTurnEnd); !e.Final {
+			t.Fatalf("expected final TurnEnd, got %+v", e)
 		}
 		p.over()
 	})
@@ -441,5 +447,74 @@ func TestStaleLookFailureIgnoredAfterNewerYields(t *testing.T) {
 			}
 			p.yield(retry)
 		})
+	})
+}
+
+func TestUnreadableOutputKeepsSessionAndNextRequestWorking(t *testing.T) {
+	t.Run("final request ends with reply and next spoken request works", func(t *testing.T) {
+		p := scriptLooks(t)
+		p.moveScreen()
+		fastSpeakStart(t, p.openAISession, "u1")
+		fastWaitEvent(t, p.openAISession, EventSpeechStart)
+		fastSpeakCommit(t, p.openAISession, "u1")
+		fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+		fastSpeakFinal(t, p.openAISession, "u1", "is it done")
+		p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+
+		first := receive(t, p.looks)
+		p.fail(first, errMalformed)
+		retry := receive(t, p.looks)
+		p.fail(retry, errMalformed)
+
+		rep := fastWaitEvent(t, p.openAISession, EventReply)
+		if strings.TrimSpace(rep.Text) == "" {
+			t.Fatal("empty user-facing reply after unreadable output")
+		}
+		end := fastWaitEvent(t, p.openAISession, EventTurnEnd)
+		if !end.Final {
+			t.Fatalf("expected Final EventTurnEnd, got %+v", end)
+		}
+		if p.ctx.Err() != nil {
+			t.Fatalf("session closed after unreadable output: %v", p.ctx.Err())
+		}
+		p.over()
+
+		// Next spoken request works on the same session without reconnecting.
+		fastSpeakStart(t, p.openAISession, "u2")
+		start := fastWaitEvent(t, p.openAISession, EventSpeechStart)
+		if start.Continues {
+			t.Fatalf("new request after unreadable turn should not continue: %+v", start)
+		}
+		fastSpeakCommit(t, p.openAISession, "u2")
+		fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+		fastSpeakFinal(t, p.openAISession, "u2", "open terminal")
+		p.must(p.FinalizeSpeech(p.ctx, "u2", "", ""))
+		next := receive(t, p.looks)
+		if next.words != "open terminal" {
+			t.Fatalf("next request words = %q, want open terminal", next.words)
+		}
+		p.yield(next)
+	})
+
+	t.Run("live revision ends without EventError", func(t *testing.T) {
+		p := scriptLooks(t)
+		p.moveScreen()
+		fastSpeakStart(t, p.openAISession, "u1")
+		fastWaitEvent(t, p.openAISession, EventSpeechStart)
+		p.heardLive("u1", "open settings")
+		p.must(p.RespondLive(p.ctx, LiveRequest{ID: "u1", Revision: 1, Text: "open settings"}))
+
+		first := receive(t, p.looks)
+		p.fail(first, errMalformed)
+		retry := receive(t, p.looks)
+		p.fail(retry, errMalformed)
+
+		end := fastWaitEvent(t, p.openAISession, EventTurnEnd)
+		if end.Live != 1 || end.Decision.Dropped != "failed" {
+			t.Fatalf("unexpected live TurnEnd: %+v", end)
+		}
+		if p.ctx.Err() != nil {
+			t.Fatalf("session closed after live unreadable output: %v", p.ctx.Err())
+		}
 	})
 }

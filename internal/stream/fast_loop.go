@@ -20,6 +20,8 @@ const (
 	// Looks in a row that may fail. Those in flight often fail together, so
 	// only the one after a full burst shows that the trouble persists.
 	fastMaxFailures = fastMaxConcurrency
+
+	fastUnreadable = "I couldn't read the model's response. Try asking again."
 )
 
 var (
@@ -1550,6 +1552,10 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 	}
 	exposed := len(out.begun) != 0
 	if !superseded && (!retry || exposed || r.failures > fastMaxFailures) {
+		if malformed {
+			s.endUnreadable(t, c.revision)
+			return
+		}
 		fail(err)
 		return
 	}
@@ -1559,6 +1565,25 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		return
 	}
 	s.maybeScheduleFastLook(t, r, false)
+}
+
+// Under s.mu. Ends a request whose model output stayed unreadable after its
+// retry budget without posting EventError, so the session and microphone stay up.
+func (s *openAISession) endUnreadable(t *desktopTurn, revision uint64) {
+	t.closeFastRound(errRoundFailed)
+	t.clearLink()
+	t.worked = time.Now()
+	if revision != 0 {
+		s.post(t, Event{Kind: EventTurnEnd, Live: revision, Decision: DecisionTiming{Dropped: "failed"}})
+		s.resumeDeferredFinalFast(t)
+		return
+	}
+	t.provisional = false
+	t.due = false
+	t.finished = true
+	t.history = remember(t.history, []any{map[string]string{"role": "assistant", "content": formatFastReply(fastUnreadable)}})
+	s.post(t, Event{Kind: EventReply, Text: fastUnreadable})
+	s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 }
 
 // Under s.mu. Finalizes the winning candidate once its response stream has ended.

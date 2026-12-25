@@ -917,9 +917,13 @@ func TestFastLoopMalformedResponseBoundedLowRecovery(t *testing.T) {
 			return responseOutput{}, fmt.Errorf("%w: still malformed", errInvalidOutput)
 		}
 		_ = s.SendText(s.ctx, "broken")
-		ev := fastWaitEvent(t, s, EventError)
-		if ev.Err == nil || !errors.Is(ev.Err, errInvalidOutput) {
-			t.Fatalf("expected errInvalidOutput error, got %+v", ev)
+		rep := fastWaitEvent(t, s, EventReply)
+		if rep.Text != fastUnreadable {
+			t.Fatalf("expected unreadable reply %q, got %+v", fastUnreadable, rep)
+		}
+		end := fastWaitEvent(t, s, EventTurnEnd)
+		if !end.Final {
+			t.Fatalf("expected Final EventTurnEnd, got %+v", end)
 		}
 		if got := attempts.Load(); got != 2 {
 			t.Fatalf("expected 1 initial + 1 bounded recovery attempt = 2, got %d", got)
