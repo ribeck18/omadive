@@ -2082,3 +2082,89 @@ func TestASRReconnectGraceAndActiveTaskSurvival(t *testing.T) {
 		}
 	})
 }
+
+func TestRunASRResetsStateWhenSendAudioDropsSocket(t *testing.T) {
+	shorten(t, &asrReconnectBackoff, 10*time.Millisecond)
+	shorten(t, &inworldStopWait, time.Hour)
+	shorten(t, &finalTranscriptWait, time.Hour)
+
+	conns := make(chan *websocket.Conn, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		var cfg inworldConfigMsg
+		if err := wsjson.Read(r.Context(), conn, &cfg); err != nil {
+			return
+		}
+		conns <- conn
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sock1, err := dialInworld(ctx, srv.URL+"/api/v1", "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn1 := receive(t, conns)
+
+	s := newFastTestSession(t, SessionConfig{APIKey: "test-key"})
+	s.ctx, s.cancel = context.WithCancel(ctx)
+	t.Cleanup(s.cancel)
+	s.asr = sock1
+	s.inworld = true
+	s.externalSpeech = true
+	s.dialASR = func(dctx context.Context) (*socket, error) {
+		return dialInworld(dctx, srv.URL+"/api/v1", "test-key")
+	}
+
+	// Simulate an open uncommitted utterance with an armed watchdog right as
+	// SendAudio hits a write error and nils s.asr before runASR's next loop check.
+	if err := s.handleInworld([]byte(`{"result":{"speechStarted":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	fastWaitEvent(t, s, EventSpeechStart)
+	if err := s.handleInworld([]byte(`{"result":{"transcription":{"transcript":"Send it to Jake","isFinal":false}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	fastWaitEvent(t, s, EventLiveTranscript)
+	if err := s.handleInworld([]byte(`{"result":{"speechStopped":{}}}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	conn1.CloseNow()
+	_ = sock1.Close()
+	if err := s.SendAudio(ctx, []byte{1, 0, 2, 0}); err != nil {
+		t.Fatalf("SendAudio failed: %v", err)
+	}
+	s.audioMu.Lock()
+	nilled := s.asr == nil
+	s.audioMu.Unlock()
+	if !nilled {
+		t.Fatal("expected SendAudio write error to nil s.asr")
+	}
+
+	// Start runASR with s.asr already nilled by SendAudio: it must still run
+	// resetDroppedASR (clearing activeID and watchdog) before reconnecting.
+	go s.run()
+	defer s.Close()
+
+	conn2 := receive(t, conns)
+	defer conn2.CloseNow()
+
+	fastWaitEvent(t, s, EventSpeechEnd)
+	tr := fastWaitEvent(t, s, EventTranscript)
+	if !tr.Final || tr.Text != "" {
+		t.Fatalf("expected discarded transcript after SendAudio drop, got %+v", tr)
+	}
+	s.audioMu.Lock()
+	activeID := s.routerSpeech.activeID
+	watchdog := s.routerSpeech.watchdog
+	s.audioMu.Unlock()
+	if activeID != "" || watchdog != nil {
+		t.Fatalf("stale speech state left behind: activeID=%q watchdog=%v", activeID, watchdog != nil)
+	}
+}

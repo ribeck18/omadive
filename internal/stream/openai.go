@@ -128,6 +128,7 @@ type openAISession struct {
 	events       chan Event
 	queue        eventQueue // everything sent on events goes through here
 	asr          *socket    // protected by audioMu once run() starts
+	asrDropErr   error      // write error recorded by SendAudio when it nils asr (protected by audioMu)
 	dialASR      func(context.Context) (*socket, error)
 	asrUsage     speechUsage
 	client       responsesClient
@@ -263,41 +264,44 @@ func (s *openAISession) runASR() {
 	for s.ctx.Err() == nil {
 		s.audioMu.Lock()
 		asr := s.asr
+		dropErr := s.asrDropErr
+		s.asrDropErr = nil
 		s.audioMu.Unlock()
-		if asr == nil {
-			if s.dialASR == nil || !s.reconnectASR(provider, errors.New("speech connection closed")) {
-				return
+		if asr != nil {
+			b, err := asr.read(s.ctx)
+			if err == nil {
+				if s.inworld {
+					err = s.handleInworld(b)
+				} else {
+					s.asrUsage.observe(b)
+					err = s.handle(b)
+				}
 			}
-			continue
-		}
-		b, err := asr.read(s.ctx)
-		if err == nil {
-			if s.inworld {
-				err = s.handleInworld(b)
-			} else {
-				s.asrUsage.observe(b)
-				err = s.handle(b)
+			if err == nil {
+				continue
 			}
+			_ = asr.Close()
+			s.audioMu.Lock()
+			if s.asr == asr {
+				s.asr = nil
+			}
+			s.asrDropErr = nil
+			s.audioMu.Unlock()
+			dropErr = err
 		}
-		if err == nil {
-			continue
-		}
-		_ = asr.Close()
-		s.audioMu.Lock()
-		if s.asr == asr {
-			s.asr = nil
-		}
-		s.audioMu.Unlock()
 		if s.ctx.Err() != nil {
 			return
 		}
-		if _, rejected := ProviderRejection(provider, err); rejected || s.dialASR == nil {
+		if dropErr == nil {
+			dropErr = errors.New("speech connection closed")
+		}
+		if _, rejected := ProviderRejection(provider, dropErr); rejected || s.dialASR == nil {
 			// Ends the session, but not before the executor has the error.
-			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(err, s.client.key)})
+			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(dropErr, s.client.key)})
 			return
 		}
 		s.resetDroppedASR()
-		if !s.reconnectASR(provider, err) {
+		if !s.reconnectASR(provider, dropErr) {
 			return
 		}
 	}
@@ -535,11 +539,12 @@ func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 		}
 	}
 	if err != nil && s.dialASR != nil && s.ctx.Err() == nil && ctx.Err() == nil {
-		// Speech socket dropped mid-write; let runASR reconnect without
-		// tearing down an active typed or already-heard request.
+		// Speech socket dropped mid-write; let runASR reset and reconnect
+		// without tearing down an active typed or already-heard request.
 		_ = asr.Close()
 		if s.asr == asr {
 			s.asr = nil
+			s.asrDropErr = err
 		}
 		return nil
 	}
