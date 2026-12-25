@@ -253,6 +253,16 @@ func (p OpenRouter) Connect(ctx context.Context, cfg SessionConfig) (Session, er
 		onDecision:     cfg.OnDecision,
 		onHeard:        cfg.OnHeard,
 	}
+	if asr != nil && s.FastLoop() {
+		apiKey := cfg.APIKey
+		s.dialASR = func(dctx context.Context) (*socket, error) {
+			sock, err := dialInworld(dctx, baseURL, apiKey)
+			if err != nil {
+				return nil, redactKey(err, apiKey)
+			}
+			return sock, nil
+		}
+	}
 	if s.memory == nil {
 		s.memory = NewMemory()
 	}
