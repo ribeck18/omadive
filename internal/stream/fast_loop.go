@@ -1003,7 +1003,7 @@ func (s *openAISession) maybeScheduleFastLook(t *desktopTurn, r *fastRound, forc
 	}
 	frame := s.roundFrame(t, r)
 	wordsChanged := r.wordsChanged()
-	if r.looked && !wordsChanged && (frame.same(r.lastLook()) || r.covered(frame)) {
+	if r.looked && !wordsChanged && r.covered(frame) {
 		// A changed screen can be back before its look started. The last
 		// wait counted on that look, so its check is still to be made.
 		s.reconcileYield(t, r)

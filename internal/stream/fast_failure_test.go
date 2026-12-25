@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -347,5 +348,31 @@ func TestHTTPRejectionEndsOverlappingLooks(t *testing.T) {
 	fastAssertNoEvent(t, s, 10*time.Millisecond)
 	if len(posts) != 0 {
 		t.Fatal("another request after the rejection")
+	}
+}
+
+func TestFailedNewestLookDoesNotBlockRetryOnSameFrame(t *testing.T) {
+	for name, failure := range map[string]error{"transient": errTransient, "malformed": errMalformed} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := scriptLooks(t)
+				first, second := p.overlap()
+				// Newest look on frame 2 fails while older look on frame 1 is still running.
+				p.fail(second, failure)
+				// Older look on frame 1 then yields. Frame 2 has still never been answered.
+				p.yield(first)
+				time.Sleep(4 * fastLookInterval)
+				synctest.Wait()
+				select {
+				case retry := <-p.looks:
+					if string(retry.jpeg) != "frame 2" {
+						t.Fatalf("retried %q, want frame 2", retry.jpeg)
+					}
+					p.yield(retry)
+				default:
+					t.Fatal("stopped looking after newest look failed and older look yielded")
+				}
+			})
+		})
 	}
 }
