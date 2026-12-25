@@ -41,6 +41,11 @@ func (s *Spot) Unchanged(before, after *screen.Shot) bool {
 	return unchanged(before, after, s.nx, s.ny, s.decode)
 }
 
+// Similar is the package's Similar at this point.
+func (s *Spot) Similar(before, after *screen.Shot) bool {
+	return similar(before, after, s.nx, s.ny, s.decode)
+}
+
 // CoreUnchanged reports whether an icon-sized area at the point is identical,
 // ignoring the surroundings that Unchanged also covers. A flat area proves
 // nothing about what is there, so it never counts. This alone is not enough

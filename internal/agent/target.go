@@ -421,7 +421,11 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if !spot.Unchanged(saw, before) {
+	matched := spot.Similar(saw, before)
+	if needsCheck {
+		matched = spot.Unchanged(saw, before)
+	}
+	if !matched {
 		return "", mismatch(before)
 	}
 	if r.underOverlay(before, gx, gy) {

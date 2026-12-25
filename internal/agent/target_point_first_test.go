@@ -836,6 +836,191 @@ func TestPointFirstLabelOnlyFallsBackToLegacyFlow(t *testing.T) {
 	}
 }
 
+func boxDownscaleTest(src *image.RGBA, ow, oh int) *image.RGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, ow, oh))
+	for oy := range oh {
+		y0 := oy * h / oh
+		y1 := max(y0+1, (oy+1)*h/oh)
+		for ox := range ow {
+			x0 := ox * w / ow
+			x1 := max(x0+1, (ox+1)*w/ow)
+			var sr, sg, sb, n uint32
+			for y := y0; y < y1; y++ {
+				for x := x0; x < x1; x++ {
+					off := src.PixOffset(x, y)
+					sr += uint32(src.Pix[off])
+					sg += uint32(src.Pix[off+1])
+					sb += uint32(src.Pix[off+2])
+					n++
+				}
+			}
+			doff := dst.PixOffset(ox, oy)
+			dst.Pix[doff] = uint8(sr / n)
+			dst.Pix[doff+1] = uint8(sg / n)
+			dst.Pix[doff+2] = uint8(sb / n)
+			dst.Pix[doff+3] = 255
+		}
+	}
+	return dst
+}
+
+func encodeTestShot(t testing.TB, mon hypr.Monitor, img *image.RGBA, taken time.Time) *screen.Shot {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 70}); err != nil {
+		t.Fatal(err)
+	}
+	return &screen.Shot{
+		JPEG:      buf.Bytes(),
+		Width:     img.Bounds().Dx(),
+		Height:    img.Bounds().Dy(),
+		Monitor:   mon,
+		StartedAt: taken,
+		TakenAt:   taken,
+	}
+}
+
+func TestPointFirstCaretBlinkAndNoise(t *testing.T) {
+	for _, res := range []struct {
+		name           string
+		physW, physH   int
+		scale          float64
+		caretW, caretH int
+	}{
+		{"1280x720@1x-1px", 1280, 720, 1, 1, 16},
+		{"1920x1080@1x-1px", 1920, 1080, 1, 1, 16},
+		{"2560x1440@1x-1px", 2560, 1440, 1, 1, 16},
+		{"5120x2880@2x-2px", 5120, 2880, 2, 2, 20},
+	} {
+		t.Run("plain-caret/"+res.name, func(t *testing.T) {
+			mon := hypr.Monitor{ID: 1, Name: "DP-1", Width: res.physW, Height: res.physH, Scale: res.scale}
+			lw, lh := mon.LogicalSize()
+			ow, oh := screen.TargetSize(res.physW, res.physH, screen.Options{})
+			base := image.NewRGBA(image.Rect(0, 0, res.physW, res.physH))
+			draw.Draw(base, base.Bounds(), image.NewUniform(color.RGBA{245, 245, 245, 255}), image.Point{}, draw.Src)
+			blinked := image.NewRGBA(base.Bounds())
+			copy(blinked.Pix, base.Pix)
+			cx, cy := res.physW/2, res.physH/2
+			dx := int(12 * res.scale)
+			cw := max(1, int(float64(res.caretW)*res.scale))
+			ch := max(1, int(float64(res.caretH)*res.scale))
+			draw.Draw(blinked, image.Rect(cx-dx, cy-ch/2, cx-dx+cw, cy-ch/2+ch), image.NewUniform(color.RGBA{20, 20, 20, 255}), image.Point{}, draw.Src)
+
+			t0 := time.Now()
+			saw := encodeTestShot(t, mon, boxDownscaleTest(base, ow, oh), t0)
+			fresh := encodeTestShot(t, mon, boxDownscaleTest(blinked, ow, oh), t0.Add(time.Millisecond))
+
+			r, v, _, _ := newPointFirstRig(t)
+			r.latest.Store(saw)
+			w := &hypr.Window{Address: "win-1", Class: "app", Title: "Editor", Size: [2]int{int(lw), int(lh)}}
+			r.s.FocusedWindow = func() (*hypr.Window, error) { cp := *w; return &cp, nil }
+			captures := 0
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				captures++
+				return cloneShotWithTime(fresh, time.Now()), nil
+			}
+			a, _ := ParseStreamTool("click", []byte(`{"x":500,"y":500}`))
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			run := streamRun{StreamSession: &r.s}
+			if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw}); err != nil {
+				t.Fatalf("plain click refused on blinking caret: %v", err)
+			}
+			if captures != 1 || v.calls != 0 || len(r.keys.log) != 1 {
+				t.Fatalf("captures=%d verify=%d clicks=%v", captures, v.calls, r.keys.log)
+			}
+
+			// Irreversible buttons and icons keep strict exact pixel checks.
+			for _, strict := range []struct {
+				name, tool, args string
+			}{
+				{"irreversible-delete", "click", `{"label":"Delete","x":500,"y":500}`},
+				{"icon-trash", "click_icon", `{"target":"trash can","x":500,"y":500}`},
+			} {
+				r.keys.log = nil
+				v.calls = 0
+				sa, _ := ParseStreamTool(strict.tool, []byte(strict.args))
+				if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: sa, saw: saw, shot: saw}); !errors.Is(err, errTargetChanged) {
+					t.Errorf("%s: got %v, want strict errTargetChanged", strict.name, err)
+				}
+				if len(r.keys.log) != 0 {
+					t.Errorf("%s: clicked despite changed pixels: %v", strict.name, r.keys.log)
+				}
+			}
+		})
+	}
+
+	t.Run("plain-tiny-compression-noise", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		// Slightly perturb RGB by +2/-2 on alternating 8x8 blocks so decoded
+		// YCbCr pixels differ by 1-2 levels after JPEG Q=70 encoding.
+		noisy := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			for y := range img.Bounds().Dy() {
+				for x := range img.Bounds().Dx() {
+					off := img.PixOffset(x, y)
+					delta := 1
+					if ((x/8)+(y/8))%2 == 1 {
+						delta = -1
+					}
+					for c := range 3 {
+						v := int(img.Pix[off+c]) + delta
+						if v < 0 {
+							v = 0
+						} else if v > 255 {
+							v = 255
+						}
+						img.Pix[off+c] = uint8(v)
+					}
+				}
+			}
+		})
+		if grounding.Unchanged(saw, noisy, 512, 340) {
+			t.Fatal("test setup failed: expected exact pixel difference")
+		}
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			return cloneShotWithTime(noisy, time.Now()), nil
+		}
+		a, _ := ParseStreamTool("click", []byte(`{"x":512,"y":340}`))
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := streamRun{StreamSession: &r.s}
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw}); err != nil {
+			t.Fatalf("plain click refused on tiny compression noise: %v", err)
+		}
+		if len(r.keys.log) != 1 {
+			t.Fatalf("clicks=%v, want 1", r.keys.log)
+		}
+	})
+
+	t.Run("plain-shifted-label-still-refused", func(t *testing.T) {
+		mon := hypr.Monitor{ID: 1, Name: "DP-1", Width: 1280, Height: 720, Scale: 1}
+		mk := func(off int) *screen.Shot {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
+			draw.Draw(img, image.Rect(620+off, 354, 660+off, 366), image.Black, image.Point{}, draw.Src)
+			return encodeTestShot(t, mon, img, time.Now())
+		}
+		saw, shifted := mk(0), mk(1)
+		shifted.TakenAt = saw.TakenAt.Add(time.Millisecond)
+		r, _, _, _ := newPointFirstRig(t)
+		r.latest.Store(saw)
+		w := &hypr.Window{Address: "win-1", Class: "app", Title: "App", Size: [2]int{1280, 720}}
+		r.s.FocusedWindow = func() (*hypr.Window, error) { cp := *w; return &cp, nil }
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) { return shifted, nil }
+		a, _ := ParseStreamTool("click", []byte(`{"x":500,"y":500}`))
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := streamRun{StreamSession: &r.s}
+		if _, err := run.groundedClick(&streamJob{ctx: d.ctx, request: d, action: a, saw: saw, shot: saw}); !errors.Is(err, errTargetChanged) {
+			t.Fatalf("1px shifted label accepted: err=%v", err)
+		}
+		if len(r.keys.log) != 0 {
+			t.Fatalf("clicks=%v, want 0", r.keys.log)
+		}
+	})
+}
+
 func BenchmarkPointFirstClickIdenticalFrame(b *testing.B) {
 	r, _, saw, _ := newPointFirstRig(b)
 	shot := pointTestShot(b, saw.Monitor, 1280, 720, time.Now(), nil)
