@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -550,11 +552,10 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 	for _, code := range []int{429, 502, 503} {
 		t.Run(fmt.Sprintf("HTTP_%d_recovers", code), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				var posts int
+				var posts atomic.Int32
 				s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
 					_, _ = io.Copy(io.Discard, req.Body)
-					posts++
-					if posts <= 2 {
+					if posts.Add(1) <= 2 {
 						return &http.Response{
 							StatusCode: code,
 							Header:     http.Header{"Content-Type": {"application/json"}},
@@ -569,8 +570,8 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
 				ev := fastWaitEvent(t, s, EventToolCall)
-				if ev.Name != "done" || posts != 3 {
-					t.Fatalf("got event %+v posts=%d, want done with 3 posts", ev, posts)
+				if ev.Name != "done" || posts.Load() != 3 {
+					t.Fatalf("got event %+v posts=%d, want done with 3 posts", ev, posts.Load())
 				}
 			})
 		})
@@ -578,10 +579,10 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 
 	t.Run("bounded_failure", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var posts int
+			var posts atomic.Int32
 			s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
 				_, _ = io.Copy(io.Discard, req.Body)
-				posts++
+				posts.Add(1)
 				return nil, errors.New("dial tcp: connection reset by peer")
 			})
 			_ = s.SendFrame(s.ctx, []byte("f1"))
@@ -589,8 +590,8 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 			time.Sleep(5 * time.Second)
 			synctest.Wait()
 			ev := fastWaitEvent(t, s, EventError)
-			if ev.Err == nil || posts != 3 {
-				t.Fatalf("got err=%v posts=%d, want error after 3 attempts", ev.Err, posts)
+			if ev.Err == nil || posts.Load() != 3 {
+				t.Fatalf("got err=%v posts=%d, want error after 3 attempts", ev.Err, posts.Load())
 			}
 		})
 	})
@@ -606,13 +607,22 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 		} {
 			t.Run("Retry-After_"+tc.header, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
+					var mu sync.Mutex
 					var times []time.Time
 					var frames [][]byte
+					postCount := func() int {
+						mu.Lock()
+						defer mu.Unlock()
+						return len(times)
+					}
 					s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
 						b, _ := io.ReadAll(req.Body)
+						mu.Lock()
 						times = append(times, time.Now())
 						frames = append(frames, b)
-						if len(times) == 1 {
+						n := len(times)
+						mu.Unlock()
+						if n == 1 {
 							return &http.Response{
 								StatusCode: http.StatusTooManyRequests,
 								Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {tc.header}},
@@ -625,28 +635,36 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 					_ = s.SendFrame(s.ctx, []byte("frame-old"))
 					_ = s.SendText(s.ctx, "finish")
 					synctest.Wait()
-					if len(times) != 1 {
-						t.Fatalf("expected 1 initial post, got %d", len(times))
+					if got := postCount(); got != 1 {
+						t.Fatalf("expected 1 initial post, got %d", got)
 					}
 					// A frame update during backoff must not bypass Retry-After.
 					time.Sleep(500 * time.Millisecond)
 					_ = s.SendFrame(s.ctx, []byte("frame-new"))
 					synctest.Wait()
-					if len(times) != 1 {
-						t.Fatalf("frame update bypassed Retry-After: %d posts", len(times))
+					if got := postCount(); got != 1 {
+						t.Fatalf("frame update bypassed Retry-After: %d posts", got)
 					}
 					time.Sleep(tc.maxWait)
 					synctest.Wait()
 					ev := fastWaitEvent(t, s, EventToolCall)
-					if ev.Name != "done" || len(times) != 2 {
-						t.Fatalf("got event %+v posts=%d", ev, len(times))
+					mu.Lock()
+					gotN := len(times)
+					var waited time.Duration
+					var secondFrame []byte
+					if gotN >= 2 {
+						waited = times[1].Sub(times[0])
+						secondFrame = frames[1]
 					}
-					waited := times[1].Sub(times[0])
+					mu.Unlock()
+					if ev.Name != "done" || gotN != 2 {
+						t.Fatalf("got event %+v posts=%d", ev, gotN)
+					}
 					if waited < tc.minWait || waited > tc.maxWait {
 						t.Fatalf("waited %s, want [%s, %s]", waited, tc.minWait, tc.maxWait)
 					}
 					wantImg := base64.StdEncoding.EncodeToString([]byte("frame-new"))
-					if !strings.Contains(string(frames[1]), wantImg) {
+					if !strings.Contains(string(secondFrame), wantImg) {
 						t.Fatalf("retry did not use newest frame")
 					}
 				})
@@ -658,10 +676,10 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 		for _, action := range []string{"pause", "stop", "speech"} {
 			t.Run(action, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					var posts int
+					var posts atomic.Int32
 					s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
 						_, _ = io.Copy(io.Discard, req.Body)
-						posts++
+						posts.Add(1)
 						return &http.Response{
 							StatusCode: http.StatusServiceUnavailable,
 							Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {"2"}},
@@ -673,8 +691,8 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 					_ = s.SendText(s.ctx, "finish")
 					synctest.Wait()
 					fastAssertNoEvent(t, s, 0)
-					if posts != 1 {
-						t.Fatalf("posts=%d, want 1", posts)
+					if posts.Load() != 1 {
+						t.Fatalf("posts=%d, want 1", posts.Load())
 					}
 					switch action {
 					case "pause":
@@ -686,8 +704,8 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 					}
 					time.Sleep(5 * time.Second)
 					synctest.Wait()
-					if posts != 1 {
-						t.Fatalf("%s did not cancel backoff retry: posts=%d", action, posts)
+					if posts.Load() != 1 {
+						t.Fatalf("%s did not cancel backoff retry: posts=%d", action, posts.Load())
 					}
 				})
 			})
@@ -696,10 +714,10 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 
 	t.Run("exposed_command_is_never_retried", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var posts int
+			var posts atomic.Int32
 			s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
 				_, _ = io.Copy(io.Discard, req.Body)
-				posts++
+				posts.Add(1)
 				// Stream one valid command line then cut the stream mid-response.
 				body := "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"key Tab\\n\"}\n\n"
 				return &http.Response{
@@ -719,8 +737,8 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 			fastWaitEvent(t, s, EventTurnEnd)
 			time.Sleep(5 * time.Second)
 			synctest.Wait()
-			if posts != 1 {
-				t.Fatalf("retried after command already streamed: posts=%d", posts)
+			if posts.Load() != 1 {
+				t.Fatalf("retried after command already streamed: posts=%d", posts.Load())
 			}
 		})
 	})
@@ -739,10 +757,10 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("%d_%s", tc.code, tc.hint), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					var posts int
+					var posts atomic.Int32
 					s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
 						_, _ = io.Copy(io.Discard, req.Body)
-						posts++
+						posts.Add(1)
 						return &http.Response{
 							StatusCode: tc.code,
 							Header:     http.Header{"Content-Type": {"application/json"}},
@@ -754,8 +772,8 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 					_ = s.SendText(s.ctx, "finish")
 					synctest.Wait()
 					ev := fastWaitEvent(t, s, EventError)
-					if !errors.Is(ev.Err, errProviderRejected) || !strings.Contains(ev.Err.Error(), tc.hint) || posts != 1 {
-						t.Fatalf("got err=%v posts=%d, want immediate rejection with %q", ev.Err, posts, tc.hint)
+					if !errors.Is(ev.Err, errProviderRejected) || !strings.Contains(ev.Err.Error(), tc.hint) || posts.Load() != 1 {
+						t.Fatalf("got err=%v posts=%d, want immediate rejection with %q", ev.Err, posts.Load(), tc.hint)
 					}
 				})
 			})
