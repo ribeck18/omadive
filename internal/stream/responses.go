@@ -295,7 +295,13 @@ func (c responsesClient) decode(resp *http.Response) (responseData, error) {
 	// Never send error bodies (which can quote user input) to the daemon log.
 	err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data)
 	if resp.StatusCode != http.StatusOK || data.Error.Code != "" || data.Error.Type != "" {
-		return data, httpFailureFor(c.providerLabel(), resp.StatusCode, string(data.Error.Code), data.Error.Type, c.key)
+		httpErr := httpFailureFor(c.providerLabel(), resp.StatusCode, string(data.Error.Code), data.Error.Type, c.key)
+		if !errors.Is(httpErr, errProviderRejected) {
+			if after, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				httpErr = retryAfterError{err: httpErr, after: after}
+			}
+		}
+		return data, httpErr
 	}
 	if err != nil {
 		return data, fmt.Errorf("%s: %w", c.providerLabel(), err)

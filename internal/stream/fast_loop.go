@@ -21,13 +21,18 @@ const (
 	// only the one after a full burst shows that the trouble persists.
 	fastMaxFailures = fastMaxConcurrency
 
+	// Bounded retries for a lone transient OpenRouter failure (429/5xx/network).
+	fastTransientMaxRetries = 2
+
 	fastUnreadable = "I couldn't read the model's response. Try asking again."
 )
 
 var (
 	// Tunable in tests.
-	fastLookInterval  = 300 * time.Millisecond
-	fastRecoveryDelay = 500 * time.Millisecond
+	fastLookInterval     = 300 * time.Millisecond
+	fastRecoveryDelay    = 500 * time.Millisecond
+	fastTransientBackoff = 300 * time.Millisecond
+	fastRetryAfterCap    = 5 * time.Second
 
 	errSiblingWon  = errors.New("another look won")
 	errRoundFailed = errors.New("another look failed for good")
@@ -72,10 +77,12 @@ type fastRound struct {
 	recoveryGen   uint64
 	recoveryDone  bool
 
-	failures  int                 // looks that failed since one last succeeded
-	malformed malformedRetryState // tracks the single low-effort retry after malformed output
-	escalated bool                // OpenRouter: model-requested escalate already used in this round
-	closed    bool
+	failures         int                 // looks that failed since one last succeeded
+	malformed        malformedRetryState // tracks the single low-effort retry after malformed output
+	transientRetries int                 // lone-look OpenRouter transient retries since last success
+	retryNotBefore   time.Time           // backoff/Retry-After floor before launching the next look
+	escalated        bool                // OpenRouter: model-requested escalate already used in this round
+	closed           bool
 }
 
 type malformedRetryState uint8
@@ -1029,6 +1036,9 @@ func (s *openAISession) maybeScheduleFastLook(t *desktopTurn, r *fastRound, forc
 	if r.looked && !(forceWords && wordsChanged && active == 0) {
 		due = r.lookDue(t, frame, active)
 	}
+	if r.retryNotBefore.After(due) {
+		due = r.retryNotBefore
+	}
 	if !due.After(now) {
 		r.stopTimers()
 		s.launchFastLook(t, r, frame)
@@ -1313,7 +1323,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		s.failCandidate(c, out, err)
 		return
 	}
-	r.failures, r.malformed = 0, malformedNone // even a yield is a working answer
+	r.failures, r.malformed, r.transientRetries, r.retryNotBefore = 0, malformedNone, 0, time.Time{} // even a yield is a working answer
 
 	var actionable []Event
 	var hasYield, hasEscalate bool
@@ -1551,6 +1561,18 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		}
 	}
 	exposed := len(out.begun) != 0
+	if !superseded && !malformed && !exposed && !others && s.client.openRouter &&
+		r.transientRetries < fastTransientMaxRetries && r.failures <= fastMaxFailures {
+		r.transientRetries++
+		wait := fastTransientBackoff << (r.transientRetries - 1)
+		if ra, ok := retryAfterOf(err); ok {
+			wait = max(wait, min(ra, fastRetryAfterCap))
+		}
+		r.retryNotBefore = time.Now().Add(wait)
+		r.stopTimers()
+		s.armLookTimer(t, r, wait)
+		return
+	}
 	if !superseded && (!retry || exposed || r.failures > fastMaxFailures) {
 		if malformed {
 			s.endUnreadable(t, c.revision)

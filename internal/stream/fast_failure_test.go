@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -515,6 +516,249 @@ func TestUnreadableOutputKeepsSessionAndNextRequestWorking(t *testing.T) {
 		}
 		if p.ctx.Err() != nil {
 			t.Fatalf("session closed after live unreadable output: %v", p.ctx.Err())
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func openRouterVirtualSession(t *testing.T, rt roundTripFunc) *openAISession {
+	t.Helper()
+	client := &http.Client{Transport: rt}
+	s := newFastTestSession(t, SessionConfig{})
+	s.ctx, s.cancel = context.WithCancel(t.Context())
+	t.Cleanup(s.cancel)
+	s.client = OpenRouter{BaseURL: "http://openrouter.invalid/api/v1", HTTPClient: client}.
+		responsesClient(SessionConfig{APIKey: "test-key", Model: "test/model"}, client, nil)
+	s.externalSpeech = true
+	return s
+}
+
+func sseDoneResponse(req *http.Request, id, text string) *http.Response {
+	body := fmt.Sprintf(`data: {"type":"response.completed","response":{"id":%q,"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":%q}]}]}}`+"\n\n", id, text)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}
+}
+
+func TestOpenRouterLoneTransientRetry(t *testing.T) {
+	for _, code := range []int{429, 502, 503} {
+		t.Run(fmt.Sprintf("HTTP_%d_recovers", code), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var posts int
+				s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+					_, _ = io.Copy(io.Discard, req.Body)
+					posts++
+					if posts <= 2 {
+						return &http.Response{
+							StatusCode: code,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":{"code":%d,"message":"transient"}}`, code))),
+							Request:    req,
+						}, nil
+					}
+					return sseDoneResponse(req, "r3", "done\n"), nil
+				})
+				_ = s.SendFrame(s.ctx, []byte("f1"))
+				_ = s.SendText(s.ctx, "finish")
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				ev := fastWaitEvent(t, s, EventToolCall)
+				if ev.Name != "done" || posts != 3 {
+					t.Fatalf("got event %+v posts=%d, want done with 3 posts", ev, posts)
+				}
+			})
+		})
+	}
+
+	t.Run("bounded_failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var posts int
+			s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				posts++
+				return nil, errors.New("dial tcp: connection reset by peer")
+			})
+			_ = s.SendFrame(s.ctx, []byte("f1"))
+			_ = s.SendText(s.ctx, "finish")
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+			ev := fastWaitEvent(t, s, EventError)
+			if ev.Err == nil || posts != 3 {
+				t.Fatalf("got err=%v posts=%d, want error after 3 attempts", ev.Err, posts)
+			}
+		})
+	})
+
+	t.Run("retry_after_honoured_and_capped", func(t *testing.T) {
+		for _, tc := range []struct {
+			header  string
+			minWait time.Duration
+			maxWait time.Duration
+		}{
+			{"2", 2 * time.Second, 2100 * time.Millisecond},
+			{"60", 5 * time.Second, 5100 * time.Millisecond},
+		} {
+			t.Run("Retry-After_"+tc.header, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var times []time.Time
+					var frames [][]byte
+					s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+						b, _ := io.ReadAll(req.Body)
+						times = append(times, time.Now())
+						frames = append(frames, b)
+						if len(times) == 1 {
+							return &http.Response{
+								StatusCode: http.StatusTooManyRequests,
+								Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {tc.header}},
+								Body:       io.NopCloser(strings.NewReader(`{"error":{"code":429,"message":"rate limited"}}`)),
+								Request:    req,
+							}, nil
+						}
+						return sseDoneResponse(req, "r2", "done\n"), nil
+					})
+					_ = s.SendFrame(s.ctx, []byte("frame-old"))
+					_ = s.SendText(s.ctx, "finish")
+					synctest.Wait()
+					if len(times) != 1 {
+						t.Fatalf("expected 1 initial post, got %d", len(times))
+					}
+					// A frame update during backoff must not bypass Retry-After.
+					time.Sleep(500 * time.Millisecond)
+					_ = s.SendFrame(s.ctx, []byte("frame-new"))
+					synctest.Wait()
+					if len(times) != 1 {
+						t.Fatalf("frame update bypassed Retry-After: %d posts", len(times))
+					}
+					time.Sleep(tc.maxWait)
+					synctest.Wait()
+					ev := fastWaitEvent(t, s, EventToolCall)
+					if ev.Name != "done" || len(times) != 2 {
+						t.Fatalf("got event %+v posts=%d", ev, len(times))
+					}
+					waited := times[1].Sub(times[0])
+					if waited < tc.minWait || waited > tc.maxWait {
+						t.Fatalf("waited %s, want [%s, %s]", waited, tc.minWait, tc.maxWait)
+					}
+					wantImg := base64.StdEncoding.EncodeToString([]byte("frame-new"))
+					if !strings.Contains(string(frames[1]), wantImg) {
+						t.Fatalf("retry did not use newest frame")
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("cancelled_immediately_by_pause_stop_or_speech", func(t *testing.T) {
+		for _, action := range []string{"pause", "stop", "speech"} {
+			t.Run(action, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var posts int
+					s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+						_, _ = io.Copy(io.Discard, req.Body)
+						posts++
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {"2"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":503}}`)),
+							Request:    req,
+						}, nil
+					})
+					_ = s.SendFrame(s.ctx, []byte("f1"))
+					_ = s.SendText(s.ctx, "finish")
+					synctest.Wait()
+					fastAssertNoEvent(t, s, 0)
+					if posts != 1 {
+						t.Fatalf("posts=%d, want 1", posts)
+					}
+					switch action {
+					case "pause":
+						s.SetPaused(true)
+					case "stop":
+						_ = s.Close()
+					case "speech":
+						fastSpeakStart(t, s, "u1")
+					}
+					time.Sleep(5 * time.Second)
+					synctest.Wait()
+					if posts != 1 {
+						t.Fatalf("%s did not cancel backoff retry: posts=%d", action, posts)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("exposed_command_is_never_retried", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var posts int
+			s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				posts++
+				// Stream one valid command line then cut the stream mid-response.
+				body := "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"key Tab\\n\"}\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    req,
+				}, nil
+			})
+			_ = s.SendFrame(s.ctx, []byte("f1"))
+			_ = s.SendText(s.ctx, "press tab")
+			synctest.Wait()
+			ev := fastWaitEvent(t, s, EventToolCall)
+			if ev.Name != "key" {
+				t.Fatalf("got %+v, want key", ev)
+			}
+			fastWaitEvent(t, s, EventTurnEnd)
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+			if posts != 1 {
+				t.Fatalf("retried after command already streamed: posts=%d", posts)
+			}
+		})
+	})
+
+	t.Run("real_rejections_fail_immediately_with_hint", func(t *testing.T) {
+		for _, tc := range []struct {
+			code int
+			body string
+			hint string
+		}{
+			{401, `{"error":{"code":401}}`, "omadive setup"},
+			{402, `{"error":{"code":402}}`, "billing"},
+			{403, `{"error":{"code":403}}`, "permissions"},
+			{404, `{"error":{"code":404}}`, "config.toml"},
+			{402, `{"error":{"code":"spend_limit_exceeded"}}`, "spend limit"},
+		} {
+			t.Run(fmt.Sprintf("%d_%s", tc.code, tc.hint), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var posts int
+					s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+						_, _ = io.Copy(io.Discard, req.Body)
+						posts++
+						return &http.Response{
+							StatusCode: tc.code,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+							Request:    req,
+						}, nil
+					})
+					_ = s.SendFrame(s.ctx, []byte("f1"))
+					_ = s.SendText(s.ctx, "finish")
+					synctest.Wait()
+					ev := fastWaitEvent(t, s, EventError)
+					if !errors.Is(ev.Err, errProviderRejected) || !strings.Contains(ev.Err.Error(), tc.hint) || posts != 1 {
+						t.Fatalf("got err=%v posts=%d, want immediate rejection with %q", ev.Err, posts, tc.hint)
+					}
+				})
+			})
 		}
 	})
 }
