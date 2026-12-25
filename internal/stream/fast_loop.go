@@ -96,16 +96,16 @@ const (
 // fastCandidate represents one in-flight look within a fastRound and implements
 // callSink plus commandParser() for plaintext SSE/WS transports.
 type fastCandidate struct {
-	s          *openAISession
-	t          *desktopTurn
-	round      *fastRound
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	effort     string // effective effort snapshotted for this entire look
-	wireEffort string // OpenRouter request-level reasoning effort (empty for OpenAI)
-	model      string // OpenRouter model ID used for this look (empty for OpenAI)
-	promptVer  uint64
-	asked      string
+	s              *openAISession
+	t              *desktopTurn
+	round          *fastRound
+	ctx            context.Context
+	cancel         context.CancelCauseFunc
+	effort         string // effective effort snapshotted for this entire look
+	wireEffort     string // OpenRouter request-level reasoning effort (empty for OpenAI)
+	model          string // OpenRouter model ID used for this look (empty for OpenAI)
+	promptVer      uint64
+	asked          string
 	frame          picture
 	revision       uint64
 	started        time.Time
