@@ -57,10 +57,11 @@ type fastRound struct {
 	lastLookWords string
 	looked        bool
 
-	motion    frameMotion
-	seen      []picture // recent frames that needed no action for seenWords
-	seenWords string
-	wordsAt   time.Time // when the live wording last changed
+	motion        frameMotion
+	seen          []picture // recent frames that needed no action for seenWords
+	seenWords     string
+	wordsAt       time.Time // when the live wording last changed
+	watchingSince time.Time // when a finalized round first settled into watching without acting
 
 	timer         *time.Timer
 	timerAt       time.Time
@@ -1453,6 +1454,9 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		}
 		r.foundNothing(c)
 		relaunched := s.reconcileYield(t, r)
+		if !relaunched && c.revision == 0 && t.finalized && t.isTranscribed() && r.watchingSince.IsZero() {
+			r.watchingSince = time.Now()
+		}
 		if !hasEscalate {
 			if relaunched {
 				out.timing.Relaunched = true

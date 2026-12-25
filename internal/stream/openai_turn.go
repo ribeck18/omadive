@@ -120,14 +120,28 @@ func (s *openAISession) turnContinues(t *desktopTurn) bool {
 	if t == nil || t.ctx.Err() != nil || t.finished {
 		return false
 	}
-	if s.FastLoop() && (s.paused || t.round != nil || t.fastBatch != nil || t.provisional || len(t.pending) > 0) {
-		return true
+	if s.FastLoop() {
+		if s.paused || t.fastBatch != nil || t.provisional || len(t.pending) > 0 {
+			return true
+		}
+		if r := t.round; r != nil {
+			if r.winner == nil && r.revision == 0 && t.finalized && t.isTranscribed() &&
+				!r.watchingSince.IsZero() && time.Since(r.watchingSince) > watchContinueWindow {
+				return false
+			}
+			return true
+		}
 	}
 	return t.continues()
 }
 
 // The next decision normally follows within half a second.
 const abandonedAfter = 5 * time.Second
+
+// How long a finalized round that is only watching without acting still treats
+// new speech as a continuation of the same request. Longer pauses start a fresh
+// request (archiving the watched one in memory) while silent waits stay open.
+var watchContinueWindow = 10 * time.Second
 
 // resume continues an unfinished request with the next speech item. Whatever
 // is being decided or done goes on.

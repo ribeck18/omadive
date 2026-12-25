@@ -1022,3 +1022,104 @@ func TestFastLoopStepLimitOnStaleCall(t *testing.T) {
 	}
 	r.noLook("stopped")
 }
+
+func TestWatchingRoundDoesNotSwallowLaterSpeech(t *testing.T) {
+	newWatchScript := func(t *testing.T) *lookScript {
+		p := scriptLooks(t)
+		p.ctx, p.cancel = context.WithCancel(t.Context())
+		t.Cleanup(p.cancel)
+		return p
+	}
+
+	t.Run("unrelated speech after watch window starts fresh", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newWatchScript(t)
+			p.moveScreen()
+			fastSpeakStart(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			fastSpeakCommit(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u1", "murmur")
+			p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+			p.yield(receive(t, p.looks))
+
+			// Even if an animated screen triggers later yields, no action happened.
+			time.Sleep(8 * time.Second)
+			p.moveScreen()
+			p.yield(receive(t, p.looks))
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+
+			fastSpeakStart(t, p.openAISession, "u2")
+			start := fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			if start.Continues || start.Words != "" {
+				t.Fatalf("stale watch swallowed new speech: %+v", start)
+			}
+			fastSpeakCommit(t, p.openAISession, "u2")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u2", "close the terminal")
+			p.must(p.FinalizeSpeech(p.ctx, "u2", "", ""))
+			next := receive(t, p.looks)
+			if next.words != "close the terminal" {
+				t.Fatalf("words = %q, want %q", next.words, "close the terminal")
+			}
+			p.yield(next)
+		})
+	})
+
+	t.Run("short pause after yield still continues", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newWatchScript(t)
+			p.moveScreen()
+			fastSpeakStart(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			fastSpeakCommit(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u1", "open settings")
+			p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+			p.yield(receive(t, p.looks))
+
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+
+			fastSpeakStart(t, p.openAISession, "u2")
+			start := fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			if !start.Continues || start.Words != "open settings" {
+				t.Fatalf("short pause did not continue: %+v", start)
+			}
+			fastSpeakCommit(t, p.openAISession, "u2")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u2", "and enable dark mode")
+			p.must(p.FinalizeSpeech(p.ctx, "u2", "", ""))
+			next := receive(t, p.looks)
+			if next.words != "open settings and enable dark mode" {
+				t.Fatalf("words = %q", next.words)
+			}
+			p.yield(next)
+		})
+	})
+
+	t.Run("long silent watch is not cut off before screen changes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newWatchScript(t)
+			p.moveScreen()
+			fastSpeakStart(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			fastSpeakCommit(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u1", "click open when the download finishes")
+			p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+			p.yield(receive(t, p.looks))
+
+			time.Sleep(20 * time.Minute)
+			synctest.Wait()
+
+			p.moveScreen()
+			wake := receive(t, p.looks)
+			if wake.words != "click open when the download finishes" {
+				t.Fatalf("wake words = %q", wake.words)
+			}
+			p.yield(wake)
+		})
+	})
+}
