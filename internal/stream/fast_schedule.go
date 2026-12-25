@@ -141,14 +141,9 @@ func (r *fastRound) wordsChanged() bool {
 	return r.asked != r.lastLookWords && !fastWordsMatch(r.lastLookWords, r.asked)
 }
 
-// covered reports whether a look at this very picture and wording is still in
-// flight or has already found nothing to do. Asking again can't add anything.
-func (r *fastRound) covered(p picture) bool {
-	for c := range r.candidates {
-		if c.ctx.Err() == nil && fastWordsMatch(c.asked, r.asked) && p.same(c.frame) {
-			return true
-		}
-	}
+// answered reports whether a look at this very picture and wording has already
+// found nothing to do.
+func (r *fastRound) answered(p picture) bool {
 	if !fastWordsMatch(r.seenWords, r.asked) {
 		return false
 	}
@@ -158,6 +153,17 @@ func (r *fastRound) covered(p picture) bool {
 		}
 	}
 	return false
+}
+
+// covered reports whether a look at this very picture and wording is still in
+// flight or has already found nothing to do. Asking again can't add anything.
+func (r *fastRound) covered(p picture) bool {
+	for c := range r.candidates {
+		if c.ctx.Err() == nil && fastWordsMatch(c.asked, r.asked) && p.same(c.frame) {
+			return true
+		}
+	}
+	return r.answered(p)
 }
 
 // foundNothing records a look that ended in a yield.

@@ -70,11 +70,19 @@ type fastRound struct {
 	recoveryGen   uint64
 	recoveryDone  bool
 
-	failures  int       // looks that failed since one last succeeded
-	invalidAt time.Time // the first malformed one of them, retried once
-	escalated bool      // OpenRouter: model-requested escalate already used in this round
+	failures  int                 // looks that failed since one last succeeded
+	malformed malformedRetryState // tracks the single low-effort retry after malformed output
+	escalated bool                // OpenRouter: model-requested escalate already used in this round
 	closed    bool
 }
+
+type malformedRetryState uint8
+
+const (
+	malformedNone malformedRetryState = iota
+	malformedArmed
+	malformedUsed
+)
 
 // fastCandidate represents one in-flight look within a fastRound and implements
 // callSink plus commandParser() for plaintext SSE/WS transports.
@@ -89,9 +97,10 @@ type fastCandidate struct {
 	model      string // OpenRouter model ID used for this look (empty for OpenAI)
 	promptVer  uint64
 	asked      string
-	frame      picture
-	revision   uint64
-	started    time.Time
+	frame          picture
+	revision       uint64
+	started        time.Time
+	malformedRetry bool // this look is the round's single retry after malformed output
 
 	// Winner-only state, protected by s.mu.
 	sent        map[string]bool
@@ -1099,20 +1108,25 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 	}
 	cctx, ccancel := context.WithCancelCause(r.ctx)
 	now := time.Now()
+	malformedRetry := r.malformed == malformedArmed
+	if malformedRetry {
+		r.malformed = malformedUsed
+	}
 	c := &fastCandidate{
-		s:          s,
-		t:          t,
-		round:      r,
-		ctx:        cctx,
-		cancel:     ccancel,
-		effort:     effort,
-		wireEffort: wireEffort,
-		model:      model,
-		promptVer:  promptVer,
-		asked:      r.asked,
-		frame:      frame,
-		revision:   r.revision,
-		started:    now,
+		s:              s,
+		t:              t,
+		round:          r,
+		ctx:            cctx,
+		cancel:         ccancel,
+		effort:         effort,
+		wireEffort:     wireEffort,
+		model:          model,
+		promptVer:      promptVer,
+		asked:          r.asked,
+		frame:          frame,
+		revision:       r.revision,
+		started:        now,
+		malformedRetry: malformedRetry,
 	}
 	d.sink = c
 	r.candidates[c] = struct{}{}
@@ -1297,7 +1311,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		s.failCandidate(c, out, err)
 		return
 	}
-	r.failures, r.invalidAt = 0, time.Time{} // even a yield is a working answer
+	r.failures, r.malformed = 0, malformedNone // even a yield is a working answer
 
 	var actionable []Event
 	var hasYield, hasEscalate bool
@@ -1477,7 +1491,6 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 // turned us down for good or the retries didn't help either.
 func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err error) {
 	t, r := c.t, c.round
-	r.failures++
 	fail := func(err error) {
 		r.close(errRoundFailed)
 		t.round = nil
@@ -1508,30 +1521,42 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		return
 	}
 
+	// If a newer look has already answered the current screen and wording,
+	// ignore this stale failure so it cannot hurt a healthy round.
+	frame := s.roundFrame(t, r)
+	if r.answered(frame) {
+		return
+	}
+
+	r.failures++
+
 	// A malformed response gets a single retry at low effort. Looks already in
 	// flight by then were not that retry.
 	malformed := errors.Is(err, errInvalidOutput)
-	retry := others
+	stale := !fastWordsMatch(c.asked, r.asked) || !c.frame.same(frame)
+	retry := others || r.malformed == malformedArmed || stale
 	if malformed {
-		retry = r.invalidAt.IsZero() || c.started.Before(r.invalidAt)
+		switch r.malformed {
+		case malformedNone:
+			r.malformed = malformedArmed
+			t.effort = fastEffortLow
+			t.clearLink()
+			retry = true
+		case malformedArmed:
+			retry = true
+		default:
+			retry = !c.malformedRetry && others
+		}
 	}
-	exposed := len(out.begun) != 0 || len(c.sent) != 0
+	exposed := len(out.begun) != 0
 	if !superseded && (!retry || exposed || r.failures > fastMaxFailures) {
 		fail(err)
 		return
 	}
-	if malformed {
-		if r.invalidAt.IsZero() {
-			r.invalidAt = time.Now()
-		}
-		t.effort = fastEffortLow
-		t.clearLink()
-		if !others {
-			r.stopTimers()
-			r.lastLookFrame = nil
-			s.launchFastLook(t, r, s.roundFrame(t, r))
-			return
-		}
+	if !superseded && !others && r.malformed == malformedArmed {
+		r.stopTimers()
+		s.launchFastLook(t, r, frame)
+		return
 	}
 	s.maybeScheduleFastLook(t, r, false)
 }

@@ -376,3 +376,70 @@ func TestFailedNewestLookDoesNotBlockRetryOnSameFrame(t *testing.T) {
 		})
 	}
 }
+
+func TestStaleLookFailureIgnoredAfterNewerYields(t *testing.T) {
+	t.Run("newer frame yielded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := scriptLooks(t)
+			first, second := p.overlap()
+			p.yield(second)
+			p.fail(first, errTransient)
+			synctest.Wait()
+			fastAssertNoEvent(t, p.openAISession, 0)
+			p.mu.Lock()
+			open := p.turn.round != nil
+			failures := 0
+			if open {
+				failures = p.turn.round.failures
+			}
+			p.mu.Unlock()
+			if !open || failures != 0 {
+				t.Fatalf("stale failure hurt healthy round: open=%v failures=%d", open, failures)
+			}
+			// Round stays alive and wakes on a new frame.
+			next := p.next()
+			p.yield(next)
+		})
+	})
+
+	t.Run("newer live words yielded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := scriptLooks(t)
+			p.moveScreen()
+			fastSpeakStart(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			p.heardLive("u1", "click continue")
+			p.must(p.RespondLive(p.ctx, LiveRequest{ID: "u1", Revision: 1, Text: "click continue"}))
+			older := receive(t, p.looks)
+			p.heardLive("u1", "click continue when ready")
+			p.UpdateLive(p.ctx, LiveRequest{ID: "u1", Revision: 1, Text: "click continue when ready"})
+			newer := receive(t, p.looks)
+			p.yield(newer)
+			p.fail(older, errTransient)
+			synctest.Wait()
+			fastAssertNoEvent(t, p.openAISession, 0)
+			p.mu.Lock()
+			open := p.turn.round != nil
+			p.mu.Unlock()
+			if !open {
+				t.Fatal("stale live look failure killed healthy round")
+			}
+		})
+	})
+
+	t.Run("malformed then transient still runs armed malformed retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := scriptLooks(t)
+			first, second := p.overlap()
+			p.fail(first, errMalformed)
+			p.fail(second, errTransient)
+			synctest.Wait()
+			fastAssertNoEvent(t, p.openAISession, 0)
+			retry := receive(t, p.looks)
+			if string(retry.jpeg) != "frame 2" || lookEffort(retry) != fastEffortLow {
+				t.Fatalf("unexpected retry: frame=%q effort=%q", retry.jpeg, lookEffort(retry))
+			}
+			p.yield(retry)
+		})
+	})
+}
