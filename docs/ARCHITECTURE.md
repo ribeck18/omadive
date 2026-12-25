@@ -215,11 +215,14 @@ and visual feedback. This fallback cannot reliably identify hidden tabs.
 
 Both OpenAI and OpenRouter use normalized coordinates between 0 and 1000. The
 [point check](../internal/agent/target.go) compares pixels around the model's
-point in the original frame with a fresh [snapshot](../internal/screen/snapshot.go)
-of the same output. A missing image, changed output or changed target
-causes a new decision. The normal path skips label lookup and never
-waits for the companion animation. A stable point can still be the wrong
-control.
+point in the reference frame with a fresh [snapshot](../internal/screen/snapshot.go)
+of the same output. Plain clicks tolerate a blinking caret or tiny noise and
+advance their reference across Omadive's own earlier in-window steps in the
+same reply when the window stays in front with the same geometry and no broad
+change occurred; irreversible buttons and icons keep exact checks against the
+original frame. A missing image, changed output or changed target causes a new
+decision. The normal path skips label lookup and never waits for the companion
+animation. A stable point can still be the wrong control.
 
 Omadive requests a separate 384 × 224 close-up for
 [irreversible labels and ambiguous icons](../internal/agent/risk.go).

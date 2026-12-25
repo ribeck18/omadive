@@ -1,6 +1,7 @@
 package grounding
 
 import (
+	"bytes"
 	"image"
 	"math"
 	"sync"
@@ -83,4 +84,87 @@ func (s *Spot) CoreUnchanged(before, after *screen.Shot) bool {
 		}
 	}
 	return high-low >= minContrast
+}
+
+// WindowChange counts 32x32 logical-pixel tiles inside area (in image pixels)
+// that changed noticeably between before and after, ignoring any pixels inside
+// exclude rectangles (such as Omadive's own draw annotations or drag bounds).
+// It reuses images already decoded by Spot.
+func (s *Spot) WindowChange(before, after *screen.Shot, area image.Rectangle, exclude ...image.Rectangle) (changedTiles int, tileFrac float64, ok bool) {
+	if before == nil || after == nil || before.Monitor != after.Monitor ||
+		before.Width <= 0 || before.Height <= 0 ||
+		before.Width != after.Width || before.Height != after.Height {
+		return 0, 0, false
+	}
+	lw, lh := before.Monitor.LogicalSize()
+	if !(lw > 0 && lh > 0) {
+		return 0, 0, false
+	}
+	bounds := image.Rect(0, 0, before.Width, before.Height)
+	area = area.Intersect(bounds)
+	if area.Empty() {
+		return 0, 0, false
+	}
+	a := s.decode(before)
+	if a == nil || a.Bounds() != bounds {
+		return 0, 0, false
+	}
+	if before.Pixels == nil && after.Pixels == nil && len(before.JPEG) > 0 && bytes.Equal(before.JPEG, after.JPEG) {
+		return 0, 0, true
+	}
+	if before.Pixels != nil && after.Pixels != nil && before.Pixels == after.Pixels {
+		return 0, 0, true
+	}
+	b := s.decode(after)
+	if b == nil || b.Bounds() != bounds {
+		return 0, 0, false
+	}
+	w, h := float64(before.Width), float64(before.Height)
+	tileW := max(1, int(math.Round(32*w/lw)))
+	tileH := max(1, int(math.Round(32*h/lh)))
+	stepX := max(1, int(math.Round(2*w/lw)))
+	stepY := max(1, int(math.Round(2*h/lh)))
+
+	excluded := func(x, y int) bool {
+		pt := image.Pt(x, y)
+		for _, r := range exclude {
+			if pt.In(r) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var totalTiles int
+	for ty := area.Min.Y; ty < area.Max.Y; ty += tileH {
+		yEnd := min(ty+tileH, area.Max.Y)
+		for tx := area.Min.X; tx < area.Max.X; tx += tileW {
+			xEnd := min(tx+tileW, area.Max.X)
+			totalTiles++
+			var sampled, hits int
+			changed := false
+			for y := ty; y < yEnd && !changed; y += stepY {
+				for x := tx; x < xEnd; x += stepX {
+					if excluded(x, y) {
+						continue
+					}
+					sampled++
+					if _, d := pixelDiff(a, b, x, y); d > 12 {
+						hits++
+						if hits >= 2 {
+							changed = true
+							break
+						}
+					}
+				}
+			}
+			if changed || (sampled > 0 && sampled <= 8 && hits >= 1) {
+				changedTiles++
+			}
+		}
+	}
+	if totalTiles == 0 {
+		return 0, 0, false
+	}
+	return changedTiles, float64(changedTiles) / float64(totalTiles), true
 }

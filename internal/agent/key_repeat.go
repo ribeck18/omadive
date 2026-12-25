@@ -73,6 +73,9 @@ func (r *streamRun) repeatKey(j *streamJob, a Action) (string, error) {
 		return w, nil
 	}
 	home, err := focused()
+	if err == nil && !moves && j.batch != nil && !j.batch.windowSet && r.FocusedWindow != nil {
+		j.batch.window, j.batch.windowSet = home, true
+	}
 	hold := &j.request.stopHold
 	ready := func() error {
 		// Words can arrive during a lookup, and focus can move during a hold.

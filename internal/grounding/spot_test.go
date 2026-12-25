@@ -123,3 +123,33 @@ func TestSpotSimilar(t *testing.T) {
 		}
 	}
 }
+
+func TestSpotWindowChange(t *testing.T) {
+	base := makeSceneShot(t, 1280, 720, nil)
+	local := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
+		draw.Draw(img, image.Rect(200, 200, 240, 240), image.Black, image.Point{}, draw.Src)
+	})
+	broad := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
+		draw.Draw(img, image.Rect(100, 100, 1180, 620), image.Black, image.Point{}, draw.Src)
+	})
+	area := image.Rect(0, 0, 1280, 720)
+	s := NewSpot(500, 500)
+
+	tiles, frac, ok := s.WindowChange(base, base, area)
+	if !ok || tiles != 0 || frac != 0 {
+		t.Fatalf("identical: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	}
+	tiles, frac, ok = s.WindowChange(base, local, area)
+	if !ok || tiles == 0 || tiles > 16 || frac > 0.02 {
+		t.Fatalf("local: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	}
+	// Excluding the local change (with 8px JPEG block margin) drops tiles to 0.
+	tiles, frac, ok = s.WindowChange(base, local, area, image.Rect(192, 192, 248, 248))
+	if !ok || tiles != 0 || frac != 0 {
+		t.Fatalf("excluded local: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	}
+	tiles, frac, ok = s.WindowChange(base, broad, area)
+	if !ok || tiles < 500 || frac < 0.5 {
+		t.Fatalf("broad: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	}
+}

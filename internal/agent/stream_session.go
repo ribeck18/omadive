@@ -163,6 +163,18 @@ type streamBatch struct {
 
 	unseen bool // focus moved somewhere the model has not seen in this response
 
+	// Click reference state advanced across this reply's own steps.
+	ref         *screen.Shot      // latest confirmed frame in this reply
+	window      *hypr.Window      // focused window when this reply started acting
+	windowSet   bool              // whether window was recorded
+	ownVisual   bool              // an earlier in-window visual step ran since ref
+	ownNonDraw  bool              // a non-draw visual step ran since ref
+	ownBlocked  bool              // an earlier step may have scrolled/navigated/changed layout globally
+	outsideStep bool              // an earlier click targeted outside the focused window
+	drawn       []image.Rectangle // logical-coord bounds of draw annotations placed in this reply
+	drawnClear  bool              // draw clear ran in this reply
+	dragged     []image.Rectangle // logical-coord bounds of drags in this reply
+
 	keysFailed bool // a repeated key was cut short, and the steps after it never ran
 
 	provisional bool // dispatch only: the response began before the final transcript
@@ -1726,6 +1738,11 @@ func (r *streamRun) perform(j *streamJob) {
 		if r.GroundClicks && a.Op != "wait" {
 			j.batch.before, j.batch.acted = r.look(), time.Now()
 		}
+		if j.batch != nil && !j.batch.windowSet && r.FocusedWindow != nil && a.Op != "click" && !(a.Op == "key" && a.Count > 1) && !navigationAction(a) && a.Op != "monitor" {
+			if w, err := r.pointWindow(); err == nil {
+				j.batch.window, j.batch.windowSet = w, true
+			}
+		}
 		// Focus and browser lookups can block while a correction arrives.
 		// Check the revision again at dispatch, after all preflight work.
 		r.waitStopHoldBeforeInput(j)
@@ -1815,6 +1832,7 @@ func (r *streamRun) perform(j *streamJob) {
 			if r.fastLoop() {
 				j.batch.trackContext(a)
 			}
+			j.batch.recordOwnStep(a, ref)
 			j.batch.visualAt = started
 			if !j.pressed.IsZero() {
 				j.batch.acted = j.pressed // only later frames can show its effect

@@ -1021,6 +1021,650 @@ func TestPointFirstCaretBlinkAndNoise(t *testing.T) {
 	})
 }
 
+func runBatchLine(t *testing.T, run *streamRun, d *desktopRequest, b *streamBatch, line, instr string, saw *screen.Shot) *streamJob {
+	t.Helper()
+	j := fastClickJob(t, d, line, instr, saw)
+	j.batch, j.frame = b, saw.JPEG
+	if b.failed || b.unseen && blindInput(j.action) {
+		if !b.failed {
+			b.failed, b.dropErr = true, errContextChanged
+		}
+		j.timing.Err = b.dropError()
+		return j
+	}
+	run.perform(j)
+	if j.timing.Err != nil {
+		b.failed = true
+	}
+	return j
+}
+
+func TestPointFirstBatchAdvancesReferenceAfterOwnSteps(t *testing.T) {
+	t.Run("click-then-click-local-highlight-and-type", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		typed := ""
+		r.s.Hands.TypeText = func(_ context.Context, s string) error { typed += s; return nil }
+		after1 := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			// Local highlight (20x20 img px = 80x80 logical px) over (250, 500).
+			draw.Draw(img, image.Rect(150, 170, 170, 190), image.NewUniform(color.RGBA{200, 30, 30, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) > 0 {
+				return cloneShotWithTime(after1, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for _, line := range []string{"click 512 340", "click 250 500", "type ok"} {
+			j := runBatchLine(t, run, d, b, line, "tick both boxes", saw)
+			if j.timing.Err != nil {
+				t.Fatalf("%s failed: %v", line, j.timing.Err)
+			}
+		}
+		if len(r.keys.log) != 2 || typed != "ok" {
+			t.Fatalf("clicks=%v typed=%q, want 2 clicks and ok", r.keys.log, typed)
+		}
+	})
+
+	t.Run("click-and-draw-overlay-then-click-and-type", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		typed := ""
+		drew := false
+		r.s.Hands.TypeText = func(_ context.Context, s string) error { typed += s; return nil }
+		r.s.Hands.Draw = func(_ context.Context, _ DrawSpec) error { drew = true; return nil }
+		withOverlay := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			// Draw overlay box over (200..320, 450..560) normalized -> (128..205, 162..202) img px.
+			draw.Draw(img, image.Rect(128, 162, 205, 202), image.NewUniform(color.RGBA{220, 80, 40, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if drew {
+				return cloneShotWithTime(withOverlay, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for _, line := range []string{"click 512 340", "draw box 200 450 320 560", "click 250 500", "type labeled"} {
+			j := runBatchLine(t, run, d, b, line, "highlight and click", saw)
+			if j.timing.Err != nil {
+				t.Fatalf("%s failed: %v", line, j.timing.Err)
+			}
+		}
+		if len(r.keys.log) != 2 || typed != "labeled" {
+			t.Fatalf("clicks=%v typed=%q", r.keys.log, typed)
+		}
+	})
+
+	t.Run("draw-only-covering-click", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		drew := false
+		r.s.Hands.Draw = func(_ context.Context, _ DrawSpec) error { drew = true; return nil }
+		withArrow := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			// Arrow across (450..550, 300..380) normalized -> (288..352, 108..137) img px.
+			draw.Draw(img, image.Rect(288, 108, 352, 137), image.NewUniform(color.RGBA{230, 120, 20, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if drew {
+				return cloneShotWithTime(withArrow, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for _, line := range []string{"draw arrow 450 300 550 380", "click 512 340"} {
+			j := runBatchLine(t, run, d, b, line, "point and click", saw)
+			if j.timing.Err != nil {
+				t.Fatalf("%s failed: %v", line, j.timing.Err)
+			}
+		}
+		if len(r.keys.log) != 1 {
+			t.Fatalf("clicks=%v, want 1", r.keys.log)
+		}
+	})
+
+	t.Run("drag-covering-click", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		afterDrag := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			// Drag (200..400, 200..400) normalized -> (128..256, 72..144) img px.
+			draw.Draw(img, image.Rect(128, 72, 256, 144), image.NewUniform(color.RGBA{80, 160, 90, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) > 0 {
+				return cloneShotWithTime(afterDrag, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for _, line := range []string{"drag 200 200 400 400", "click 300 300"} {
+			j := runBatchLine(t, run, d, b, line, "draw box and click inside", saw)
+			if j.timing.Err != nil {
+				t.Fatalf("%s failed: %v", line, j.timing.Err)
+			}
+		}
+	})
+
+	t.Run("key-focus-ring-and-type-then-click", func(t *testing.T) {
+		for _, step := range []string{"key Tab", "type hello"} {
+			t.Run(step, func(t *testing.T) {
+				r, _, saw, _ := newPointFirstRig(t)
+				acted := false
+				r.s.Hands.TypeText = func(_ context.Context, _ string) error { acted = true; return nil }
+				after := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+					draw.Draw(img, image.Rect(318, 115, 338, 130), image.NewUniform(color.RGBA{20, 180, 90, 255}), image.Point{}, draw.Src)
+				})
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+					if acted || len(r.keys.log) > 0 {
+						return cloneShotWithTime(after, time.Now()), nil
+					}
+					return cloneShotWithTime(saw, time.Now()), nil
+				}
+				d := newDesktopRequest(t.Context())
+				defer d.cancel()
+				run := &streamRun{StreamSession: &r.s, request: d}
+				b := new(streamBatch)
+				for _, line := range []string{step, "click 512 340"} {
+					j := runBatchLine(t, run, d, b, line, "edit and click", saw)
+					if j.timing.Err != nil {
+						t.Fatalf("%s failed: %v", line, j.timing.Err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("canvas-erase-then-click", func(t *testing.T) {
+		r, _, saw, w := newPointFirstRig(t)
+		w.Class, w.Title = "chromium", excalidrawTitle
+		// Pre-erase canvas has shapes across ~30% of the window; after Delete, they clear.
+		withDrawings := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, saw.TakenAt, func(img *image.RGBA) {
+			draw.Draw(img, image.Rect(80, 40, 440, 220), image.NewUniform(color.RGBA{30, 80, 140, 255}), image.Point{}, draw.Src)
+		})
+		r.latest.Store(withDrawings)
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) >= 2 {
+				return cloneShotWithTime(saw, time.Now()), nil
+			}
+			return cloneShotWithTime(withDrawings, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for _, line := range []string{"key ctrl+a", "key Delete", "click 512 340"} {
+			j := runBatchLine(t, run, d, b, line, eraseThenDraw, withDrawings)
+			if j.timing.Err != nil {
+				t.Fatalf("%s failed: %v", line, j.timing.Err)
+			}
+		}
+	})
+
+	t.Run("multi-click-chain-moves-reference-forward", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		// 8 sequential clicks; each click leaves a 15x15 img-px (60x60 lg-px)
+		// highlight at the NEXT click's spot. Comparing everything against the
+		// original saw would accumulate ~72 tiles (>20); moving ref forward
+		// keeps each incremental delta to ~9 tiles.
+		pts := [][2]int{
+			{100, 200}, {200, 200}, {300, 200}, {400, 200},
+			{500, 200}, {600, 200}, {700, 200}, {800, 200},
+		}
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			n := len(r.keys.log)
+			shot := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now(), func(img *image.RGBA) {
+				for i := 1; i <= n && i < len(pts); i++ {
+					cx := pts[i][0] * saw.Width / 1000
+					cy := pts[i][1] * saw.Height / 1000
+					draw.Draw(img, image.Rect(cx-7, cy-7, cx+8, cy+8), image.NewUniform(color.RGBA{180, 40, 40, 255}), image.Point{}, draw.Src)
+				}
+			})
+			return shot, nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for i, pt := range pts {
+			line := "click " + string(rune('0'+pt[0]/100)) + "00 " + string(rune('0'+pt[1]/100)) + "00"
+			j := runBatchLine(t, run, d, b, line, "tick all items", saw)
+			if j.timing.Err != nil {
+				t.Fatalf("click %d (%s) failed: %v", i+1, line, j.timing.Err)
+			}
+		}
+		if len(r.keys.log) != len(pts) {
+			t.Fatalf("clicks=%d, want %d", len(r.keys.log), len(pts))
+		}
+	})
+
+	t.Run("draw-clear-then-click", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		cleared := false
+		r.s.Hands.Draw = func(_ context.Context, spec DrawSpec) error {
+			cleared = spec.Clear
+			return nil
+		}
+		withOldOverlay := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, saw.TakenAt, func(img *image.RGBA) {
+			draw.Draw(img, image.Rect(318, 115, 338, 130), image.NewUniform(color.RGBA{230, 90, 30, 255}), image.Point{}, draw.Src)
+		})
+		r.latest.Store(withOldOverlay)
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if cleared {
+				return cloneShotWithTime(saw, time.Now()), nil
+			}
+			return cloneShotWithTime(withOldOverlay, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for _, line := range []string{"draw clear", "click 512 340"} {
+			j := runBatchLine(t, run, d, b, line, "clear and click", withOldOverlay)
+			if j.timing.Err != nil {
+				t.Fatalf("%s failed: %v", line, j.timing.Err)
+			}
+		}
+		if !cleared || len(r.keys.log) != 1 {
+			t.Fatalf("cleared=%t clicks=%v", cleared, r.keys.log)
+		}
+	})
+
+	t.Run("full-stream-session-batch", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		typed := ""
+		drew := false
+		r.s.Hands.TypeText = func(_ context.Context, s string) error { typed += s; return nil }
+		r.s.Hands.Draw = func(_ context.Context, _ DrawSpec) error { drew = true; return nil }
+		withOverlay := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			draw.Draw(img, image.Rect(128, 162, 205, 202), image.NewUniform(color.RGBA{220, 80, 40, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if drew {
+				return cloneShotWithTime(withOverlay, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		ended := make(chan struct{}, 1)
+		r.s.OnEvent = func(e Event) {
+			if e.Kind == "done" {
+				select {
+				case ended <- struct{}{}:
+				default:
+				}
+			}
+		}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		done := make(chan error, 1)
+		r.text <- "highlight and fill"
+		go func() { done <- r.s.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(nil); streamRead(t, done) })
+		// Drain initial frame and text turn sent to the session.
+		_ = streamRead(t, r.writes)
+		_ = streamRead(t, r.writes)
+
+		lines := []string{
+			"click 512 340",
+			"draw box 200 450 320 560",
+			"click 250 500",
+			"type ok",
+			"done",
+		}
+		for i, line := range lines {
+			ev, err := ParseFastCommand(line)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev.ID = "step-" + string(rune('1'+i))
+			ev.Frame = saw.JPEG
+			ev.Asked = "highlight and fill"
+			ev.MoreInBatch = i < len(lines)-1
+			r.events <- ev
+		}
+		r.events <- stream.Event{Kind: stream.EventTurnEnd}
+
+		for i := range lines {
+			got := streamRead(t, r.writes)
+			if strings.Contains(got, "ERROR:") {
+				t.Fatalf("step %d (%s) failed: %s", i+1, lines[i], got)
+			}
+		}
+		streamRead(t, ended)
+		if !drew || len(r.keys.log) != 2 || typed != "ok" {
+			t.Fatalf("drew=%t clicks=%v typed=%q", drew, r.keys.log, typed)
+		}
+	})
+}
+
+func TestPointFirstBatchStillRefusesWhenTargetGone(t *testing.T) {
+	t.Run("spa-navigation-same-title", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		navigated := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			draw.Draw(img, image.Rect(40, 40, 600, 320), image.NewUniform(color.RGBA{30, 35, 45, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) > 0 {
+				return cloneShotWithTime(navigated, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "click 512 340", "open item", saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		j2 := runBatchLine(t, run, d, b, "click 250 500", "open item", saw)
+		if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
+			t.Fatalf("SPA nav allowed blind click: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+
+	t.Run("sparse-text-list-reflow", func(t *testing.T) {
+		// Thin 2px-tall black text strokes on white across 4 rows (400 logical px wide)
+		// shifting up after Click 1. Even with low raw pixel count, tile count catches it.
+		mon := hypr.Monitor{ID: 1, Name: "DP-1", Width: 1280, Height: 720, Scale: 1}
+		makeList := func(yShift int) *screen.Shot {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
+			for row := range 5 {
+				y := 260 + row*36 + yShift
+				// Give each row distinct text columns so shifting rows changes
+				// what sits under (320, 360).
+				for x := 180 + row*7; x < 580; x += 24 + (row%3)*4 {
+					draw.Draw(img, image.Rect(x, y, x+12, y+4), image.Black, image.Point{}, draw.Src)
+				}
+			}
+			return encodeTestShot(t, mon, img, time.Now())
+		}
+		saw := makeList(0)
+		reflowed := makeList(-36)
+		reflowed.TakenAt = saw.TakenAt.Add(time.Millisecond)
+		r, _, _, _ := newPointFirstRig(t)
+		r.latest.Store(saw)
+		w := &hypr.Window{Address: "win-1", Class: "app", Title: "Inbox", Size: [2]int{1280, 720}}
+		r.s.FocusedWindow = func() (*hypr.Window, error) { cp := *w; return &cp, nil }
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) > 0 {
+				return cloneShotWithTime(reflowed, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "click 100 100", "click items", saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		// (250, 500) -> (320, 360) sits right in the shifted list rows.
+		j2 := runBatchLine(t, run, d, b, "click 250 500", "click items", saw)
+		if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
+			t.Fatalf("list reflow allowed blind click: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+
+	t.Run("in-page-popup-dialog", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		popup := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			// 320x200 logical px popup = 80x50 img px over (250, 500) = (160, 180).
+			draw.Draw(img, image.Rect(120, 155, 200, 205), image.NewUniform(color.RGBA{250, 250, 250, 255}), image.Point{}, draw.Src)
+			draw.Draw(img, image.Rect(120, 155, 200, 165), image.NewUniform(color.RGBA{40, 40, 50, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) > 0 {
+				return cloneShotWithTime(popup, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "click 512 340", "click buttons", saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		j2 := runBatchLine(t, run, d, b, "click 250 500", "click buttons", saw)
+		if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
+			t.Fatalf("popup allowed blind click: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(w *hypr.Window)
+	}{
+		{"window-title-changed", func(w *hypr.Window) { w.Title = "Different Page" }},
+		{"window-resized", func(w *hypr.Window) { w.Size[0] -= 40 }},
+		{"window-moved", func(w *hypr.Window) { w.At[0] += 20 }},
+		{"window-switched", func(w *hypr.Window) { w.Address = "win-2" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, saw, w := newPointFirstRig(t)
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			run := &streamRun{StreamSession: &r.s, request: d}
+			b := new(streamBatch)
+			if j1 := runBatchLine(t, run, d, b, "key Tab", "move and click", saw); j1.timing.Err != nil {
+				t.Fatal(j1.timing.Err)
+			}
+			tc.mutate(w)
+			j2 := runBatchLine(t, run, d, b, "click 512 340", "move and click", saw)
+			if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
+				t.Fatalf("%s: err=%v keys=%v", tc.name, j2.timing.Err, r.keys.log)
+			}
+		})
+	}
+
+	t.Run("draw-elsewhere-does-not-excuse-change-at-click", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		drew := false
+		r.s.Hands.Draw = func(_ context.Context, _ DrawSpec) error { drew = true; return nil }
+		changed := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			// Unrelated small change at (512, 340), far from draw at (50..120, 50..120).
+			draw.Draw(img, image.Rect(318, 115, 338, 130), image.Black, image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if drew {
+				return cloneShotWithTime(changed, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "draw box 50 50 120 120", "draw and click", saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		j2 := runBatchLine(t, run, d, b, "click 512 340", "draw and click", saw)
+		if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 0 {
+			t.Fatalf("unrelated draw excused click change: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+
+	t.Run("draw-at-click-with-background-navigation", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		drew := false
+		r.s.Hands.Draw = func(_ context.Context, _ DrawSpec) error { drew = true; return nil }
+		navigated := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			draw.Draw(img, image.Rect(40, 40, 600, 320), image.NewUniform(color.RGBA{30, 35, 45, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if drew {
+				return cloneShotWithTime(navigated, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "draw box 450 300 550 380", "draw and click", saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		j2 := runBatchLine(t, run, d, b, "click 512 340", "draw and click", saw)
+		if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 0 {
+			t.Fatalf("draw hid background navigation: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+
+	t.Run("drag-scrollbar-scrolls-page", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		scrolled := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			draw.Draw(img, image.Rect(60, 40, 560, 320), image.NewUniform(color.RGBA{180, 190, 200, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) > 0 {
+				return cloneShotWithTime(scrolled, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "drag 980 200 980 600", "drag scrollbar", saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		j2 := runBatchLine(t, run, d, b, "click 512 340", "drag scrollbar", saw)
+		if !errors.Is(j2.timing.Err, errTargetChanged) {
+			t.Fatalf("scrollbar drag allowed blind click: err=%v", j2.timing.Err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, first string
+	}{
+		{"scroll", "scroll down 5"},
+		{"context-switch-key", "key Ctrl+Tab"},
+		{"page-down-key", "key Page_Down"},
+		{"right-click-menu", "right_click 512 340"},
+	} {
+		t.Run(tc.name+"-does-not-relax-later-click", func(t *testing.T) {
+			r, _, saw, _ := newPointFirstRig(t)
+			changed := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+				draw.Draw(img, image.Rect(150, 170, 170, 190), image.NewUniform(color.RGBA{200, 30, 30, 255}), image.Point{}, draw.Src)
+			})
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				if len(r.keys.log) > 0 {
+					return cloneShotWithTime(changed, time.Now()), nil
+				}
+				return cloneShotWithTime(saw, time.Now()), nil
+			}
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			run := &streamRun{StreamSession: &r.s, request: d}
+			if tc.name == "scroll" {
+				// checkedScroll needs screen movement so scroll itself succeeds.
+				r.s.GroundClicks = false
+				defer func() { r.s.GroundClicks = true }()
+			}
+			b := new(streamBatch)
+			if j1 := runBatchLine(t, run, d, b, tc.first, "act then click", saw); j1.timing.Err != nil {
+				t.Fatalf("%s failed: %v", tc.first, j1.timing.Err)
+			}
+			r.s.GroundClicks = true
+			prevKeys := len(r.keys.log)
+			j2 := runBatchLine(t, run, d, b, "click 250 500", "act then click", saw)
+			if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != prevKeys {
+				t.Fatalf("%s relaxed click: err=%v keys=%v", tc.name, j2.timing.Err, r.keys.log)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, second string
+	}{
+		{"irreversible-delete", "click 250 500 Delete"},
+		{"irreversible-icon", "click_icon 250 500 trash can"},
+	} {
+		t.Run(tc.name+"-keeps-strict-check-after-own-step", func(t *testing.T) {
+			r, _, saw, _ := newPointFirstRig(t)
+			after1 := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+				draw.Draw(img, image.Rect(150, 170, 170, 190), image.NewUniform(color.RGBA{200, 30, 30, 255}), image.Point{}, draw.Src)
+			})
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				if len(r.keys.log) > 0 {
+					return cloneShotWithTime(after1, time.Now()), nil
+				}
+				return cloneShotWithTime(saw, time.Now()), nil
+			}
+			d := newDesktopRequest(t.Context())
+			defer d.cancel()
+			run := &streamRun{StreamSession: &r.s, request: d}
+			b := new(streamBatch)
+			if j1 := runBatchLine(t, run, d, b, "click 512 340", "select and delete", saw); j1.timing.Err != nil {
+				// Bare click under "select and delete" requires close-up; rig approves by default.
+				t.Fatal(j1.timing.Err)
+			}
+			j2 := runBatchLine(t, run, d, b, tc.second, "select and delete", saw)
+			if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
+				t.Fatalf("%s: err=%v clicks=%v, want strict errTargetChanged", tc.name, j2.timing.Err, r.keys.log)
+			}
+		})
+	}
+
+	t.Run("canvas-dimmed-modal-still-refused", func(t *testing.T) {
+		r, _, saw, w := newPointFirstRig(t)
+		w.Class, w.Title = "chromium", excalidrawTitle
+		dimmed := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+			draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{80, 82, 86, 255}), image.Point{}, draw.Src)
+		})
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			if len(r.keys.log) > 0 {
+				return cloneShotWithTime(dimmed, time.Now()), nil
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "click 512 340", eraseThenDraw, saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		j2 := runBatchLine(t, run, d, b, "click 250 500", eraseThenDraw, saw)
+		if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
+			t.Fatalf("dimmed modal on canvas allowed click: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+
+	t.Run("user-takeover-after-own-step", func(t *testing.T) {
+		r, _, saw, _ := newPointFirstRig(t)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		captures := 0
+		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+			captures++
+			if captures >= 2 {
+				cancel(ErrUserMoved)
+				return nil, context.Canceled
+			}
+			return cloneShotWithTime(saw, time.Now()), nil
+		}
+		d := newDesktopRequest(ctx)
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		if j1 := runBatchLine(t, run, d, b, "click 512 340", "click both", saw); j1.timing.Err != nil {
+			t.Fatal(j1.timing.Err)
+		}
+		j2 := runBatchLine(t, run, d, b, "click 250 500", "click both", saw)
+		if !errors.Is(j2.timing.Err, ErrUserMoved) || len(r.keys.log) != 1 {
+			t.Fatalf("takeover: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+}
+
 func BenchmarkPointFirstClickIdenticalFrame(b *testing.B) {
 	r, _, saw, _ := newPointFirstRig(b)
 	shot := pointTestShot(b, saw.Monitor, 1280, 720, time.Now(), nil)
