@@ -164,16 +164,15 @@ type streamBatch struct {
 	unseen bool // focus moved somewhere the model has not seen in this response
 
 	// Click reference state advanced across this reply's own steps.
-	ref         *screen.Shot      // latest confirmed frame in this reply
-	window      *hypr.Window      // focused window when this reply started acting
-	windowSet   bool              // whether window was recorded
-	ownVisual   bool              // an earlier in-window visual step ran since ref
-	ownNonDraw  bool              // a non-draw visual step ran since ref
-	ownBlocked  bool              // an earlier step may have scrolled/navigated/changed layout globally
-	outsideStep bool              // an earlier click targeted outside the focused window
-	drawn       []image.Rectangle // logical-coord bounds of draw annotations placed in this reply
-	drawnClear  bool              // draw clear ran in this reply
-	dragged     []image.Rectangle // logical-coord bounds of drags in this reply
+	ref        *screen.Shot      // latest confirmed frame in this reply
+	window     *hypr.Window      // focused window when this reply started acting
+	windowSet  bool              // whether window was recorded
+	ownVisual  bool              // an earlier in-window visual step ran since ref
+	ownNonDraw bool              // a non-draw visual step ran since ref
+	ownBlocked bool              // an earlier step may have scrolled/navigated/changed layout globally
+	drawn      []image.Rectangle // logical-coord bounds of draw annotations placed in this reply
+	drawnClear bool              // draw clear ran in this reply
+	dragged    []image.Rectangle // logical-coord bounds of drags in this reply
 
 	keysFailed bool // a repeated key was cut short, and the steps after it never ran
 
@@ -1676,6 +1675,8 @@ func (r *streamRun) perform(j *streamJob) {
 			w, err := r.window()
 			if err != nil || w == nil || j.request.stillOnPreviousScreen(w) {
 				t.Err = errPreviousWindow
+			} else if j.batch != nil && !j.batch.windowSet {
+				j.batch.window, j.batch.windowSet = w, true
 			}
 		}
 		if j.superseded() {
@@ -1738,7 +1739,7 @@ func (r *streamRun) perform(j *streamJob) {
 		if r.GroundClicks && a.Op != "wait" {
 			j.batch.before, j.batch.acted = r.look(), time.Now()
 		}
-		if j.batch != nil && !j.batch.windowSet && r.FocusedWindow != nil && a.Op != "click" && !(a.Op == "key" && a.Count > 1) && !navigationAction(a) && a.Op != "monitor" {
+		if j.batch != nil && !j.batch.windowSet && r.FocusedWindow != nil && a.typing == nil && needsBatchWindow(a) {
 			if w, err := r.pointWindow(); err == nil {
 				j.batch.window, j.batch.windowSet = w, true
 			}
@@ -1755,7 +1756,7 @@ func (r *streamRun) perform(j *streamJob) {
 			t.Err = errMonitorMoved
 		case a.typing != nil:
 			var end stream.TextEnd
-			a.Text, end, t.Err = r.typeStream(j.ctx, a.typing, j.request.typedBefore(j), &j.request.stopHold)
+			a.Text, end, t.Err = r.typeStreamBatch(j.ctx, a.typing, j.request.typedBefore(j), &j.request.stopHold, j.batch)
 			j.more, a.last, a.typing = end.More, end.Last, nil
 			j.action, j.result = a, "ok"
 			if errors.Is(t.Err, errAlreadyTyped) {

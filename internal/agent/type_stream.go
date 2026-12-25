@@ -23,8 +23,15 @@ const typePiece = 64
 // were already typed for this request. As long as the new one could be a
 // repeat of any of them, it is held back.
 func (r *streamRun) typeStream(ctx context.Context, s *stream.TextStream, done []string, stop *stopHold) (typed string, end stream.TextEnd, err error) {
+	return r.typeStreamBatch(ctx, s, done, stop, nil)
+}
+
+func (r *streamRun) typeStreamBatch(ctx context.Context, s *stream.TextStream, done []string, stop *stopHold, batch *streamBatch) (typed string, end stream.TextEnd, err error) {
 	// No window is a valid state too, e.g. a launcher on an empty workspace.
-	home, _ := r.window()
+	home, err := r.pointWindow()
+	if err == nil && batch != nil && !batch.windowSet && r.FocusedWindow != nil {
+		batch.window, batch.windowSet = home, true
+	}
 	var all strings.Builder // normalized text so far
 	var sent int            // bytes of it already typed
 	stopped := func(cause error) error {

@@ -1245,6 +1245,30 @@ func TestPointFirstBatchAdvancesReferenceAfterOwnSteps(t *testing.T) {
 		}
 	})
 
+	t.Run("type-then-title-change-with-unchanged-patch", func(t *testing.T) {
+		r, _, saw, w := newPointFirstRig(t)
+		w.Title = "notes.md - Editor"
+		r.s.Hands.TypeText = func(_ context.Context, _ string) error {
+			// Editor adds a modified marker to its window title, while the
+			// toolbar button at (512, 340) is completely unchanged.
+			w.Title = "*notes.md - Editor"
+			return nil
+		}
+		d := newDesktopRequest(t.Context())
+		defer d.cancel()
+		run := &streamRun{StreamSession: &r.s, request: d}
+		b := new(streamBatch)
+		for _, line := range []string{"type hello", "click 512 340"} {
+			j := runBatchLine(t, run, d, b, line, "type and save", saw)
+			if j.timing.Err != nil {
+				t.Fatalf("%s failed despite unchanged toolbar patch: %v", line, j.timing.Err)
+			}
+		}
+		if len(r.keys.log) != 1 {
+			t.Fatalf("clicks=%v, want 1", r.keys.log)
+		}
+	})
+
 	t.Run("draw-clear-then-click", func(t *testing.T) {
 		r, _, saw, _ := newPointFirstRig(t)
 		cleared := false
@@ -1449,6 +1473,14 @@ func TestPointFirstBatchStillRefusesWhenTargetGone(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _, saw, w := newPointFirstRig(t)
+			// Even a small local pixel change at the target must be refused once
+			// the window identity, geometry, or title changed.
+			changed := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
+				draw.Draw(img, image.Rect(318, 118, 338, 128), image.NewUniform(color.RGBA{20, 180, 90, 255}), image.Point{}, draw.Src)
+			})
+			r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+				return cloneShotWithTime(changed, time.Now()), nil
+			}
 			d := newDesktopRequest(t.Context())
 			defer d.cancel()
 			run := &streamRun{StreamSession: &r.s, request: d}

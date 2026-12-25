@@ -338,10 +338,6 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if r.underOverlay(saw, gx, gy) || outside && (pinned || w != nil && w.Monitor != saw.Monitor.ID) {
 		return "", errOutsideWindow
 	}
-	if j.batch != nil && j.batch.windowSet && !j.batch.outsideStep && !outside &&
-		(j.request == nil || !navigationAction(j.request.navigation)) && !sameWindowState(j.batch.window, w) {
-		return "", errTargetChanged
-	}
 	var needsCheck bool
 	switch {
 	case !r.fastLoop():
@@ -581,16 +577,26 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 			j.batch.window, j.batch.windowSet = w, true
 		} else if moved != nil {
 			j.batch.window, j.batch.windowSet = moved, true
-			j.batch.outsideStep = true
 		} else {
 			j.batch.window, j.batch.windowSet = nil, false
-			j.batch.outsideStep = true
 		}
 		j.batch.ref = before
 		j.batch.ownNonDraw = false
 	}
 	j.action = a
 	return "click dispatched", nil
+}
+
+// needsBatchWindow reports whether an action can later justify a changed click
+// patch via allowBatchChange and does not already query FocusedWindow itself.
+func needsBatchWindow(a Action) bool {
+	switch a.Op {
+	case "draw", "drag", "type", "move", "double_click", "right_click", "middle_click", "hold_button", "hold_key":
+		return true
+	case "key":
+		return a.Count <= 1
+	}
+	return false
 }
 
 func (b *streamBatch) recordOwnStep(a Action, ref *screen.Shot) {
