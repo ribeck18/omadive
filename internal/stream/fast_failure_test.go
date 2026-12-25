@@ -889,3 +889,76 @@ func TestOpenRouterKeepaliveComments(t *testing.T) {
 		})
 	})
 }
+
+func TestFailedNudgeLookIsNotSwallowedAsStale(t *testing.T) {
+	t.Run("malformed nudge retries instead of going quiet", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := scriptLooks(t)
+			p.moveScreen()
+			p.must(p.SendText(p.ctx, "save it"))
+			act := receive(t, p.looks)
+			p.end(act, does("", "click Save")(act.decision), nil)
+			ev := fastWaitEvent(t, p.openAISession, EventToolCall)
+			fastWaitEvent(t, p.openAISession, EventTurnEnd)
+			p.must(p.SendToolResult(p.ctx, ev.ID, ev.Name, "ERROR: Save not found", true))
+
+			// First look after failed action yields -> reconcileYield launches nudge on same frame.
+			p.yield(receive(t, p.looks))
+			nudge := receive(t, p.looks)
+
+			// Nudge fails malformed: must run its retry, NOT be swallowed as stale.
+			p.fail(nudge, errMalformed)
+			synctest.Wait()
+			select {
+			case retry := <-p.looks:
+				p.fail(retry, errMalformed)
+				rep := fastWaitEvent(t, p.openAISession, EventReply)
+				if rep.Text != fastUnreadable {
+					t.Fatalf("reply = %q, want %q", rep.Text, fastUnreadable)
+				}
+				end := fastWaitEvent(t, p.openAISession, EventTurnEnd)
+				if !end.Final {
+					t.Fatalf("expected final TurnEnd, got %+v", end)
+				}
+			default:
+				t.Fatal("failed nudge look was swallowed as stale and loop went quiet")
+			}
+		})
+	})
+
+	t.Run("openrouter 429 on nudge retries and completes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var posts atomic.Int32
+			s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				switch posts.Add(1) {
+				case 1:
+					return sseDoneResponse(req, "r1", "key Return\n"), nil
+				case 2:
+					return sseDoneResponse(req, "r2", "wait\n"), nil
+				case 3:
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":429}}`)),
+						Request:    req,
+					}, nil
+				default:
+					return sseDoneResponse(req, "r4", "done\n"), nil
+				}
+			})
+			_ = s.SendFrame(s.ctx, []byte("f1"))
+			_ = s.SendText(s.ctx, "submit form")
+			synctest.Wait()
+			ev := fastWaitEvent(t, s, EventToolCall)
+			fastWaitEvent(t, s, EventTurnEnd)
+			_ = s.SendToolResult(s.ctx, ev.ID, ev.Name, "ERROR: failed", true)
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			doneEv := fastWaitEvent(t, s, EventToolCall)
+			if doneEv.Name != "done" || posts.Load() != 4 {
+				t.Fatalf("got %+v posts=%d, want done after 4 posts", doneEv, posts.Load())
+			}
+		})
+	})
+}

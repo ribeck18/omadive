@@ -141,18 +141,29 @@ func (r *fastRound) wordsChanged() bool {
 	return r.asked != r.lastLookWords && !fastWordsMatch(r.lastLookWords, r.asked)
 }
 
-// answered reports whether a look at this very picture and wording has already
-// found nothing to do.
-func (r *fastRound) answered(p picture) bool {
+type seenFrame struct {
+	picture
+	seq uint64 // launch sequence of the look that yielded on this frame
+}
+
+// answeredAfter reports whether a look launched after seq has already found
+// nothing to do on this very picture and wording.
+func (r *fastRound) answeredAfter(p picture, seq uint64) bool {
 	if !fastWordsMatch(r.seenWords, r.asked) {
 		return false
 	}
 	for _, seen := range r.seen {
-		if p.same(seen) {
+		if seen.seq > seq && p.same(seen.picture) {
 			return true
 		}
 	}
 	return false
+}
+
+// answered reports whether any look at this very picture and wording has
+// already found nothing to do.
+func (r *fastRound) answered(p picture) bool {
+	return r.answeredAfter(p, 0)
 }
 
 // covered reports whether a look at this very picture and wording is still in
@@ -175,10 +186,14 @@ func (r *fastRound) foundNothing(c *fastCandidate) {
 		r.seen = nil
 	}
 	r.seenWords = c.asked
-	r.seen = append(r.seen, c.frame)
+	r.seen = append(r.seen, seenFrame{picture: c.frame, seq: c.seq})
 	if len(r.seen) > fastSeenFrames {
-		r.seen = append([]picture(nil), r.seen[1:]...)
+		r.seen = append([]seenFrame(nil), r.seen[1:]...)
 	}
+}
+
+func (r *fastRound) unsee(p picture) {
+	r.seen = slices.DeleteFunc(r.seen, func(s seenFrame) bool { return p.same(s.picture) })
 }
 
 // lookDue returns when the next look may start. New views and corrections

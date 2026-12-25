@@ -142,6 +142,7 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 		return false // something is happening, look at that first
 	}
 	t.reconciled = r.asked
+	r.unsee(frame)
 	r.stopTimers()
 	why := ""
 	if t.recovery.futile() {

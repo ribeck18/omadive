@@ -65,8 +65,9 @@ type fastRound struct {
 	looked        bool
 
 	motion        frameMotion
-	seen          []picture // recent frames that needed no action for seenWords
+	seen          []seenFrame // recent frames that needed no action for seenWords
 	seenWords     string
+	nextSeq       uint64    // monotonic launch sequence for looks in this round
 	wordsAt       time.Time // when the live wording last changed
 	watchingSince time.Time // when a finalized round first settled into watching without acting
 
@@ -108,6 +109,7 @@ type fastCandidate struct {
 	asked          string
 	frame          picture
 	revision       uint64
+	seq            uint64 // launch sequence within round
 	started        time.Time
 	malformedRetry bool // this look is the round's single retry after malformed output
 
@@ -1124,6 +1126,7 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 	if malformedRetry {
 		r.malformed = malformedUsed
 	}
+	r.nextSeq++
 	c := &fastCandidate{
 		s:              s,
 		t:              t,
@@ -1137,6 +1140,7 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 		asked:          r.asked,
 		frame:          frame,
 		revision:       r.revision,
+		seq:            r.nextSeq,
 		started:        now,
 		malformedRetry: malformedRetry,
 	}
@@ -1533,10 +1537,10 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		return
 	}
 
-	// If a newer look has already answered the current screen and wording,
-	// ignore this stale failure so it cannot hurt a healthy round.
+	// If a look launched after this one has already answered the current screen
+	// and wording, ignore this stale failure so it cannot hurt a healthy round.
 	frame := s.roundFrame(t, r)
-	if r.answered(frame) {
+	if r.answeredAfter(frame, c.seq) {
 		return
 	}
 
