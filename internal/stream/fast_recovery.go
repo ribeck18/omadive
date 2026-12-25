@@ -134,7 +134,7 @@ func (r *fastRecovery) spent(asked string) bool {
 // its success is no progress.
 func onlyInspects(e Event) bool {
 	switch e.Name {
-	case "shell", "clipboard", "draw":
+	case "shell", "clipboard", "draw", "key":
 		return false
 	}
 	return isNonVisualCommand(e)

@@ -225,6 +225,11 @@ func isNonVisualCommand(e Event) bool {
 	switch e.Name {
 	case "shell", "wait", "done", "reply", "yield", "escalate", "monitors", "clipboard", "draw":
 		return true
+	case "key":
+		var p struct{ Combo string }
+		if json.Unmarshal(e.Args, &p) == nil {
+			return isSubtleKeyCombo(p.Combo)
+		}
 	case "browser":
 		var p struct{ Op string }
 		if json.Unmarshal(e.Args, &p) == nil {
@@ -248,6 +253,47 @@ func isReadOnlyOmarchy(cmd string) bool {
 	switch last {
 	case "list", "status", "current", "get", "show", "help", "version":
 		return true
+	}
+	return false
+}
+
+// isSubtleKeyCombo reports whether a key combo legitimately changes few or no
+// pixels (copy shortcuts and caret moves) and should not wait for a large
+// pixel diff or incur a failure strike on a still screen.
+func isSubtleKeyCombo(combo string) bool {
+	var ctrl, shift, alt, super bool
+	var key string
+	for _, raw := range strings.Split(combo, "+") {
+		part := strings.ToLower(strings.TrimSpace(raw))
+		if part == "" {
+			return false
+		}
+		switch part {
+		case "ctrl", "control", "ctrl_l", "ctrl_r", "control_l", "control_r":
+			ctrl = true
+		case "shift", "shift_l", "shift_r":
+			shift = true
+		case "alt", "alt_l", "alt_r", "altgr", "option":
+			alt = true
+		case "super", "meta", "win", "cmd", "super_l", "super_r", "meta_l", "meta_r", "win_r":
+			super = true
+		default:
+			if key != "" {
+				return false
+			}
+			key = part
+		}
+	}
+	if alt {
+		return false
+	}
+	switch key {
+	case "c":
+		return (ctrl && !super) || (super && !ctrl && !shift)
+	case "insert", "ins":
+		return ctrl && !super && !shift
+	case "left", "right", "up", "down", "home", "end":
+		return !super
 	}
 	return false
 }
@@ -626,7 +672,7 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 			revision: c.revision,
 			effort:   c.effort,
 		}
-	} else if t.fastBatch != nil {
+	} else if t.fastBatch != nil && len(t.fastBatch.before.jpeg) == 0 {
 		if latest := firstFrame(s.frame, c.frame); len(latest.jpeg) > 0 {
 			t.fastBatch.before = latest
 		}

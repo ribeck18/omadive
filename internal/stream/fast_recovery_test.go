@@ -227,3 +227,108 @@ func TestFastLoopStuckBeforeFinalTranscript(t *testing.T) {
 		})
 	}
 }
+
+func TestSubtleKeysDoNotStallOrStrike(t *testing.T) {
+	for _, combo := range []string{"ctrl+c", "ctrl+shift+c", "super+c", "ctrl+Insert", "Left", "Right", "Up", "Down", "Home", "End", "ctrl+Left"} {
+		t.Run(combo, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := scriptLooks(t)
+				p.must(p.SendFrame(p.ctx, []byte("same")))
+				p.must(p.SendText(p.ctx, "copy and move caret"))
+				for range 3 {
+					l := receive(t, p.looks)
+					if lookEffort(l) != fastEffortLow {
+						t.Fatalf("%s escalated to %q", combo, lookEffort(l))
+					}
+					ev := call("key", `{"combo":"`+combo+`"}`)
+					p.end(l, calls(ev)(l.decision), nil)
+					got := fastWaitEvent(t, p.openAISession, EventToolCall)
+					fastWaitEvent(t, p.openAISession, EventTurnEnd)
+					t0 := time.Now()
+					p.must(p.SendToolResult(p.ctx, got.ID, got.Name, "ok", true))
+					synctest.Wait()
+					select {
+					case next := <-p.looks:
+						if waited := time.Since(t0); waited >= fastRecoveryDelay {
+							t.Fatalf("%s stalled for %s", combo, waited)
+						}
+						// Leave next in channel for next iteration or finish.
+						p.looks <- next
+					default:
+						t.Fatalf("%s did not look immediately on unchanged screen", combo)
+					}
+				}
+				p.mu.Lock()
+				strikes := len(p.turn.recovery.failed)
+				finished := p.turn.finished
+				p.mu.Unlock()
+				if strikes != 0 || finished {
+					t.Fatalf("%s recorded strikes=%d finished=%v", combo, strikes, finished)
+				}
+			})
+		})
+	}
+	for _, combo := range []string{"Return", "alt+Left", "ctrl+Tab"} {
+		t.Run("visual/"+combo, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := scriptLooks(t)
+				p.must(p.SendFrame(p.ctx, []byte("same")))
+				p.must(p.SendText(p.ctx, "press "+combo))
+				l := receive(t, p.looks)
+				ev := call("key", `{"combo":"`+combo+`"}`)
+				p.end(l, calls(ev)(l.decision), nil)
+				got := fastWaitEvent(t, p.openAISession, EventToolCall)
+				fastWaitEvent(t, p.openAISession, EventTurnEnd)
+				p.must(p.SendToolResult(p.ctx, got.ID, got.Name, "ok", true))
+				synctest.Wait()
+				if len(p.looks) != 0 {
+					t.Fatalf("%s looked before recovery delay", combo)
+				}
+				time.Sleep(fastRecoveryDelay)
+				synctest.Wait()
+				receive(t, p.looks)
+				p.mu.Lock()
+				strikes := len(p.turn.recovery.failed)
+				p.mu.Unlock()
+				if strikes != 1 {
+					t.Fatalf("%s strikes=%d, want 1", combo, strikes)
+				}
+			})
+		})
+	}
+}
+
+func TestMultiLineBatchKeepsInitialBeforeFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := scriptLooks(t)
+		p.must(p.SendFrame(p.ctx, []byte("before")))
+		p.must(p.SendText(p.ctx, "focus and submit"))
+		l := receive(t, p.looks)
+
+		// First line streams out and moves the screen before the second line arrives.
+		c1 := Event{Kind: EventToolCall, ID: "c1", Name: "click", Args: []byte(`{"label":"Input"}`)}
+		l.sink.call(c1)
+		e1 := fastWaitEvent(t, p.openAISession, EventToolCall)
+		p.must(p.SendFrame(p.ctx, []byte("after-click")))
+
+		// Second line arrives after the screen already changed; it produces no further pixel change.
+		c2 := Event{Kind: EventToolCall, ID: "c2", Name: "key", Args: []byte(`{"combo":"Return"}`)}
+		l.sink.call(c2)
+		e2 := fastWaitEvent(t, p.openAISession, EventToolCall)
+		p.end(l, responseOutput{calls: []Event{c1, c2}, begun: []Event{c1, c2}}, nil)
+		fastWaitEvent(t, p.openAISession, EventTurnEnd)
+
+		t0 := time.Now()
+		p.must(p.SendToolResult(p.ctx, e1.ID, e1.Name, "ok", true))
+		p.must(p.SendToolResult(p.ctx, e2.ID, e2.Name, "ok", true))
+		synctest.Wait()
+		select {
+		case <-p.looks:
+			if waited := time.Since(t0); waited >= fastRecoveryDelay {
+				t.Fatalf("multi-line batch stalled for %s", waited)
+			}
+		default:
+			t.Fatal("multi-line batch stalled waiting for recovery timer despite earlier visual change")
+		}
+	})
+}
