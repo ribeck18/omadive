@@ -1045,8 +1045,8 @@ func TestPointFirstBatchAdvancesReferenceAfterOwnSteps(t *testing.T) {
 		typed := ""
 		r.s.Hands.TypeText = func(_ context.Context, s string) error { typed += s; return nil }
 		after1 := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
-			// Local highlight (20x20 img px = 80x80 logical px) over (250, 500).
-			draw.Draw(img, image.Rect(150, 170, 170, 190), image.NewUniform(color.RGBA{200, 30, 30, 255}), image.Point{}, draw.Src)
+			// Local control highlight (24x10 img px = 96x40 logical px) over (250, 500).
+			draw.Draw(img, image.Rect(148, 175, 172, 185), image.NewUniform(color.RGBA{200, 30, 30, 255}), image.Point{}, draw.Src)
 		})
 		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
 			if len(r.keys.log) > 0 {
@@ -1160,7 +1160,8 @@ func TestPointFirstBatchAdvancesReferenceAfterOwnSteps(t *testing.T) {
 				acted := false
 				r.s.Hands.TypeText = func(_ context.Context, _ string) error { acted = true; return nil }
 				after := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, time.Now().Add(time.Millisecond), func(img *image.RGBA) {
-					draw.Draw(img, image.Rect(318, 115, 338, 130), image.NewUniform(color.RGBA{20, 180, 90, 255}), image.Point{}, draw.Src)
+					// Control-sized focus/text change (20x10 img px = 80x40 logical px).
+					draw.Draw(img, image.Rect(318, 118, 338, 128), image.NewUniform(color.RGBA{20, 180, 90, 255}), image.Point{}, draw.Src)
 				})
 				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
 					if acted || len(r.keys.log) > 0 {
@@ -1224,7 +1225,7 @@ func TestPointFirstBatchAdvancesReferenceAfterOwnSteps(t *testing.T) {
 				for i := 1; i <= n && i < len(pts); i++ {
 					cx := pts[i][0] * saw.Width / 1000
 					cy := pts[i][1] * saw.Height / 1000
-					draw.Draw(img, image.Rect(cx-7, cy-7, cx+8, cy+8), image.NewUniform(color.RGBA{180, 40, 40, 255}), image.Point{}, draw.Src)
+					draw.Draw(img, image.Rect(cx-8, cy-5, cx+8, cy+5), image.NewUniform(color.RGBA{180, 40, 40, 255}), image.Point{}, draw.Src)
 				}
 			})
 			return shot, nil
@@ -1269,6 +1270,76 @@ func TestPointFirstBatchAdvancesReferenceAfterOwnSteps(t *testing.T) {
 		}
 	})
 
+	t.Run("focus-ring-and-typed-text-in-400x40-field", func(t *testing.T) {
+		mon := hypr.Monitor{ID: 1, Name: "DP-1", Width: 1280, Height: 720, Scale: 1}
+		baseImg := func() *image.RGBA {
+			img := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+			draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{245, 246, 248, 255}), image.Point{}, draw.Src)
+			// 400x40 logical-px input field centered at (640, 360) -> (440..840, 340..380).
+			draw.Draw(img, image.Rect(440, 340, 840, 380), image.White, image.Point{}, draw.Src)
+			return img
+		}
+		for _, tc := range []struct {
+			name, first string
+			mutate      func(*image.RGBA)
+		}{
+			{
+				name:  "focus-ring-400x40",
+				first: "key Tab",
+				mutate: func(img *image.RGBA) {
+					ring := image.NewUniform(color.RGBA{30, 110, 230, 255})
+					draw.Draw(img, image.Rect(440, 340, 840, 343), ring, image.Point{}, draw.Src)
+					draw.Draw(img, image.Rect(440, 377, 840, 380), ring, image.Point{}, draw.Src)
+					draw.Draw(img, image.Rect(440, 340, 443, 380), ring, image.Point{}, draw.Src)
+					draw.Draw(img, image.Rect(837, 340, 840, 380), ring, image.Point{}, draw.Src)
+					// Slight focused background tint inside the 400x40 control.
+					draw.Draw(img, image.Rect(443, 343, 837, 377), image.NewUniform(color.RGBA{235, 243, 255, 255}), image.Point{}, draw.Src)
+				},
+			},
+			{
+				name:  "typed-text-400x40",
+				first: "type copper sky across the field",
+				mutate: func(img *image.RGBA) {
+					// Simulate typed glyphs across the 400x40 field including under (640, 360).
+					for x := 452; x < 828; x += 12 {
+						draw.Draw(img, image.Rect(x, 352, x+8, 368), image.Black, image.Point{}, draw.Src)
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t0 := time.Now()
+				saw := encodeTestShot(t, mon, baseImg(), t0)
+				afterImg := baseImg()
+				tc.mutate(afterImg)
+				after := encodeTestShot(t, mon, afterImg, t0.Add(time.Millisecond))
+
+				r, _, _, _ := newPointFirstRig(t)
+				r.latest.Store(saw)
+				acted := false
+				r.s.Hands.TypeText = func(_ context.Context, _ string) error { acted = true; return nil }
+				w := &hypr.Window{Address: "win-1", Class: "app", Title: "Form", Size: [2]int{1280, 720}}
+				r.s.FocusedWindow = func() (*hypr.Window, error) { cp := *w; return &cp, nil }
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+					if acted || len(r.keys.log) > 0 {
+						return cloneShotWithTime(after, time.Now()), nil
+					}
+					return cloneShotWithTime(saw, time.Now()), nil
+				}
+				d := newDesktopRequest(t.Context())
+				defer d.cancel()
+				run := &streamRun{StreamSession: &r.s, request: d}
+				b := new(streamBatch)
+				for _, line := range []string{tc.first, "click 500 500"} {
+					j := runBatchLine(t, run, d, b, line, "edit field", saw)
+					if j.timing.Err != nil {
+						t.Fatalf("%s failed on 400x40 field: %v", line, j.timing.Err)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("draw-clear-then-click", func(t *testing.T) {
 		r, _, saw, _ := newPointFirstRig(t)
 		cleared := false
@@ -1277,7 +1348,7 @@ func TestPointFirstBatchAdvancesReferenceAfterOwnSteps(t *testing.T) {
 			return nil
 		}
 		withOldOverlay := pointTestShot(t, saw.Monitor, saw.Width, saw.Height, saw.TakenAt, func(img *image.RGBA) {
-			draw.Draw(img, image.Rect(318, 115, 338, 130), image.NewUniform(color.RGBA{230, 90, 30, 255}), image.Point{}, draw.Src)
+			draw.Draw(img, image.Rect(318, 118, 338, 128), image.NewUniform(color.RGBA{230, 90, 30, 255}), image.Point{}, draw.Src)
 		})
 		r.latest.Store(withOldOverlay)
 		r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
@@ -1433,6 +1504,81 @@ func TestPointFirstBatchStillRefusesWhenTargetGone(t *testing.T) {
 		j2 := runBatchLine(t, run, d, b, "click 250 500", "click items", saw)
 		if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
 			t.Fatalf("list reflow allowed blind click: err=%v clicks=%v", j2.timing.Err, r.keys.log)
+		}
+	})
+
+	t.Run("menus-and-popovers-over-target-refused", func(t *testing.T) {
+		mon := hypr.Monitor{ID: 1, Name: "DP-1", Width: 1280, Height: 720, Scale: 1}
+		for _, tc := range []struct {
+			name        string
+			w, h        int
+			title       string
+			instr       string
+			bordered    bool
+			subtleShade bool
+		}{
+			{"menu-96x128", 96, 128, "App", "click items", false, false},
+			{"menu-128x224", 128, 224, "App", "click items", false, false},
+			{"menu-200x90", 200, 90, "App", "click items", false, false},
+			{"bordered-white-menu-96x128", 96, 128, "App", "click items", true, false},
+			{"subtle-gray-menu-128x224", 128, 224, "App", "click items", false, true},
+			{"canvas-popover-128x160", 128, 160, excalidrawTitle, eraseThenDraw, false, false},
+			{"canvas-popover-200x90", 200, 90, excalidrawTitle, eraseThenDraw, false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+				draw.Draw(base, base.Bounds(), image.White, image.Point{}, draw.Src)
+				// Original target button at (640, 360).
+				draw.Draw(base, image.Rect(600, 344, 680, 376), image.NewUniform(color.RGBA{230, 236, 245, 255}), image.Point{}, draw.Src)
+				menuImg := image.NewRGBA(base.Bounds())
+				copy(menuImg.Pix, base.Pix)
+				// Place menu covering the target (640, 360), aligned to 32px tiles
+				// so the menu uses the minimum possible tile footprint.
+				x0 := ((640 - tc.w/2) / 32) * 32
+				y0 := ((360 - tc.h/2) / 32) * 32
+				rect := image.Rect(x0, y0, x0+tc.w, y0+tc.h)
+				switch {
+				case tc.bordered:
+					draw.Draw(menuImg, rect, image.White, image.Point{}, draw.Src)
+					border := image.NewUniform(color.RGBA{180, 180, 185, 255})
+					draw.Draw(menuImg, image.Rect(rect.Min.X, rect.Min.Y, rect.Max.X, rect.Min.Y+2), border, image.Point{}, draw.Src)
+					draw.Draw(menuImg, image.Rect(rect.Min.X, rect.Max.Y-2, rect.Max.X, rect.Max.Y), border, image.Point{}, draw.Src)
+					draw.Draw(menuImg, image.Rect(rect.Min.X, rect.Min.Y, rect.Min.X+2, rect.Max.Y), border, image.Point{}, draw.Src)
+					draw.Draw(menuImg, image.Rect(rect.Max.X-2, rect.Min.Y, rect.Max.X, rect.Max.Y), border, image.Point{}, draw.Src)
+					for y := rect.Min.Y + 14; y < rect.Max.Y-10; y += 26 {
+						draw.Draw(menuImg, image.Rect(rect.Min.X+12, y, rect.Max.X-12, y+8), image.Black, image.Point{}, draw.Src)
+					}
+				case tc.subtleShade:
+					draw.Draw(menuImg, rect, image.NewUniform(color.RGBA{242, 242, 242, 255}), image.Point{}, draw.Src)
+				default:
+					draw.Draw(menuImg, rect, image.NewUniform(color.RGBA{45, 48, 56, 255}), image.Point{}, draw.Src)
+				}
+				t0 := time.Now()
+				saw := encodeTestShot(t, mon, base, t0)
+				withMenu := encodeTestShot(t, mon, menuImg, t0.Add(time.Millisecond))
+
+				r, _, _, _ := newPointFirstRig(t)
+				r.latest.Store(saw)
+				w := &hypr.Window{Address: "win-1", Class: "chromium", Title: tc.title, Size: [2]int{1280, 720}}
+				r.s.FocusedWindow = func() (*hypr.Window, error) { cp := *w; return &cp, nil }
+				r.s.CapturePoint = func(context.Context, hypr.Monitor) (*screen.Shot, error) {
+					if len(r.keys.log) > 0 {
+						return cloneShotWithTime(withMenu, time.Now()), nil
+					}
+					return cloneShotWithTime(saw, time.Now()), nil
+				}
+				d := newDesktopRequest(t.Context())
+				defer d.cancel()
+				run := &streamRun{StreamSession: &r.s, request: d}
+				b := new(streamBatch)
+				if j1 := runBatchLine(t, run, d, b, "click 150 150", tc.instr, saw); j1.timing.Err != nil {
+					t.Fatal(j1.timing.Err)
+				}
+				j2 := runBatchLine(t, run, d, b, "click 500 500", tc.instr, saw)
+				if !errors.Is(j2.timing.Err, errTargetChanged) || len(r.keys.log) != 1 {
+					t.Fatalf("%s allowed blind click: err=%v clicks=%v", tc.name, j2.timing.Err, r.keys.log)
+				}
+			})
 		}
 	})
 

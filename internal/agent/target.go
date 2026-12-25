@@ -582,6 +582,7 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		}
 		j.batch.ref = before
 		j.batch.ownNonDraw = false
+		j.batch.canvasErased = false
 	}
 	j.action = a
 	return "click dispatched", nil
@@ -633,6 +634,9 @@ func (b *streamBatch) recordOwnStep(a Action, ref *screen.Shot) {
 		alt, ctrl := has("alt", "alt_r"), has("ctrl", "ctrl_r")
 		if has("pageup", "pagedown", "f5") || alt && has("left", "right") || ctrl && has("r", "w") {
 			b.ownBlocked = true
+		}
+		if has("delete", "backspace") {
+			b.canvasErased = true
 		}
 	case "scroll", "open_url", "browser_navigate", "browser_new_window", "launch",
 		"omarchy", "shell", "browser_click", "browser_type", "monitor":
@@ -701,20 +705,25 @@ func (r *streamRun) allowBatchChange(b *streamBatch, spot *grounding.Spot, ref, 
 	for _, rc := range b.dragged {
 		exclude = append(exclude, globalToImageRect(before, rc, 8))
 	}
-	changedTiles, tileFrac, ok := spot.WindowChange(ref, before, area, exclude...)
+	diff, ok := spot.WindowChange(ref, before, area, exclude...)
 	if !ok {
 		return false
 	}
 	if !b.ownNonDraw {
 		if b.drawnClear {
-			return changedTiles <= 28 && tileFrac <= 0.08
+			return diff.ChangedTiles <= 28 && diff.TileFrac <= 0.08 &&
+				diff.TargetHeight <= 64 && diff.TargetWidth <= 640
 		}
-		return changedTiles <= 4 && tileFrac <= 0.02
+		return diff.ChangedTiles <= 4 && diff.TileFrac <= 0.02 && diff.TargetHeight <= 64
 	}
-	if showsCanvas(w) {
-		return tileFrac <= 0.65
+	if showsCanvas(w) && b.canvasErased {
+		return diff.TileFrac <= 0.65
 	}
-	return changedTiles <= 28 && tileFrac <= 0.08
+	// Outside draw/drag bounds (and canvas erase), only a single control's own
+	// change (<= 64 logical px tall, e.g. focus ring, hover, or typed text in
+	// a field) is accepted; taller regions mean a popup, menu, or reflow.
+	return diff.ChangedTiles <= 48 && diff.TileFrac <= 0.08 &&
+		diff.TargetHeight <= 64 && diff.TargetWidth <= 640
 }
 
 func (r *streamRun) clickOnce(j *streamJob) (string, error) {

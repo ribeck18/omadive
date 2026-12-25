@@ -129,27 +129,43 @@ func TestSpotWindowChange(t *testing.T) {
 	local := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
 		draw.Draw(img, image.Rect(200, 200, 240, 240), image.Black, image.Point{}, draw.Src)
 	})
+	// 400x40 logical px = 200x20 img px centered on (640, 360).
+	field := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
+		draw.Draw(img, image.Rect(540, 350, 740, 370), image.Black, image.Point{}, draw.Src)
+	})
+	// 128x224 logical px = 64x112 img px centered on (640, 360).
+	menu := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
+		draw.Draw(img, image.Rect(608, 304, 672, 416), image.Black, image.Point{}, draw.Src)
+	})
 	broad := makeSceneShot(t, 1280, 720, func(img *image.RGBA) {
 		draw.Draw(img, image.Rect(100, 100, 1180, 620), image.Black, image.Point{}, draw.Src)
 	})
 	area := image.Rect(0, 0, 1280, 720)
 	s := NewSpot(500, 500)
 
-	tiles, frac, ok := s.WindowChange(base, base, area)
-	if !ok || tiles != 0 || frac != 0 {
-		t.Fatalf("identical: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	diff, ok := s.WindowChange(base, base, area)
+	if !ok || diff.ChangedTiles != 0 || diff.TileFrac != 0 || diff.TargetHeight != 0 {
+		t.Fatalf("identical: %+v ok=%t", diff, ok)
 	}
-	tiles, frac, ok = s.WindowChange(base, local, area)
-	if !ok || tiles == 0 || tiles > 16 || frac > 0.02 {
-		t.Fatalf("local: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	diff, ok = s.WindowChange(base, local, area)
+	if !ok || diff.ChangedTiles == 0 || diff.ChangedTiles > 16 || diff.TileFrac > 0.02 || diff.TargetHeight != 0 {
+		t.Fatalf("local elsewhere: %+v ok=%t", diff, ok)
 	}
 	// Excluding the local change (with 8px JPEG block margin) drops tiles to 0.
-	tiles, frac, ok = s.WindowChange(base, local, area, image.Rect(192, 192, 248, 248))
-	if !ok || tiles != 0 || frac != 0 {
-		t.Fatalf("excluded local: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	diff, ok = s.WindowChange(base, local, area, image.Rect(192, 192, 248, 248))
+	if !ok || diff.ChangedTiles != 0 || diff.TileFrac != 0 {
+		t.Fatalf("excluded local: %+v ok=%t", diff, ok)
 	}
-	tiles, frac, ok = s.WindowChange(base, broad, area)
-	if !ok || tiles < 500 || frac < 0.5 {
-		t.Fatalf("broad: tiles=%d frac=%v ok=%t", tiles, frac, ok)
+	diff, ok = s.WindowChange(base, field, area)
+	if !ok || diff.TargetHeight > 56 || diff.TargetWidth < 380 {
+		t.Fatalf("400x40 field: %+v ok=%t", diff, ok)
+	}
+	diff, ok = s.WindowChange(base, menu, area)
+	if !ok || diff.TargetHeight < 200 {
+		t.Fatalf("128x224 menu: %+v ok=%t", diff, ok)
+	}
+	diff, ok = s.WindowChange(base, broad, area)
+	if !ok || diff.ChangedTiles < 500 || diff.TileFrac < 0.5 || diff.TargetHeight < 900 {
+		t.Fatalf("broad: %+v ok=%t", diff, ok)
 	}
 }

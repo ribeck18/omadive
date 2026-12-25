@@ -164,15 +164,16 @@ type streamBatch struct {
 	unseen bool // focus moved somewhere the model has not seen in this response
 
 	// Click reference state advanced across this reply's own steps.
-	ref        *screen.Shot      // latest confirmed frame in this reply
-	window     *hypr.Window      // focused window when this reply started acting
-	windowSet  bool              // whether window was recorded
-	ownVisual  bool              // an earlier in-window visual step ran since ref
-	ownNonDraw bool              // a non-draw visual step ran since ref
-	ownBlocked bool              // an earlier step may have scrolled/navigated/changed layout globally
-	drawn      []image.Rectangle // logical-coord bounds of draw annotations placed in this reply
-	drawnClear bool              // draw clear ran in this reply
-	dragged    []image.Rectangle // logical-coord bounds of drags in this reply
+	ref          *screen.Shot      // latest confirmed frame in this reply
+	window       *hypr.Window      // focused window when this reply started acting
+	windowSet    bool              // whether window was recorded
+	ownVisual    bool              // an earlier in-window visual step ran since ref
+	ownNonDraw   bool              // a non-draw visual step ran since ref
+	ownBlocked   bool              // an earlier step may have scrolled/navigated/changed layout globally
+	canvasErased bool              // an erase key (Delete/BackSpace) ran since ref
+	drawn        []image.Rectangle // logical-coord bounds of draw annotations placed in this reply
+	drawnClear   bool              // draw clear ran in this reply
+	dragged      []image.Rectangle // logical-coord bounds of drags in this reply
 
 	keysFailed bool // a repeated key was cut short, and the steps after it never ran
 
