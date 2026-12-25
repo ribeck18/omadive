@@ -25,6 +25,7 @@ const (
 	fastTransientMaxRetries = 2
 
 	fastUnreadable = "I couldn't read the model's response. Try asking again."
+	fastTimedOut   = "The model took too long to reply. Try asking again."
 )
 
 var (
@@ -1609,7 +1610,8 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		}
 	}
 	exposed := len(out.begun) != 0
-	if !superseded && !malformed && !exposed && !others && s.client.openRouter &&
+	keepaliveExhausted := errors.Is(err, errKeepaliveExhausted)
+	if !superseded && !malformed && !keepaliveExhausted && !exposed && !others && s.client.openRouter &&
 		r.transientRetries < fastTransientMaxRetries && r.failures <= fastMaxFailures {
 		r.transientRetries++
 		wait := fastTransientBackoff << (r.transientRetries - 1)
@@ -1623,7 +1625,11 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 	}
 	if !superseded && (!retry || exposed || r.failures > fastMaxFailures) {
 		if malformed {
-			s.endUnreadable(t, c.revision)
+			s.endTurnWithReply(t, c.revision, fastUnreadable)
+			return
+		}
+		if keepaliveExhausted {
+			s.endTurnWithReply(t, c.revision, fastTimedOut)
 			return
 		}
 		fail(err)
@@ -1637,9 +1643,9 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 	s.maybeScheduleFastLook(t, r, false)
 }
 
-// Under s.mu. Ends a request whose model output stayed unreadable after its
-// retry budget without posting EventError, so the session and microphone stay up.
-func (s *openAISession) endUnreadable(t *desktopTurn, revision uint64) {
+// Under s.mu. Ends a request locally with a short user-facing reply without
+// posting EventError, so the session and microphone stay up.
+func (s *openAISession) endTurnWithReply(t *desktopTurn, revision uint64, text string) {
 	t.closeFastRound(errRoundFailed)
 	t.clearLink()
 	t.worked = time.Now()
@@ -1651,8 +1657,8 @@ func (s *openAISession) endUnreadable(t *desktopTurn, revision uint64) {
 	t.provisional = false
 	t.due = false
 	t.finished = true
-	t.history = remember(t.history, []any{map[string]string{"role": "assistant", "content": formatFastReply(fastUnreadable)}})
-	s.post(t, Event{Kind: EventReply, Text: fastUnreadable})
+	t.history = remember(t.history, []any{map[string]string{"role": "assistant", "content": formatFastReply(text)}})
+	s.post(t, Event{Kind: EventReply, Text: text})
 	s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 }
 

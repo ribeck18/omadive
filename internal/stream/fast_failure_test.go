@@ -845,8 +845,8 @@ func TestOpenRouterKeepaliveComments(t *testing.T) {
 					}
 				}
 			})
-			if err == nil || !strings.Contains(err.Error(), "stopped sending") {
-				t.Fatalf("got err=%v after %s, want stopped sending", err, elapsed)
+			if !errors.Is(err, errKeepaliveExhausted) {
+				t.Fatalf("got err=%v after %s, want errKeepaliveExhausted", err, elapsed)
 			}
 			if elapsed < openRouterKeepaliveMax || elapsed > openRouterKeepaliveMax+time.Second {
 				t.Fatalf("elapsed=%s, want ~%s", elapsed, openRouterKeepaliveMax)
@@ -859,7 +859,7 @@ func TestOpenRouterKeepaliveComments(t *testing.T) {
 			_, err, elapsed := streamWith(t, func(ctx context.Context, _ *io.PipeWriter) {
 				<-ctx.Done()
 			})
-			if err == nil || !strings.Contains(err.Error(), "stopped sending") {
+			if err == nil || !strings.Contains(err.Error(), "stopped sending") || errors.Is(err, errKeepaliveExhausted) {
 				t.Fatalf("got err=%v after %s, want stopped sending", err, elapsed)
 			}
 			if elapsed < responseIdle || elapsed > responseIdle+time.Second {
@@ -879,7 +879,7 @@ func TestOpenRouterKeepaliveComments(t *testing.T) {
 				_, _ = io.WriteString(w, ": OPENROUTER PROCESSING\n\n")
 				<-ctx.Done()
 			})
-			if err == nil || !strings.Contains(err.Error(), "stopped sending") {
+			if err == nil || !strings.Contains(err.Error(), "stopped sending") || errors.Is(err, errKeepaliveExhausted) {
 				t.Fatalf("got err=%v after %s, want stopped sending", err, elapsed)
 			}
 			want := 10*time.Second + responseIdle
@@ -960,5 +960,69 @@ func TestFailedNudgeLookIsNotSwallowedAsStale(t *testing.T) {
 				t.Fatalf("got %+v posts=%d, want done after 4 posts", doneEv, posts.Load())
 			}
 		})
+	})
+}
+
+func TestOpenRouterKeepaliveExhaustedDoesNotRetryAndKeepsSessionUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var posts atomic.Int32
+		s := openRouterVirtualSession(t, func(req *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, req.Body)
+			if posts.Add(1) == 1 {
+				pr, pw := io.Pipe()
+				go func() {
+					defer pw.Close()
+					for {
+						select {
+						case <-req.Context().Done():
+							return
+						case <-time.After(5 * time.Second):
+						}
+						if _, err := io.WriteString(pw, ": OPENROUTER PROCESSING\n\n"); err != nil {
+							return
+						}
+					}
+				}()
+				go func() {
+					<-req.Context().Done()
+					_ = pw.CloseWithError(req.Context().Err())
+				}()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       pr,
+					Request:    req,
+				}, nil
+			}
+			return sseDoneResponse(req, "r2", "done\n"), nil
+		})
+
+		_ = s.SendFrame(s.ctx, []byte("f1"))
+		_ = s.SendText(s.ctx, "slow reasoning task")
+		time.Sleep(openRouterKeepaliveMax + 5*time.Second)
+		synctest.Wait()
+
+		if got := posts.Load(); got != 1 {
+			t.Fatalf("exhausted keepalive was retried: posts=%d, want 1", got)
+		}
+		rep := fastWaitEvent(t, s, EventReply)
+		if strings.TrimSpace(rep.Text) == "" {
+			t.Fatalf("expected user-facing timeout message, got %+v", rep)
+		}
+		end := fastWaitEvent(t, s, EventTurnEnd)
+		if !end.Final {
+			t.Fatalf("expected Final EventTurnEnd, got %+v", end)
+		}
+		if s.ctx.Err() != nil {
+			t.Fatalf("session closed after keepalive exhaustion: %v", s.ctx.Err())
+		}
+
+		// Session remains usable for the next request.
+		_ = s.SendText(s.ctx, "next task")
+		synctest.Wait()
+		ev := fastWaitEvent(t, s, EventToolCall)
+		if ev.Name != "done" || posts.Load() != 2 {
+			t.Fatalf("next request got %+v posts=%d, want done/2", ev, posts.Load())
+		}
 	})
 }

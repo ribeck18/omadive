@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -93,6 +94,7 @@ var responseIdle = 20 * time.Second
 var openRouterKeepaliveMax = 60 * time.Second
 
 var errResponseIdle = errors.New("OpenAI Responses stopped sending")
+var errKeepaliveExhausted = errors.New("OpenRouter kept processing without replying")
 
 // Limited by responseIdle instead of a total timeout.
 var streamHTTP = &http.Client{CheckRedirect: responsesHTTP.CheckRedirect}
@@ -337,14 +339,26 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	idle := time.AfterFunc(responseIdle, func() { cancel(errResponseIdle) })
+	var hitKeepaliveCap atomic.Bool
+	idle := time.AfterFunc(responseIdle, func() {
+		if hitKeepaliveCap.Load() {
+			cancel(errKeepaliveExhausted)
+			return
+		}
+		cancel(errResponseIdle)
+	})
 	defer idle.Stop()
 	defer func() {
-		if err != nil && errors.Is(context.Cause(ctx), errResponseIdle) {
-			if c.openRouter {
-				err = errors.New("OpenRouter Responses stopped sending")
-			} else {
-				err = errResponseIdle
+		if err != nil {
+			switch {
+			case errors.Is(context.Cause(ctx), errKeepaliveExhausted):
+				err = errKeepaliveExhausted
+			case errors.Is(context.Cause(ctx), errResponseIdle):
+				if c.openRouter {
+					err = errors.New("OpenRouter Responses stopped sending")
+				} else {
+					err = errResponseIdle
+				}
 			}
 		}
 		if err != nil {
@@ -391,8 +405,15 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 				// reasoning or queued upstream. Extend the idle wait up to
 				// openRouterKeepaliveMax before the first data event, while
 				// keeping a silent socket capped at responseIdle.
-				if rem := time.Until(keepaliveDeadline); rem > 0 {
-					idle.Reset(min(responseIdle, rem))
+				if rem := time.Until(keepaliveDeadline); rem <= 0 {
+					hitKeepaliveCap.Store(true)
+					cancel(errKeepaliveExhausted)
+				} else if rem < responseIdle {
+					hitKeepaliveCap.Store(true)
+					idle.Reset(rem)
+				} else {
+					hitKeepaliveCap.Store(false)
+					idle.Reset(responseIdle)
 				}
 			}
 			continue
@@ -405,6 +426,7 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 			continue
 		}
 		gotData = true
+		hitKeepaliveCap.Store(false)
 		idle.Reset(responseIdle)
 		var e responseEvent
 		err := json.Unmarshal(data, &e)
