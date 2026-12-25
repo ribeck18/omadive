@@ -88,6 +88,10 @@ var responsesHTTP = &http.Client{
 // silence means that the connection is dead.
 var responseIdle = 20 * time.Second
 
+// Maximum total wait SSE keepalive comments may grant OpenRouter before the
+// first data event arrives. A silent socket still fails at responseIdle.
+var openRouterKeepaliveMax = 60 * time.Second
+
 var errResponseIdle = errors.New("OpenAI Responses stopped sending")
 
 // Limited by responseIdle instead of a total timeout.
@@ -376,10 +380,20 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	lines.Buffer(nil, 8<<20)
 	var data []byte
 	var responseID string
+	var gotData bool
+	keepaliveDeadline := time.Now().Add(openRouterKeepaliveMax)
 	for lines.Scan() {
 		if line := lines.Bytes(); len(line) != 0 {
 			if field, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 				data = append(append(data, field...), '\n')
+			} else if c.openRouter && !gotData && bytes.HasPrefix(line, []byte(":")) {
+				// OpenRouter sends ": OPENROUTER PROCESSING" comments while
+				// reasoning or queued upstream. Extend the idle wait up to
+				// openRouterKeepaliveMax before the first data event, while
+				// keeping a silent socket capped at responseIdle.
+				if rem := time.Until(keepaliveDeadline); rem > 0 {
+					idle.Reset(min(responseIdle, rem))
+				}
 			}
 			continue
 		}
@@ -390,6 +404,7 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 			data = data[:0]
 			continue
 		}
+		gotData = true
 		idle.Reset(responseIdle)
 		var e responseEvent
 		err := json.Unmarshal(data, &e)

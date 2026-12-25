@@ -762,3 +762,112 @@ func TestOpenRouterLoneTransientRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenRouterKeepaliveComments(t *testing.T) {
+	streamWith := func(t *testing.T, write func(ctx context.Context, w *io.PipeWriter)) (responseOutput, error, time.Duration) {
+		t.Helper()
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, req.Body)
+			pr, pw := io.Pipe()
+			go func() {
+				defer pw.Close()
+				write(req.Context(), pw)
+			}()
+			go func() {
+				<-req.Context().Done()
+				_ = pw.CloseWithError(req.Context().Err())
+			}()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       pr,
+				Request:    req,
+			}, nil
+		})}
+		c := OpenRouter{BaseURL: "http://openrouter.invalid/api/v1", HTTPClient: client}.
+			responsesClient(SessionConfig{APIKey: "test-key", Model: "test/model"}, client, nil)
+		start := time.Now()
+		out, err := c.stream(t.Context(), c.request("", "low", nil), nil)
+		return out, err, time.Since(start)
+	}
+
+	t.Run("keepalives extend wait for slow reasoning reply", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			out, err, elapsed := streamWith(t, func(ctx context.Context, w *io.PipeWriter) {
+				for range 7 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(5 * time.Second):
+					}
+					_, _ = io.WriteString(w, ": OPENROUTER PROCESSING\n\n")
+				}
+				_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done\n"}]}]}}`+"\n\n")
+			})
+			if err != nil {
+				t.Fatalf("unexpected error after %s: %v", elapsed, err)
+			}
+			if elapsed < 35*time.Second || strings.TrimSpace(out.text) != "done" {
+				t.Fatalf("elapsed=%s out=%+v", elapsed, out)
+			}
+		})
+	})
+
+	t.Run("keepalives are bounded at max wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, err, elapsed := streamWith(t, func(ctx context.Context, w *io.PipeWriter) {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(5 * time.Second):
+					}
+					if _, werr := io.WriteString(w, ": OPENROUTER PROCESSING\n\n"); werr != nil {
+						return
+					}
+				}
+			})
+			if err == nil || !strings.Contains(err.Error(), "stopped sending") {
+				t.Fatalf("got err=%v after %s, want stopped sending", err, elapsed)
+			}
+			if elapsed < openRouterKeepaliveMax || elapsed > openRouterKeepaliveMax+time.Second {
+				t.Fatalf("elapsed=%s, want ~%s", elapsed, openRouterKeepaliveMax)
+			}
+		})
+	})
+
+	t.Run("silent connection still fails at 20s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, err, elapsed := streamWith(t, func(ctx context.Context, _ *io.PipeWriter) {
+				<-ctx.Done()
+			})
+			if err == nil || !strings.Contains(err.Error(), "stopped sending") {
+				t.Fatalf("got err=%v after %s, want stopped sending", err, elapsed)
+			}
+			if elapsed < responseIdle || elapsed > responseIdle+time.Second {
+				t.Fatalf("elapsed=%s, want ~%s", elapsed, responseIdle)
+			}
+		})
+	})
+
+	t.Run("silence after keepalive fails after 20s silent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, err, elapsed := streamWith(t, func(ctx context.Context, w *io.PipeWriter) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(10 * time.Second):
+				}
+				_, _ = io.WriteString(w, ": OPENROUTER PROCESSING\n\n")
+				<-ctx.Done()
+			})
+			if err == nil || !strings.Contains(err.Error(), "stopped sending") {
+				t.Fatalf("got err=%v after %s, want stopped sending", err, elapsed)
+			}
+			want := 10*time.Second + responseIdle
+			if elapsed < want || elapsed > want+time.Second {
+				t.Fatalf("elapsed=%s, want ~%s", elapsed, want)
+			}
+		})
+	})
+}
