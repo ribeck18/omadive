@@ -220,4 +220,5 @@ The [click benchmark](cmd/clickbench/README.md) and the [Wayland test](tools/way
 - [Architecture](docs/ARCHITECTURE.md) · [Acting during speech](docs/INTERLEAVING.md) · [Control protocol](docs/PROTOCOL.md) · [Bar plugin](plugin/omadive/README.md)
 - Earlier measurements: [streaming](docs/STREAMING-REPORT.md) · [OpenAI](docs/OPENAI-VERIFICATION.md)
 - Inspired by [Benson](https://github.com/kenveroworks/benson) for macOS.
+- Built by [Riley Beck](https://rileybeck.com).
 - Licensed under the [Apache License 2.0](LICENSE).
