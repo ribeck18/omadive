@@ -29,10 +29,11 @@ const (
 
 var (
 	// Tunable in tests.
-	fastLookInterval     = 300 * time.Millisecond
-	fastRecoveryDelay    = 500 * time.Millisecond
-	fastTransientBackoff = 300 * time.Millisecond
-	fastRetryAfterCap    = 5 * time.Second
+	fastLookInterval        = 300 * time.Millisecond
+	fastRecoveryDelay       = 500 * time.Millisecond
+	fastSubtleRecoveryDelay = 200 * time.Millisecond
+	fastTransientBackoff    = 300 * time.Millisecond
+	fastRetryAfterCap       = 5 * time.Second
 
 	errSiblingWon  = errors.New("another look won")
 	errRoundFailed = errors.New("another look failed for good")
@@ -235,6 +236,21 @@ func (b *fastBatch) expectsVisualChange() bool {
 	return !isNonVisualCommand(last.call) && !isNoPixelChangeResult(last.call, last.result)
 }
 
+// subtleVisual reports whether the batch's last action can visibly change the
+// screen (such as navigating a list or menu with arrow keys) yet also
+// legitimately leave >3 thumbnail cells unchanged (moving a text caret).
+func (b *fastBatch) subtleVisual() bool {
+	if b.failed || b.noEffect || len(b.records) == 0 {
+		return false
+	}
+	last := b.records[len(b.records)-1]
+	if last.call.Name != "key" {
+		return false
+	}
+	var p struct{ Combo string }
+	return json.Unmarshal(last.call.Args, &p) == nil && isCaretKeyCombo(p.Combo)
+}
+
 func isNoPixelChangeResult(e Event, result string) bool {
 	if e.Name == "monitor" && strings.HasPrefix(result, "already focused on monitor ") {
 		return true
@@ -249,7 +265,7 @@ func isNonVisualCommand(e Event) bool {
 	case "key":
 		var p struct{ Combo string }
 		if json.Unmarshal(e.Args, &p) == nil {
-			return isSubtleKeyCombo(p.Combo)
+			return isCopyKeyCombo(p.Combo)
 		}
 	case "browser":
 		var p struct{ Op string }
@@ -278,16 +294,11 @@ func isReadOnlyOmarchy(cmd string) bool {
 	return false
 }
 
-// isSubtleKeyCombo reports whether a key combo legitimately changes few or no
-// pixels (copy shortcuts and caret moves) and should not wait for a large
-// pixel diff or incur a failure strike on a still screen.
-func isSubtleKeyCombo(combo string) bool {
-	var ctrl, shift, alt, super bool
-	var key string
+func parseKeyCombo(combo string) (ctrl, shift, alt, super bool, key string, ok bool) {
 	for _, raw := range strings.Split(combo, "+") {
 		part := strings.ToLower(strings.TrimSpace(raw))
 		if part == "" {
-			return false
+			return false, false, false, false, "", false
 		}
 		switch part {
 		case "ctrl", "control", "ctrl_l", "ctrl_r", "control_l", "control_r":
@@ -300,12 +311,19 @@ func isSubtleKeyCombo(combo string) bool {
 			super = true
 		default:
 			if key != "" {
-				return false
+				return false, false, false, false, "", false
 			}
 			key = part
 		}
 	}
-	if alt {
+	return ctrl, shift, alt, super, key, key != ""
+}
+
+// isCopyKeyCombo reports whether a key combo is a clipboard copy shortcut that
+// legitimately changes no pixels.
+func isCopyKeyCombo(combo string) bool {
+	ctrl, shift, alt, super, key, ok := parseKeyCombo(combo)
+	if !ok || alt {
 		return false
 	}
 	switch key {
@@ -313,8 +331,20 @@ func isSubtleKeyCombo(combo string) bool {
 		return (ctrl && !super) || (super && !ctrl && !shift)
 	case "insert", "ins":
 		return ctrl && !super && !shift
+	}
+	return false
+}
+
+// isCaretKeyCombo reports whether a key combo moves a caret or list selection
+// (arrows, Home, End with optional Ctrl/Shift, no Alt/Super).
+func isCaretKeyCombo(combo string) bool {
+	_, _, alt, super, key, ok := parseKeyCombo(combo)
+	if !ok || alt || super {
+		return false
+	}
+	switch key {
 	case "left", "right", "up", "down", "home", "end":
-		return !super
+		return true
 	}
 	return false
 }
@@ -794,7 +824,7 @@ func (s *openAISession) setPausedLocked(paused bool) {
 		if t.settled != "" && (SameWords(t.settled, t.instruction) || SameSpeech(t.settled, t.instruction)) {
 			return
 		}
-		_ = s.startFastRound(t, 0, t.instruction, t.focus, t.window, s.frame, true)
+		_ = s.startFastRound(t, 0, t.instruction, t.focus, t.window, s.frame, waitNone)
 		return
 	}
 	if t.committed && t.handedOff {
@@ -880,7 +910,7 @@ func (s *openAISession) startFastTask(t *desktopTurn, revision uint64, words, fo
 	if s.tryLocalCommand(t, revision, words, frame) {
 		return nil
 	}
-	return s.startFastRound(t, revision, words, focus, window, frame, true)
+	return s.startFastRound(t, revision, words, focus, window, frame, waitNone)
 }
 
 func localCommandKey(e Event) string {
@@ -957,10 +987,17 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 	return true
 }
 
-// Under s.mu. Starts a new fastRound. When immediate is true, launches the
-// first look right away; when false (waiting for visual change after an action),
-// arms the single low-effort recovery timer instead.
-func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, focus, window string, frame picture, immediate bool) error {
+type visualWait uint8
+
+const (
+	waitNone   visualWait = iota // launch the first look immediately
+	waitVisual                   // wait fastRecoveryDelay for a screen change, recording a strike if none
+	waitSubtle                   // wait fastSubtleRecoveryDelay for a screen change, no strike if none
+)
+
+// Under s.mu. Starts a new fastRound. When wait is waitNone, launches the first
+// look right away; otherwise arms the single post-action recovery timer.
+func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, focus, window string, frame picture, wait visualWait) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -987,7 +1024,7 @@ func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, f
 	t.revision = revision
 	t.finished = false
 	t.due = false
-	if immediate {
+	if wait == waitNone {
 		s.launchFastLook(t, r, frame)
 		return nil
 	}
@@ -995,7 +1032,7 @@ func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, f
 	// unchanged frames never trigger a redundant pre-press continuation.
 	r.lastLookFrame, r.lastLookFrom = frame.jpeg, frame.source
 	r.lastLookWords = words
-	s.armRecoveryTimer(t, r)
+	s.armRecoveryTimer(t, r, wait == waitSubtle)
 	return nil
 }
 
@@ -1070,15 +1107,20 @@ func (s *openAISession) armLookTimer(t *desktopTurn, r *fastRound, wait time.Dur
 	})
 }
 
-// Under s.mu. Arms at most one timed recovery look if the previous
-// visual action produces no screen change within fastRecoveryDelay.
-func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
+// Under s.mu. Arms at most one timed recovery look if the previous visual
+// action produces no screen change. Subtle actions (caret/arrow keys) use a
+// shorter wait and do not record a failure strike when the screen stays still.
+func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound, subtle bool) {
 	if r.recoveryDone || r.recoveryTimer != nil {
 		return
 	}
 	r.recoveryGen++
 	gen := r.recoveryGen
-	r.recoveryTimer = time.AfterFunc(fastRecoveryDelay, func() {
+	delay := fastRecoveryDelay
+	if subtle {
+		delay = fastSubtleRecoveryDelay
+	}
+	r.recoveryTimer = time.AfterFunc(delay, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.ctx.Err() != nil || s.paused || s.turn != t || t.round != r || r.closed || r.recoveryGen != gen || r.winner != nil || r.looked || r.recoveryDone {
@@ -1086,10 +1128,12 @@ func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 		}
 		r.recoveryTimer = nil
 		r.recoveryDone = true
-		t.effort = t.recovery.unmoved()
-		if t.recovery.spent(r.asked) {
-			s.giveUp(t, r.revision)
-			return
+		if !subtle {
+			t.effort = t.recovery.unmoved()
+			if t.recovery.spent(r.asked) {
+				s.giveUp(t, r.revision)
+				return
+			}
 		}
 		s.launchFastLook(t, r, s.roundFrame(t, r))
 	})
@@ -1853,19 +1897,20 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	}
 
 	// Decide whether to look immediately or wait for a post-action screen change.
-	immediate := batch.failed || batch.noEffect || wordsChanged || t.due || !batch.expectsVisualChange()
-	if !immediate {
-		// If no frame exists at all, or a distinct post-action frame already
-		// arrived while the action ran, continue immediately.
-		if len(batch.before.jpeg) == 0 || postActionChanged(batch.before, s.frame) {
-			immediate = true
+	wait := waitNone
+	if !batch.failed && !batch.noEffect && !wordsChanged && !t.due && batch.expectsVisualChange() &&
+		len(batch.before.jpeg) > 0 && !postActionChanged(batch.before, s.frame) {
+		if batch.subtleVisual() {
+			wait = waitSubtle
+		} else {
+			wait = waitVisual
 		}
 	}
 	frame := s.frame
-	if !immediate {
+	if wait != waitNone {
 		frame = batch.before
 	}
-	_ = s.startFastRound(t, 0, t.instruction, "", "", frame, immediate)
+	_ = s.startFastRound(t, 0, t.instruction, "", "", frame, wait)
 }
 
 // Under s.mu. Commits an already-acknowledged batch (len(t.pending) == 0)
