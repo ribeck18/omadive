@@ -209,7 +209,10 @@ func (s *openAISession) Close() error {
 	return nil
 }
 
-var asrReconnectBackoff = 250 * time.Millisecond
+var (
+	asrReconnectBackoff = 250 * time.Millisecond
+	asrReconnectGrace   = 5 * time.Second
+)
 
 const asrReconnectMaxBackoff = 5 * time.Second
 
@@ -262,7 +265,7 @@ func (s *openAISession) runASR() {
 		asr := s.asr
 		s.audioMu.Unlock()
 		if asr == nil {
-			if s.dialASR == nil || !s.reconnectASR(provider) {
+			if s.dialASR == nil || !s.reconnectASR(provider, errors.New("speech connection closed")) {
 				return
 			}
 			continue
@@ -294,7 +297,7 @@ func (s *openAISession) runASR() {
 			return
 		}
 		s.resetDroppedASR()
-		if !s.reconnectASR(provider) {
+		if !s.reconnectASR(provider, err) {
 			return
 		}
 	}
@@ -367,10 +370,38 @@ func (s *openAISession) resetDroppedASR() {
 	s.mu.Unlock()
 }
 
-func (s *openAISession) reconnectASR(provider string) bool {
+func (s *openAISession) hasRunningRequest() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.turn
+	if t == nil || t.ctx.Err() != nil || t.finished {
+		return false
+	}
+	if len(t.pending) > 0 || t.fastBatch != nil || s.paused || t.due || t.provisional {
+		return true
+	}
+	if r := t.round; r != nil && !r.closed {
+		return r.winner != nil || len(r.candidates) > 0 || r.timer != nil || r.recoveryTimer != nil
+	}
+	return t.finalized && t.inflight != nil
+}
+
+func (s *openAISession) reconnectASR(provider string, lastErr error) bool {
 	wait := asrReconnectBackoff
+	maxWait := min(asrReconnectMaxBackoff, max(asrReconnectBackoff, asrReconnectGrace))
+	deadline := time.Now().Add(asrReconnectGrace)
 	for s.ctx.Err() == nil {
-		timer := time.NewTimer(wait)
+		if !s.hasRunningRequest() && !time.Now().Before(deadline) {
+			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(lastErr, s.client.key)})
+			return false
+		}
+		sleep := wait
+		if !s.hasRunningRequest() {
+			if rem := time.Until(deadline); rem < sleep {
+				sleep = max(rem, 0)
+			}
+		}
+		timer := time.NewTimer(sleep)
 		select {
 		case <-timer.C:
 		case <-s.ctx.Done():
@@ -395,11 +426,16 @@ func (s *openAISession) reconnectASR(provider string) bool {
 		if s.ctx.Err() != nil {
 			return false
 		}
+		lastErr = err
 		if _, rejected := ProviderRejection(provider, err); rejected {
 			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(err, s.client.key)})
 			return false
 		}
-		wait = min(wait*2, asrReconnectMaxBackoff)
+		if !s.hasRunningRequest() && !time.Now().Before(deadline) {
+			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(lastErr, s.client.key)})
+			return false
+		}
+		wait = min(wait*2, maxWait)
 	}
 	return false
 }

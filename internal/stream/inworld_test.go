@@ -1940,3 +1940,145 @@ func TestDroppedSpeechSocketCutOffRules(t *testing.T) {
 		}
 	})
 }
+
+func TestASRReconnectGraceAndActiveTaskSurvival(t *testing.T) {
+	shorten(t, &asrReconnectBackoff, 10*time.Millisecond)
+	shorten(t, &asrReconnectGrace, 50*time.Millisecond)
+
+	t.Run("idle session ends with EventError after reconnect grace", func(t *testing.T) {
+		conns := make(chan *websocket.Conn, 2)
+		var dialDown atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if dialDown.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			var cfg inworldConfigMsg
+			if err := wsjson.Read(r.Context(), conn, &cfg); err != nil {
+				return
+			}
+			conns <- conn
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sess, err := (OpenRouter{BaseURL: srv.URL + "/api/v1", HTTPClient: srv.Client()}).Connect(ctx, SessionConfig{
+			APIKey: "test-key", Model: "test/model", LiveTranscription: true, STTProvider: "inworld", ParseCommand: testFastParser,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		s := sess.(*openAISession)
+		conn1 := receive(t, conns)
+
+		dialDown.Store(true)
+		conn1.CloseNow()
+
+		select {
+		case ev := <-s.Events():
+			if ev.Kind != EventError || ev.Err == nil {
+				t.Fatalf("got %+v, want EventError after grace", ev)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("idle session stayed silently deaf instead of emitting EventError")
+		}
+	})
+
+	t.Run("running request keeps retrying past grace then ends once idle", func(t *testing.T) {
+		conns := make(chan *websocket.Conn, 2)
+		lookStarted := make(chan struct{}, 2)
+		releaseLook := make(chan struct{})
+		var dialDown atomic.Bool
+		var failedDials atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/responses") {
+				_, _ = io.Copy(io.Discard, r.Body)
+				lookStarted <- struct{}{}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-releaseLook:
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done\n"}]}]}}`+"\n\n")
+				return
+			}
+			if dialDown.Load() {
+				failedDials.Add(1)
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			var cfg inworldConfigMsg
+			if err := wsjson.Read(r.Context(), conn, &cfg); err != nil {
+				return
+			}
+			conns <- conn
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sess, err := (OpenRouter{BaseURL: srv.URL + "/api/v1", HTTPClient: srv.Client()}).Connect(ctx, SessionConfig{
+			APIKey: "test-key", Model: "test/model", LiveTranscription: true, STTProvider: "inworld", ParseCommand: testFastParser,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		s := sess.(*openAISession)
+		conn1 := receive(t, conns)
+		_ = s.SendFrame(ctx, []byte("f1"))
+		if err := s.SendTextTurn(ctx, "finish task"); err != nil {
+			t.Fatal(err)
+		}
+		fastWaitEvent(t, s, EventTextStart)
+		<-lookStarted
+
+		dialDown.Store(true)
+		conn1.CloseNow()
+
+		// Wait well past asrReconnectGrace while the request is still running.
+		time.Sleep(150 * time.Millisecond)
+		if s.ctx.Err() != nil {
+			t.Fatalf("session ended while request was still running: %v", s.ctx.Err())
+		}
+		if failedDials.Load() == 0 {
+			t.Fatal("expected reconnect attempts while running")
+		}
+
+		// Complete the running request.
+		close(releaseLook)
+		ev := fastWaitEvent(t, s, EventToolCall)
+		if ev.Name != "done" {
+			t.Fatalf("got %+v, want done", ev)
+		}
+		fastWaitEvent(t, s, EventTurnEnd)
+		if err := s.SendToolResult(ctx, ev.ID, ev.Name, "ok", true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Now idle with network still down: session must emit EventError instead of staying deaf.
+		select {
+		case ev := <-s.Events():
+			if ev.Kind != EventError || ev.Err == nil {
+				t.Fatalf("got %+v, want EventError once idle", ev)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("session stayed silently deaf after running request finished")
+		}
+	})
+}
