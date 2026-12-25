@@ -534,7 +534,7 @@ func TestFastLoopStillScreenAfterActionKeepsTimer(t *testing.T) {
 		if r := p.turn.round; r == nil || r.looked || r.recoveryTimer == nil {
 			t.Error("not waiting for the action to show")
 		}
-		p.turn.work.futile = true // the most that could call for an extra look
+		p.turn.recovery.outcome = outcomeFailed // the most that could call for an extra look
 		p.mu.Unlock()
 		for range 4 {
 			time.Sleep(fastRecoveryDelay / 5)
@@ -569,6 +569,7 @@ func TestFastLoopWaitAfterActionWithoutEffect(t *testing.T) {
 	for _, c := range []struct{ name, line, result, why string }{
 		{"scroll", "scroll down", "Scrolled, but nothing on screen moved.", "no effect"},
 		{"click", "click Save", "ERROR: Save not found", "failed"},
+		{"click", "click Save", "click dispatched", "unchanged screen"},
 	} {
 		why, result := c.why, c.result
 		t.Run(why, func(t *testing.T) {
@@ -580,12 +581,27 @@ func TestFastLoopWaitAfterActionWithoutEffect(t *testing.T) {
 			r.effort("low")
 			r.ran(c.name, result)
 			wantNone(t, "recovery", lastMessage(t, r.look(waits).request.Input), nudged)
-			r.effort("low")
+			m1 := receive(t, r.decisions)
+			if m1.Effort != "low" || !m1.Relaunched {
+				t.Fatalf("first yield decision = %+v, want effort=low Relaunched=true", m1)
+			}
 			wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged, "failed or had no effect")
-			r.effort("low")
+			m2 := receive(t, r.decisions)
+			if m2.Effort != "low" || m2.Dropped != "stalled" {
+				t.Fatalf("second yield decision = %+v, want effort=low Dropped=stalled", m2)
+			}
 			r.noLook("asked once")
 			if r.finished() {
 				t.Fatal("gave up silently")
+			}
+			if why == "unchanged screen" {
+				// A late screen change clears the stalled state so a subsequent wait watches normally.
+				r.frame("moved")
+				r.look(waits)
+				m3 := receive(t, r.decisions)
+				if m3.Dropped != "yield" || m3.Relaunched {
+					t.Fatalf("post-move yield decision = %+v, want Dropped=yield Relaunched=false", m3)
+				}
 			}
 		})
 	}

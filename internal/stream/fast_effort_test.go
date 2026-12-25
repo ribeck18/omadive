@@ -154,9 +154,12 @@ func TestFastLoopControlResultsStillCount(t *testing.T) {
 			r.look(calls(call(c.name, c.args)))
 			r.effort("low")
 			r.ran(c.name, c.result)
+			if !c.failed {
+				r.frame("moved")
+			}
 			r.nextEffort("low")
 			r.s.mu.Lock()
-			failed := r.s.turn.work.futile
+			failed := r.s.turn.recovery.futile()
 			r.s.mu.Unlock()
 			if failed != c.failed {
 				t.Fatalf("failed = %v, want %v", failed, c.failed)

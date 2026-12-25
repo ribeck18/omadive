@@ -553,10 +553,21 @@ func TestFastLoopPrePressWaitAndOneLowRecoveryAndNonVisual(t *testing.T) {
 			t.Fatalf("expected effective effort low in OnDecision, got %+v", m)
 		}
 
-		// Recovery look yielded: must NOT fire a second timed look on unchanged screen.
+		// Recovery look yielded after an unmoved action: one reconcile nudge fires,
+		// and after it yields too, no further timed look fires on an unchanged screen.
+		select {
+		case nudge := <-looks:
+			nudgeJSON, _ := json.Marshal(nudge.request)
+			if !strings.Contains(string(nudgeJSON), "The last action failed or had no effect.") {
+				t.Fatalf("expected reconcile nudge after stalled wait, got: %s", nudgeJSON)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing one-time reconcile nudge after stalled wait")
+		}
+		<-decisions
 		select {
 		case extra := <-looks:
-			t.Fatalf("fired more than one timed recovery look: %+v", extra)
+			t.Fatalf("fired more than one nudge look on unchanged screen: %+v", extra)
 		case <-time.After(140 * time.Millisecond):
 		}
 	})

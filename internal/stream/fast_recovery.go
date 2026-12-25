@@ -30,17 +30,28 @@ type failedStep struct {
 	times int
 }
 
+type lastOutcome uint8
+
+const (
+	outcomeOK lastOutcome = iota
+	outcomeFailed
+	outcomeStalled // the last failure is only a screen that stayed the same
+)
+
 // fastRecovery counts what failed for one wording since something last worked.
 type fastRecovery struct {
 	asked   string
 	failed  []failedStep
 	lead    []Event // worked before the last failure in the same batch
-	stalled bool    // the last failure is only a screen that stayed the same
+	outcome lastOutcome
 
 	// The last batch reported success. Until the screen confirms it, this is
 	// what to go back to.
 	unproven *unprovenStep
 }
+
+func (r *fastRecovery) futile() bool  { return r.outcome != outcomeOK }
+func (r *fastRecovery) stalled() bool { return r.outcome == outcomeStalled }
 
 type unprovenStep struct {
 	before fastRecovery
@@ -68,7 +79,9 @@ func (r *fastRecovery) record(b *fastBatch) string {
 		before := *r
 		before.unproven = nil
 		*r = fastRecovery{unproven: &unprovenStep{before, b.asked, worked[:n-1], worked[n-1]}}
+		return fastEffortLow
 	}
+	r.outcome = outcomeOK
 	return fastEffortLow
 }
 
@@ -79,16 +92,17 @@ func (r *fastRecovery) unmoved() string {
 		*r = u.before
 		effort = r.strike(u.asked, u.lead, u.call)
 	}
-	r.stalled = true
+	r.outcome = outcomeStalled
 	return effort
 }
 
 func (r *fastRecovery) strike(asked string, worked []Event, call Event) string {
-	r.unproven, r.stalled = nil, false
+	r.unproven = nil
 	// Steps that already led up to the last failure are no progress.
 	if !fastWordsMatch(r.asked, asked) || !r.retraces(worked) {
 		*r = fastRecovery{asked: asked, lead: worked}
 	}
+	r.outcome = outcomeFailed
 	for i := range r.failed {
 		if f := &r.failed[i]; sameStep(f.call, call) {
 			f.times++
@@ -193,7 +207,7 @@ func typedText(e Event) string {
 // Under s.mu. The screen changed in a way that matters while the round was
 // watching it. A step that seemed to do nothing did work after all.
 func (t *desktopTurn) screenMoved() {
-	if t.recovery.stalled {
+	if t.recovery.stalled() {
 		t.recovery = fastRecovery{}
 	}
 }

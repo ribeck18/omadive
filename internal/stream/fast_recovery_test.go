@@ -151,6 +151,9 @@ func TestFastLoopLateScreenChangeIsProgress(t *testing.T) {
 	r.stuckOn("ok")
 	r.look(waits)
 	r.effort("medium")
+	// The one-time nudge runs after the stalled wait; answering wait again leaves it watching.
+	r.look(waits)
+	r.effort("low")
 	r.frame("dialog")
 	r.look(does("", "click Save"))
 	r.effort("none")

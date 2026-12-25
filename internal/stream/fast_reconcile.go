@@ -17,9 +17,8 @@ import (
 
 // fastWork describes the last actions of a turn.
 type fastWork struct {
-	asked  string // wording they were decided on
-	ended  bool   // the model closed the request after them
-	futile bool   // one failed or changed nothing
+	asked string // wording they were decided on
+	ended bool   // the model closed the request after them
 }
 
 // covers reports whether the last actions were decided on these very words.
@@ -28,7 +27,7 @@ func (w fastWork) covers(words string) bool { return fastWordsMatch(w.asked, wor
 // recordWork notes what a batch was decided on, before it enters the history.
 // The model reads the result of a "done" that came too early as just that.
 func (t *desktopTurn) recordWork(b *fastBatch) []fastActionRecord {
-	t.work = fastWork{asked: b.asked, ended: !b.local && b.endedRequest(), futile: b.failed || b.noEffect}
+	t.work = fastWork{asked: b.asked, ended: !b.local && b.endedRequest()}
 	if latest := t.said(t.heard); !t.work.ended || latest == "" || t.work.covers(latest) {
 		return b.records
 	}
@@ -133,7 +132,7 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 	switch {
 	case r.revision != 0 || !t.finalized || r.winner != nil || len(r.candidates) != 0 || len(t.pending) != 0:
 		return false
-	case !t.work.futile && (!t.work.ended || t.work.covers(r.asked)):
+	case !t.recovery.futile() && (!t.work.ended || t.work.covers(r.asked)):
 		return false // waiting for something, as asked
 	case fastWordsMatch(t.reconciled, r.asked):
 		return false
@@ -145,7 +144,7 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 	t.reconciled = r.asked
 	r.stopTimers()
 	why := ""
-	if t.work.futile {
+	if t.recovery.futile() {
 		why = " The last action failed or had no effect."
 	}
 	s.launchLook(t, r, frame, fastEffortLow, "You answered wait, but the request is complete and the screen is still."+why+

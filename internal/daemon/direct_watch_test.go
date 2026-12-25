@@ -619,3 +619,35 @@ func TestTypedWatchLosesConnection(t *testing.T) {
 		}
 	})
 }
+
+func TestTypedWatchTimesOutAfterStalledYield(t *testing.T) {
+	var requests atomic.Int64
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		n := requests.Add(1)
+		text := "wait\n"
+		if n == 1 {
+			text = "type hi\n"
+		}
+		body := fmt.Sprintf(`data: {"type":"response.completed","response":{"id":"r%d","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":%q}]}]}}`+"\n\n", n, text)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+	synctest.Test(t, func(t *testing.T) {
+		r := newWatchRig(t)
+		r.d.hands.TypeText = func(context.Context, string) error { return nil }
+		r.d.direct.provider = stream.OpenAI{ResponsesURL: "http://responses.invalid/v1/responses"}
+		r.s = &fastMockSession{testSession: &testSession{closed: true}}
+		r.ask()
+		// Let type run, 500ms recovery timer fire, recovery look wait, and nudge look wait.
+		r.pass(2 * time.Second)
+		if n := requests.Load(); n != 3 {
+			t.Fatalf("got %d looks, want 3 (action, recovery wait, nudge wait)", n)
+		}
+		// Still screen after unmoved action + repeated wait must hit typedIdleTimeout.
+		r.pass(typedIdleTimeout + 2*time.Second)
+		if r.running() {
+			t.Fatal("typed request stalled forever after unmoved action and bare wait")
+		}
+	})
+}

@@ -1422,12 +1422,14 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 	if hasYield || len(out.calls) == 0 {
 		if !hasEscalate {
 			out.timing.Dropped = "yield"
-			s.decidedFast(c, out, nil)
 			if c.effort != fastEffortNone && fastWordsMatch(c.asked, r.asked) {
 				t.effort = fastEffortNone // watch for changes to this request
 			}
 		}
 		if c.revision != 0 && t.committed && len(r.candidates) == 0 {
+			if !hasEscalate {
+				s.decidedFast(c, out, nil)
+			}
 			// Live yield pending and user stopped talking: release live revision
 			// so the executor can hand off FinalizeSpeech without stalling.
 			r.close(nil)
@@ -1439,6 +1441,9 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			return
 		}
 		if c.revision == 0 && !t.finalized && len(r.candidates) == 0 {
+			if !hasEscalate {
+				s.decidedFast(c, out, nil)
+			}
 			// User resumed speaking while an earlier final look was racing;
 			// close the old round instead of keeping a stale static watch.
 			r.close(nil)
@@ -1447,7 +1452,16 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			return
 		}
 		r.foundNothing(c)
-		if s.reconcileYield(t, r) {
+		relaunched := s.reconcileYield(t, r)
+		if !hasEscalate {
+			if relaunched {
+				out.timing.Relaunched = true
+			} else if c.revision == 0 && t.recovery.futile() {
+				out.timing.Dropped = "stalled"
+			}
+			s.decidedFast(c, out, nil)
+		}
+		if relaunched {
 			return
 		}
 		s.maybeScheduleFastLook(t, r, false)
