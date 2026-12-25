@@ -1637,3 +1637,306 @@ func TestSpeechSocketDropKeepsRunningTaskAndReconnects(t *testing.T) {
 		}
 	})
 }
+
+func TestDroppedSpeechSocketCutOffRules(t *testing.T) {
+	shorten(t, &asrReconnectBackoff, 10*time.Millisecond)
+
+	t.Run("inworld uncommitted utterance is discarded with notice and never runs", func(t *testing.T) {
+		conns := make(chan *websocket.Conn, 4)
+		var looks atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/responses") {
+				_, _ = io.Copy(io.Discard, r.Body)
+				looks.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done\n"}]}]}}`+"\n\n")
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			var cfg inworldConfigMsg
+			if err := wsjson.Read(r.Context(), conn, &cfg); err != nil {
+				return
+			}
+			conns <- conn
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sess, err := (OpenRouter{BaseURL: srv.URL + "/api/v1", HTTPClient: srv.Client()}).Connect(ctx, SessionConfig{
+			APIKey: "test-key", Model: "test/model", LiveTranscription: true, STTProvider: "inworld", ParseCommand: testFastParser,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		s := sess.(*openAISession)
+		conn1 := receive(t, conns)
+		_ = s.SendFrame(ctx, []byte("f1"))
+
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"result":{"speechStarted":{}}}`))
+		start := fastWaitEvent(t, s, EventSpeechStart)
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"result":{"transcription":{"transcript":"Send it to Jake","isFinal":false}}}`))
+		fastWaitEvent(t, s, EventLiveTranscript)
+
+		// Socket drops mid-sentence before speech is committed/final.
+		conn1.CloseNow()
+		conn2 := receive(t, conns)
+		defer conn2.CloseNow()
+
+		fastWaitEvent(t, s, EventSpeechEnd)
+		tr := fastWaitEvent(t, s, EventTranscript)
+		if !tr.Final || tr.Text != "" || tr.Words != "" {
+			t.Fatalf("expected empty discarded transcript, got %+v", tr)
+		}
+		rep := fastWaitEvent(t, s, EventReply)
+		if strings.TrimSpace(rep.Text) == "" {
+			t.Fatalf("expected short notice reply, got %+v", rep)
+		}
+		if err := s.FinalizeSpeech(ctx, start.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		end := fastWaitEvent(t, s, EventTurnEnd)
+		if !end.Final {
+			t.Fatalf("expected final TurnEnd, got %+v", end)
+		}
+		if looks.Load() != 0 {
+			t.Fatalf("cut-off utterance executed %d model look(s), want 0", looks.Load())
+		}
+	})
+
+	t.Run("openai uncommitted utterance is discarded with notice and never runs", func(t *testing.T) {
+		conns := make(chan *websocket.Conn, 4)
+		var looks atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/responses" {
+				_, _ = io.Copy(io.Discard, r.Body)
+				looks.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done\n"}]}]}}`+"\n\n")
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			var setup openAIRequest
+			if err := wsjson.Read(r.Context(), conn, &setup); err != nil {
+				return
+			}
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(liveAck))
+			if len(setup.Session.Audio.Input.VAD) > 0 && string(setup.Session.Audio.Input.VAD) != "null" {
+				conns <- conn
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sess, err := (OpenAI{URL: srv.URL, ResponsesURL: srv.URL + "/v1/responses"}).Connect(ctx, SessionConfig{
+			APIKey: "test-key", LiveTranscription: true, ParseCommand: testFastParser,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		s := sess.(*openAISession)
+		conn1 := receive(t, conns)
+		_ = s.SendFrame(ctx, []byte("f1"))
+
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"type":"input_audio_buffer.speech_started","item_id":"u1"}`))
+		fastWaitEvent(t, s, EventSpeechStart)
+		s.heardLive("u1", "Send it to Jake")
+
+		// Drop before input_audio_buffer.committed.
+		conn1.CloseNow()
+		conn2 := receive(t, conns)
+		defer conn2.CloseNow()
+
+		fastWaitEvent(t, s, EventSpeechEnd)
+		tr := fastWaitEvent(t, s, EventTranscript)
+		if !tr.Final || tr.Text != "" || tr.Words != "" {
+			t.Fatalf("expected empty discarded transcript, got %+v", tr)
+		}
+		rep := fastWaitEvent(t, s, EventReply)
+		if strings.TrimSpace(rep.Text) == "" {
+			t.Fatalf("expected short notice reply, got %+v", rep)
+		}
+		if err := s.FinalizeSpeech(ctx, "u1", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		end := fastWaitEvent(t, s, EventTurnEnd)
+		if !end.Final {
+			t.Fatalf("expected final TurnEnd, got %+v", end)
+		}
+		if looks.Load() != 0 {
+			t.Fatalf("cut-off utterance executed %d model look(s), want 0", looks.Load())
+		}
+	})
+
+	t.Run("continuation cut off keeps earlier task running with its old words", func(t *testing.T) {
+		conns := make(chan *websocket.Conn, 4)
+		lookStarted := make(chan struct{}, 2)
+		releaseLook := make(chan struct{})
+		lookCancelled := make(chan error, 2)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/responses") {
+				_, _ = io.Copy(io.Discard, r.Body)
+				lookStarted <- struct{}{}
+				select {
+				case <-r.Context().Done():
+					lookCancelled <- r.Context().Err()
+					return
+				case <-releaseLook:
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done\n"}]}]}}`+"\n\n")
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			var cfg inworldConfigMsg
+			if err := wsjson.Read(r.Context(), conn, &cfg); err != nil {
+				return
+			}
+			conns <- conn
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sess, err := (OpenRouter{BaseURL: srv.URL + "/api/v1", HTTPClient: srv.Client()}).Connect(ctx, SessionConfig{
+			APIKey: "test-key", Model: "test/model", LiveTranscription: true, STTProvider: "inworld", ParseCommand: testFastParser,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		s := sess.(*openAISession)
+		conn1 := receive(t, conns)
+		_ = s.SendFrame(ctx, []byte("f1"))
+
+		// First task is heard and running.
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"result":{"speechStarted":{}}}`))
+		seg1 := fastWaitEvent(t, s, EventSpeechStart)
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"result":{"transcription":{"transcript":"open settings","isFinal":true}}}`))
+		fastWaitEvent(t, s, EventSpeechEnd)
+		fastWaitEvent(t, s, EventTranscript)
+		if err := s.FinalizeSpeech(ctx, seg1.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		<-lookStarted
+
+		// User starts adding words to the running task, then socket drops mid-sentence.
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"result":{"speechStarted":{}}}`))
+		seg2 := fastWaitEvent(t, s, EventSpeechStart)
+		if !seg2.Continues {
+			t.Fatalf("expected continuation, got %+v", seg2)
+		}
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"result":{"transcription":{"transcript":"and turn off wifi","isFinal":false}}}`))
+		fastWaitEvent(t, s, EventLiveTranscript)
+
+		conn1.CloseNow()
+		conn2 := receive(t, conns)
+		defer conn2.CloseNow()
+
+		fastWaitEvent(t, s, EventSpeechEnd)
+		tr := fastWaitEvent(t, s, EventTranscript)
+		if !tr.Final || tr.Text != "" || tr.Words != "open settings" {
+			t.Fatalf("expected discarded continuation preserving old words, got %+v", tr)
+		}
+		rep := fastWaitEvent(t, s, EventReply)
+		if strings.TrimSpace(rep.Text) == "" {
+			t.Fatalf("expected short notice reply, got %+v", rep)
+		}
+		if err := s.FinalizeSpeech(ctx, seg2.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case cerr := <-lookCancelled:
+			t.Fatalf("earlier running task was cancelled: %v", cerr)
+		default:
+		}
+		close(releaseLook)
+		ev := fastWaitEvent(t, s, EventToolCall)
+		if ev.Name != "done" || ev.Asked != "open settings" {
+			t.Fatalf("earlier task got %+v, want done for open settings", ev)
+		}
+	})
+
+	t.Run("committed openai utterance still uses live caption when final is lost", func(t *testing.T) {
+		conns := make(chan *websocket.Conn, 4)
+		gotBody := make(chan string, 2)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/responses" {
+				b, _ := io.ReadAll(r.Body)
+				gotBody <- string(b)
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done\n"}]}]}}`+"\n\n")
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			var setup openAIRequest
+			if err := wsjson.Read(r.Context(), conn, &setup); err != nil {
+				return
+			}
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(liveAck))
+			if len(setup.Session.Audio.Input.VAD) > 0 && string(setup.Session.Audio.Input.VAD) != "null" {
+				conns <- conn
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sess, err := (OpenAI{URL: srv.URL, ResponsesURL: srv.URL + "/v1/responses"}).Connect(ctx, SessionConfig{
+			APIKey: "test-key", LiveTranscription: true, ParseCommand: testFastParser,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		s := sess.(*openAISession)
+		conn1 := receive(t, conns)
+		_ = s.SendFrame(ctx, []byte("f1"))
+
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"type":"input_audio_buffer.speech_started","item_id":"u1"}`))
+		fastWaitEvent(t, s, EventSpeechStart)
+		s.heardLive("u1", "open calculator")
+		_ = conn1.Write(ctx, websocket.MessageText, []byte(`{"type":"input_audio_buffer.committed","item_id":"u1"}`))
+		fastWaitEvent(t, s, EventSpeechEnd)
+
+		// Socket drops after commit while waiting for the final transcript.
+		conn1.CloseNow()
+		conn2 := receive(t, conns)
+		defer conn2.CloseNow()
+
+		tr := fastWaitEvent(t, s, EventTranscript)
+		if !tr.Final || tr.Text != "open calculator" {
+			t.Fatalf("committed utterance did not keep caption: %+v", tr)
+		}
+		if err := s.FinalizeSpeech(ctx, "u1", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		body := receive(t, gotBody)
+		if !strings.Contains(body, "open calculator") {
+			t.Fatalf("missing committed caption in model request: %s", body)
+		}
+	})
+}

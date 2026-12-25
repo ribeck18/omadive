@@ -300,6 +300,25 @@ func (s *openAISession) runASR() {
 	}
 }
 
+const fastSpeechCutOff = "I missed the end of that because the speech connection dropped. Try saying it again."
+
+// Under s.mu. Discards an uncommitted utterance cut off by a speech socket
+// drop instead of executing it as final, preserving any earlier running task.
+func (s *openAISession) dropCutSpeechLocked(t *desktopTurn, id string) {
+	if t == nil || t.id != id || t.finished || t.committed {
+		return
+	}
+	part := t.segment(id)
+	if part == nil {
+		return
+	}
+	hadPartial := strings.TrimSpace(part.text) != ""
+	_ = s.discardSpeechTurnLocked(t, part)
+	if hadPartial {
+		s.post(t, Event{Kind: EventReply, Text: fastSpeechCutOff})
+	}
+}
+
 // resetDroppedASR clears per-socket speech buffers after a speech socket drop
 // while leaving any running typed or already-heard request untouched.
 func (s *openAISession) resetDroppedASR() {
@@ -321,14 +340,7 @@ func (s *openAISession) resetDroppedASR() {
 		r.lastFinalText = ""
 		if activeID != "" {
 			s.mu.Lock()
-			if t := s.turn; t != nil && t.id == activeID && !t.finished && !t.committed {
-				s.commitSpeechTurnLocked(t)
-				if part := t.segment(activeID); part != nil {
-					if ok, _ := s.liveStandsIn(t, part); !ok {
-						_ = s.settleTranscript(t, part, "")
-					}
-				}
-			}
+			s.dropCutSpeechLocked(s.turn, activeID)
 			s.mu.Unlock()
 		}
 		return
@@ -341,14 +353,14 @@ func (s *openAISession) resetDroppedASR() {
 	s.speech.vadSince = 0
 	s.speech.lastCommit = 0
 	s.mu.Lock()
-	if t := s.turn; t != nil && t.id != "" && !t.finished && !t.finalized {
-		part := t.segment(t.id)
+	if t := s.turn; t != nil && t.id != "" && !t.finished {
 		if !t.committed {
-			s.commitSpeechTurnLocked(t)
-		}
-		if !t.transcribed && part != nil {
-			if ok, _ := s.liveStandsIn(t, part); !ok {
-				_ = s.settleTranscript(t, part, "")
+			s.dropCutSpeechLocked(t, t.id)
+		} else if !t.transcribed {
+			if part := t.segment(t.id); part != nil {
+				if ok, _ := s.liveStandsIn(t, part); !ok {
+					_ = s.settleTranscript(t, part, "")
+				}
 			}
 		}
 	}

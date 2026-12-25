@@ -493,13 +493,13 @@ func (s *openAISession) discardSpeechTurnLocked(t *desktopTurn, part *segment) e
 	part.text = ""
 	s.commitSpeechTurnLocked(t)
 	remaining := t.said(t.heard)
-	if hadPartial || remaining == "" {
+	if remaining == "" {
 		t.invalidate()
-		if remaining == "" {
-			t.clearLink()
-			t.settled = ""
-			t.done = ""
-		}
+		t.clearLink()
+		t.settled = ""
+		t.done = ""
+	} else if hadPartial && t.asked != "" && !fastWordsExtend(t.asked, remaining) {
+		t.invalidate()
 	}
 	return s.settleTranscript(t, part, "")
 }
