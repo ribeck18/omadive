@@ -38,7 +38,7 @@ func TestSettingsCoverConfig(t *testing.T) {
 	}
 }
 
-// The default template pins only the provider to prevent upgrades from
+// The default template pins provider and stt_provider to prevent upgrades from
 // changing where the user sends their audio and screen.
 func TestTemplateDefaults(t *testing.T) {
 	text := Template(Default())
@@ -47,13 +47,24 @@ func TestTemplateDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(md.Keys()) != 1 || !md.IsDefined("provider") || !reflect.DeepEqual(c, Default()) {
+	if len(md.Keys()) != 2 || !md.IsDefined("provider") || !md.IsDefined("stt_provider") || !reflect.DeepEqual(c, Default()) {
 		t.Fatalf("default template sets keys: %v", md.Keys())
+	}
+	if got, err := decode(text); err != nil || !reflect.DeepEqual(got, Default()) {
+		t.Fatalf("default template failed decode round-trip: err=%v got=%+v", err, got)
 	}
 	if m := missing(text); len(m) != 0 {
 		t.Fatalf("template omits %v", m)
 	}
-	for _, want := range []string{"# always_on = true", "# always_live = true", "# max_steps = 0", "# stop_on_mouse_move = false", `# pointer_speed = "normal"`, `# character = "pill"`, `# palette = "aurora"`, "# cursor_glide_ms = 110", "# stream_fps_max = 30"} {
+	for _, want := range []string{
+		`provider = "openai"`,
+		`stt_provider = "inworld"`,
+		`# model = "deepseek/deepseek-v4.1-flash-1214"`,
+		`# deep_model = "deepseek/deepseek-v4.1-flash-1214"`,
+		"# always_on = true", "# always_live = true", "# max_steps = 0",
+		"# stop_on_mouse_move = false", `# pointer_speed = "normal"`,
+		`# character = "pill"`, `# palette = "aurora"`, "# cursor_glide_ms = 110", "# stream_fps_max = 30",
+	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("template lacks %q", want)
 		}
@@ -108,8 +119,21 @@ stop_on_mouse_move = true
 	if strings.Contains(text, "wake_enabled") {
 		t.Error("obsolete setting carried forward")
 	}
-	if !strings.Contains(text, `# model = "anthropic/claude-haiku-5.5"`) {
-		t.Error("default-valued line was not turned into a comment")
+	// Explicit non-default model must be preserved, default base_url commented,
+	// and legacy provider/stt_provider pinned to openrouter/local so upgrades
+	// never start sending raw mic audio externally.
+	for _, want := range []string{
+		"\nprovider = \"openrouter\"\n",
+		"\nstt_provider = \"local\"\n",
+		"\nmodel = \"anthropic/claude-haiku-5.5\"\n",
+		"# base_url = \"https://openrouter.ai/api/v1\"\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("migrated file lacks %q", want)
+		}
+	}
+	if got, err := Load(); err != nil || got.Provider != "openrouter" || got.STTProvider != "local" || got.Model != "anthropic/claude-haiku-5.5" {
+		t.Fatalf("Load after legacy migration: %+v (%v)", got, err)
 	}
 	if bak, _ := os.ReadFile(p + ".bak"); string(bak) != legacy {
 		t.Error("backup missing or wrong")
@@ -136,11 +160,17 @@ func TestSyncAppendsMissingSettings(t *testing.T) {
 	if strings.Count(text, "always_on") != 1 || strings.Count(text, "palette =") != 1 {
 		t.Error("re-added a setting the file already mentions")
 	}
-	if !strings.Contains(text, "# pill_position = \"bottom-center\"") {
-		t.Error("missing setting not appended")
+	for _, want := range []string{
+		`# provider = "openrouter"`,
+		`# stt_provider = "local"`,
+		`# pill_position = "bottom-center"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing setting not appended: %q", want)
+		}
 	}
 	c, err := Load()
-	if err != nil || !c.AlwaysOn || c.Palette != "aurora" || c.Provider != "openrouter" {
+	if err != nil || !c.AlwaysOn || c.Palette != "aurora" || c.Provider != "openrouter" || c.STTProvider != "local" || c.STTProviderName() != "local" {
 		t.Fatalf("Load after sync: %+v %v", c, err)
 	}
 	if msg, _ := Sync(); msg != "" {
@@ -181,16 +211,24 @@ func TestLookNamesFallBack(t *testing.T) {
 func TestSTTProviderConfig(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // don't query the user's keyring
 	c := Default()
-	if c.STTProviderName() != "local" {
+	if c.STTProviderName() != "inworld" {
 		t.Fatalf("default stt provider: %q", c.STTProviderName())
 	}
-	c.STTProvider = " Deepgram "
-	if c.STTProviderName() != "deepgram" {
-		t.Fatalf("normalised stt provider: %q", c.STTProviderName())
-	}
-	c.STTProvider = "unknown"
-	if c.STTProviderName() != "local" {
-		t.Fatalf("fallback stt provider: %q", c.STTProviderName())
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{" Inworld ", "inworld"},
+		{" LOCAL ", "local"},
+		{" Deepgram ", "deepgram"},
+		{"", "local"},
+		{"unknown", "local"},
+		{"parakeet", "local"},
+	} {
+		c.STTProvider = tc.raw
+		if got := c.STTProviderName(); got != tc.want {
+			t.Fatalf("STTProvider=%q: got %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 	t.Setenv("DEEPGRAM_API_KEY", "dg-env-key")
 	c.DeepgramAPIKey = "dg-file-key"

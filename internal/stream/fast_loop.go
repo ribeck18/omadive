@@ -20,12 +20,21 @@ const (
 	// Looks in a row that may fail. Those in flight often fail together, so
 	// only the one after a full burst shows that the trouble persists.
 	fastMaxFailures = fastMaxConcurrency
+
+	// Bounded retries for a lone transient OpenRouter failure (429/5xx/network).
+	fastTransientMaxRetries = 2
+
+	fastUnreadable = "I couldn't read the model's response. Try asking again."
+	fastTimedOut   = "The model took too long to reply. Try asking again."
 )
 
 var (
 	// Tunable in tests.
-	fastLookInterval  = 300 * time.Millisecond
-	fastRecoveryDelay = 500 * time.Millisecond
+	fastLookInterval        = 300 * time.Millisecond
+	fastRecoveryDelay       = 500 * time.Millisecond
+	fastSubtleRecoveryDelay = 200 * time.Millisecond
+	fastTransientBackoff    = 300 * time.Millisecond
+	fastRetryAfterCap       = 5 * time.Second
 
 	errSiblingWon  = errors.New("another look won")
 	errRoundFailed = errors.New("another look failed for good")
@@ -57,10 +66,12 @@ type fastRound struct {
 	lastLookWords string
 	looked        bool
 
-	motion    frameMotion
-	seen      []picture // recent frames that needed no action for seenWords
-	seenWords string
-	wordsAt   time.Time // when the live wording last changed
+	motion        frameMotion
+	seen          []seenFrame // recent frames that needed no action for seenWords
+	seenWords     string
+	nextSeq       uint64    // monotonic launch sequence for looks in this round
+	wordsAt       time.Time // when the live wording last changed
+	watchingSince time.Time // when a finalized round first settled into watching without acting
 
 	timer         *time.Timer
 	timerAt       time.Time
@@ -69,25 +80,40 @@ type fastRound struct {
 	recoveryGen   uint64
 	recoveryDone  bool
 
-	failures  int       // looks that failed since one last succeeded
-	invalidAt time.Time // the first malformed one of them, retried once
-	closed    bool
+	failures         int                 // looks that failed since one last succeeded
+	malformed        malformedRetryState // tracks the single low-effort retry after malformed output
+	transientRetries int                 // lone-look OpenRouter transient retries since last success
+	retryNotBefore   time.Time           // backoff/Retry-After floor before launching the next look
+	escalated        bool                // OpenRouter: model-requested escalate already used in this round
+	closed           bool
 }
+
+type malformedRetryState uint8
+
+const (
+	malformedNone malformedRetryState = iota
+	malformedArmed
+	malformedUsed
+)
 
 // fastCandidate represents one in-flight look within a fastRound and implements
 // callSink plus commandParser() for plaintext SSE/WS transports.
 type fastCandidate struct {
-	s         *openAISession
-	t         *desktopTurn
-	round     *fastRound
-	ctx       context.Context
-	cancel    context.CancelCauseFunc
-	effort    string // effective effort snapshotted for this entire look
-	promptVer uint64
-	asked     string
-	frame     picture
-	revision  uint64
-	started   time.Time
+	s              *openAISession
+	t              *desktopTurn
+	round          *fastRound
+	ctx            context.Context
+	cancel         context.CancelCauseFunc
+	effort         string // effective effort snapshotted for this entire look
+	wireEffort     string // OpenRouter request-level reasoning effort (empty for OpenAI)
+	model          string // OpenRouter model ID used for this look (empty for OpenAI)
+	promptVer      uint64
+	asked          string
+	frame          picture
+	revision       uint64
+	seq            uint64 // launch sequence within round
+	started        time.Time
+	malformedRetry bool // this look is the round's single retry after malformed output
 
 	// Winner-only state, protected by s.mu.
 	sent        map[string]bool
@@ -96,6 +122,16 @@ type fastCandidate struct {
 	openStream  *TextStream
 	openStreams []*TextStream
 	broken      bool
+}
+
+func (c *fastCandidate) reportedEffort(observed string) string {
+	if c.s.client.openRouter {
+		if observed != "" && observed != "unspecified" {
+			return observed
+		}
+		return c.wireEffort
+	}
+	return c.effort
 }
 
 func (c *fastCandidate) abortOpenStreams(err error) {
@@ -159,12 +195,17 @@ func (b *fastBatch) recordResult(id, name, result string) {
 	})
 }
 
-func (b *fastBatch) updateArgs(id string, args json.RawMessage) {
-	if b == nil || b.index == nil || len(args) == 0 {
+func (b *fastBatch) updateCall(call Event) {
+	if b == nil || b.index == nil || len(call.Args) == 0 {
 		return
 	}
-	if idx, ok := b.index[id]; ok {
-		b.records[idx].call.Args = args
+	if idx, ok := b.index[call.ID]; ok {
+		if !bytes.Equal(b.records[idx].call.Args, call.Args) {
+			b.records[idx].call.Args = bytes.Clone(call.Args)
+			b.records[idx].call.rawLine = call.rawLine
+		} else if b.records[idx].call.rawLine == "" && call.rawLine != "" {
+			b.records[idx].call.rawLine = call.rawLine
+		}
 	}
 }
 
@@ -196,6 +237,21 @@ func (b *fastBatch) expectsVisualChange() bool {
 	return !isNonVisualCommand(last.call) && !isNoPixelChangeResult(last.call, last.result)
 }
 
+// subtleVisual reports whether the batch's last action can visibly change the
+// screen (such as navigating a list or menu with arrow keys) yet also
+// legitimately leave >3 thumbnail cells unchanged (moving a text caret).
+func (b *fastBatch) subtleVisual() bool {
+	if b.failed || b.noEffect || len(b.records) == 0 {
+		return false
+	}
+	last := b.records[len(b.records)-1]
+	if last.call.Name != "key" {
+		return false
+	}
+	var p struct{ Combo string }
+	return json.Unmarshal(last.call.Args, &p) == nil && isCaretKeyCombo(p.Combo)
+}
+
 func isNoPixelChangeResult(e Event, result string) bool {
 	if e.Name == "monitor" && strings.HasPrefix(result, "already focused on monitor ") {
 		return true
@@ -207,6 +263,11 @@ func isNonVisualCommand(e Event) bool {
 	switch e.Name {
 	case "shell", "wait", "done", "reply", "yield", "escalate", "monitors", "clipboard", "draw":
 		return true
+	case "key":
+		var p struct{ Combo string }
+		if json.Unmarshal(e.Args, &p) == nil {
+			return isCopyKeyCombo(p.Combo)
+		}
 	case "browser":
 		var p struct{ Op string }
 		if json.Unmarshal(e.Args, &p) == nil {
@@ -229,6 +290,61 @@ func isReadOnlyOmarchy(cmd string) bool {
 	last := fields[len(fields)-1]
 	switch last {
 	case "list", "status", "current", "get", "show", "help", "version":
+		return true
+	}
+	return false
+}
+
+func parseKeyCombo(combo string) (ctrl, shift, alt, super bool, key string, ok bool) {
+	for _, raw := range strings.Split(combo, "+") {
+		part := strings.ToLower(strings.TrimSpace(raw))
+		if part == "" {
+			return false, false, false, false, "", false
+		}
+		switch part {
+		case "ctrl", "control", "ctrl_l", "ctrl_r", "control_l", "control_r":
+			ctrl = true
+		case "shift", "shift_l", "shift_r":
+			shift = true
+		case "alt", "alt_l", "alt_r", "altgr", "option":
+			alt = true
+		case "super", "meta", "win", "cmd", "super_l", "super_r", "meta_l", "meta_r", "win_r":
+			super = true
+		default:
+			if key != "" {
+				return false, false, false, false, "", false
+			}
+			key = part
+		}
+	}
+	return ctrl, shift, alt, super, key, key != ""
+}
+
+// isCopyKeyCombo reports whether a key combo is a clipboard copy shortcut that
+// legitimately changes no pixels.
+func isCopyKeyCombo(combo string) bool {
+	ctrl, shift, alt, super, key, ok := parseKeyCombo(combo)
+	if !ok || alt {
+		return false
+	}
+	switch key {
+	case "c":
+		return (ctrl && !super) || (super && !ctrl && !shift)
+	case "insert", "ins":
+		return ctrl && !super && !shift
+	}
+	return false
+}
+
+// isCaretKeyCombo reports whether a key combo moves a caret or list selection
+// (arrows, Home, End with optional Ctrl/Shift, no Alt/Super).
+func isCaretKeyCombo(combo string) bool {
+	_, _, alt, super, key, ok := parseKeyCombo(combo)
+	if !ok || alt || super {
+		return false
+	}
+	switch key {
+	case "left", "right", "up", "down", "home", "end":
 		return true
 	}
 	return false
@@ -464,7 +580,12 @@ func clipFastText(s string, limit int) string {
 func formatFastActionsMessage(records []fastActionRecord) any {
 	lines := make([]string, 0, len(records))
 	for _, r := range records {
-		lines = append(lines, formatFastAction(r.call))
+		if line := formatFastAction(r.call); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return nil
 	}
 	return map[string]string{"role": "assistant", "content": strings.Join(lines, "\n")}
 }
@@ -506,7 +627,9 @@ func formatInterruptedFastBatch(batch *fastBatch, pending map[string]bool) []any
 		records = batch.records
 	}
 	if len(records) > 0 {
-		items = append(items, formatFastActionsMessage(records))
+		if msg := formatFastActionsMessage(records); msg != nil {
+			items = append(items, msg)
+		}
 	}
 	if res := formatFastResultsMessage(records, pending); res != nil {
 		items = append(items, res)
@@ -518,6 +641,12 @@ func commitFastBatchHistory(t *desktopTurn, batch *fastBatch) {
 	if batch == nil || len(batch.records) == 0 {
 		return
 	}
+	records := t.recordWork(batch)
+	msg := formatFastActionsMessage(records)
+	resMsg := formatFastResultsMessage(records, nil)
+	if msg == nil && resMsg == nil {
+		return
+	}
 	var items []any
 	if !batch.local {
 		effort := capEffort(batch.effort)
@@ -525,9 +654,9 @@ func commitFastBatchHistory(t *desktopTurn, batch *fastBatch) {
 			items = append(items, configUpdateEffort(effort))
 		}
 	}
-	records := t.recordWork(batch)
-	items = append(items, formatFastActionsMessage(records))
-	resMsg := formatFastResultsMessage(records, nil)
+	if msg != nil {
+		items = append(items, msg)
+	}
 	if resMsg != nil {
 		items = append(items, resMsg)
 	}
@@ -595,7 +724,7 @@ func (c *fastCandidate) claimAndPost(e Event) bool {
 			revision: c.revision,
 			effort:   c.effort,
 		}
-	} else if t.fastBatch != nil {
+	} else if t.fastBatch != nil && len(t.fastBatch.before.jpeg) == 0 {
 		if latest := firstFrame(s.frame, c.frame); len(latest.jpeg) > 0 {
 			t.fastBatch.before = latest
 		}
@@ -696,7 +825,7 @@ func (s *openAISession) setPausedLocked(paused bool) {
 		if t.settled != "" && (SameWords(t.settled, t.instruction) || SameSpeech(t.settled, t.instruction)) {
 			return
 		}
-		_ = s.startFastRound(t, 0, t.instruction, t.focus, t.window, s.frame, true)
+		_ = s.startFastRound(t, 0, t.instruction, t.focus, t.window, s.frame, waitNone)
 		return
 	}
 	if t.committed && t.handedOff {
@@ -782,7 +911,7 @@ func (s *openAISession) startFastTask(t *desktopTurn, revision uint64, words, fo
 	if s.tryLocalCommand(t, revision, words, frame) {
 		return nil
 	}
-	return s.startFastRound(t, revision, words, focus, window, frame, true)
+	return s.startFastRound(t, revision, words, focus, window, frame, waitNone)
 }
 
 func localCommandKey(e Event) string {
@@ -859,10 +988,17 @@ func (s *openAISession) tryLocalCommand(t *desktopTurn, revision uint64, words s
 	return true
 }
 
-// Under s.mu. Starts a new fastRound. When immediate is true, launches the
-// first look right away; when false (waiting for visual change after an action),
-// arms the single low-effort recovery timer instead.
-func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, focus, window string, frame picture, immediate bool) error {
+type visualWait uint8
+
+const (
+	waitNone   visualWait = iota // launch the first look immediately
+	waitVisual                   // wait fastRecoveryDelay for a screen change, recording a strike if none
+	waitSubtle                   // wait fastSubtleRecoveryDelay for a screen change, no strike if none
+)
+
+// Under s.mu. Starts a new fastRound. When wait is waitNone, launches the first
+// look right away; otherwise arms the single post-action recovery timer.
+func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, focus, window string, frame picture, wait visualWait) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -889,7 +1025,7 @@ func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, f
 	t.revision = revision
 	t.finished = false
 	t.due = false
-	if immediate {
+	if wait == waitNone {
 		s.launchFastLook(t, r, frame)
 		return nil
 	}
@@ -897,7 +1033,7 @@ func (s *openAISession) startFastRound(t *desktopTurn, revision uint64, words, f
 	// unchanged frames never trigger a redundant pre-press continuation.
 	r.lastLookFrame, r.lastLookFrom = frame.jpeg, frame.source
 	r.lastLookWords = words
-	s.armRecoveryTimer(t, r)
+	s.armRecoveryTimer(t, r, wait == waitSubtle)
 	return nil
 }
 
@@ -926,7 +1062,7 @@ func (s *openAISession) maybeScheduleFastLook(t *desktopTurn, r *fastRound, forc
 	}
 	frame := s.roundFrame(t, r)
 	wordsChanged := r.wordsChanged()
-	if r.looked && !wordsChanged && (frame.same(r.lastLook()) || r.covered(frame)) {
+	if r.looked && !wordsChanged && r.covered(frame) {
 		// A changed screen can be back before its look started. The last
 		// wait counted on that look, so its check is still to be made.
 		s.reconcileYield(t, r)
@@ -939,6 +1075,9 @@ func (s *openAISession) maybeScheduleFastLook(t *desktopTurn, r *fastRound, forc
 	due := now
 	if r.looked && !(forceWords && wordsChanged && active == 0) {
 		due = r.lookDue(t, frame, active)
+	}
+	if r.retryNotBefore.After(due) {
+		due = r.retryNotBefore
 	}
 	if !due.After(now) {
 		r.stopTimers()
@@ -969,15 +1108,20 @@ func (s *openAISession) armLookTimer(t *desktopTurn, r *fastRound, wait time.Dur
 	})
 }
 
-// Under s.mu. Arms at most one timed recovery look if the previous
-// visual action produces no screen change within fastRecoveryDelay.
-func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
+// Under s.mu. Arms at most one timed recovery look if the previous visual
+// action produces no screen change. Subtle actions (caret/arrow keys) use a
+// shorter wait and do not record a failure strike when the screen stays still.
+func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound, subtle bool) {
 	if r.recoveryDone || r.recoveryTimer != nil {
 		return
 	}
 	r.recoveryGen++
 	gen := r.recoveryGen
-	r.recoveryTimer = time.AfterFunc(fastRecoveryDelay, func() {
+	delay := fastRecoveryDelay
+	if subtle {
+		delay = fastSubtleRecoveryDelay
+	}
+	r.recoveryTimer = time.AfterFunc(delay, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.ctx.Err() != nil || s.paused || s.turn != t || t.round != r || r.closed || r.recoveryGen != gen || r.winner != nil || r.looked || r.recoveryDone {
@@ -985,10 +1129,12 @@ func (s *openAISession) armRecoveryTimer(t *desktopTurn, r *fastRound) {
 		}
 		r.recoveryTimer = nil
 		r.recoveryDone = true
-		t.effort = t.recovery.unmoved()
-		if t.recovery.spent(r.asked) {
-			s.giveUp(t, r.revision)
-			return
+		if !subtle {
+			t.effort = t.recovery.unmoved()
+			if t.recovery.spent(r.asked) {
+				s.giveUp(t, r.revision)
+				return
+			}
 		}
 		s.launchFastLook(t, r, s.roundFrame(t, r))
 	})
@@ -1015,20 +1161,33 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 	effort = capEffort(effort)
 	r.lastLookFrame, r.lastLookFrom = frame.jpeg, frame.source
 	d, promptVer := s.fastDecision(t, r, effort, nudge, frame.jpeg)
+	var model, wireEffort string
+	if s.client.openRouter {
+		model, wireEffort = d.request.Model, d.request.Reasoning["effort"]
+	}
 	cctx, ccancel := context.WithCancelCause(r.ctx)
 	now := time.Now()
+	malformedRetry := r.malformed == malformedArmed
+	if malformedRetry {
+		r.malformed = malformedUsed
+	}
+	r.nextSeq++
 	c := &fastCandidate{
-		s:         s,
-		t:         t,
-		round:     r,
-		ctx:       cctx,
-		cancel:    ccancel,
-		effort:    effort,
-		promptVer: promptVer,
-		asked:     r.asked,
-		frame:     frame,
-		revision:  r.revision,
-		started:   now,
+		s:              s,
+		t:              t,
+		round:          r,
+		ctx:            cctx,
+		cancel:         ccancel,
+		effort:         effort,
+		wireEffort:     wireEffort,
+		model:          model,
+		promptVer:      promptVer,
+		asked:          r.asked,
+		frame:          frame,
+		revision:       r.revision,
+		seq:            r.nextSeq,
+		started:        now,
+		malformedRetry: malformedRetry,
 	}
 	d.sink = c
 	r.candidates[c] = struct{}{}
@@ -1046,16 +1205,27 @@ func (s *openAISession) launchLook(t *desktopTurn, r *fastRound, frame picture, 
 }
 
 // Under s.mu. Snapshots all inputs consistently for a single fast-loop look.
-// Top-level reasoning.effort is always "none"; effective effort transitions use
-// configuration_update items before changed user content to preserve the
-// developer prefix cache across none -> low -> none.
+// On OpenAI, top-level reasoning.effort is always "none" and effective effort
+// transitions use configuration_update items before changed user content to
+// preserve the developer prefix cache across none -> low -> none.
+// On OpenRouter, the request is stateless: configuration_update and OpenAI
+// cache metadata are omitted, and effective model and reasoning effort are set
+// at request level (medium maps to deep_model + deep_reasoning).
 func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge string, jpeg []byte) (decision, uint64) {
 	effort = capEffort(effort)
 	prompt, promptVer := s.prompt, s.promptVer
 	client := s.requestClient()
-	// Top-level reasoning.effort stays "none", top-level instructions stays
-	// empty (developer message is item 0), and no JSON tools are offered.
-	req := client.request("", fastEffortNone, nil)
+	var req responseRequest
+	if client.openRouter {
+		model, wireEffort := client.openRouterTarget(effort)
+		req = client.request("", wireEffort, nil)
+		req.Model = model
+		prompt = s.openRouterPromptLocked()
+	} else {
+		// Top-level reasoning.effort stays "none", top-level instructions stays
+		// empty (developer message is item 0), and no JSON tools are offered.
+		req = client.request("", fastEffortNone, nil)
+	}
 	hasPast, memory := req.addFastPrefix(prompt, s.memory)
 
 	words, focus := r.asked, r.focus
@@ -1063,15 +1233,23 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge
 	req.Input = append(req.Input, userMessage(opening, ""))
 	history := len(req.Input)
 	for _, x := range t.history {
-		req.Input = append(req.Input, x.items...)
+		if client.openRouter {
+			for _, item := range x.items {
+				if !isConfigUpdate(item) {
+					req.Input = append(req.Input, item)
+				}
+			}
+		} else {
+			req.Input = append(req.Input, x.items...)
+		}
 	}
 	if r.revision == 0 {
 		// While speech goes on, the opening before it changes with every look.
 		req.markEnd(req.Input[history:])
 	}
 
-	// Reapply / switch effective effort before changed user content on full input.
-	if effort != lastConfigEffort(req.Input) {
+	// Reapply / switch effective effort before changed user content on full input (OpenAI only).
+	if !client.openRouter && effort != lastConfigEffort(req.Input) {
 		req.Input = append(req.Input, configUpdateEffort(effort))
 	}
 
@@ -1091,9 +1269,12 @@ func (s *openAISession) fastDecision(t *desktopTurn, r *fastRound, effort, nudge
 		req.Input = append(req.Input, userMessage(latest, img))
 	}
 
-	link := t.link
-	if link.id == "" || link.memory != memory || t.linkPromptVer != promptVer {
-		link = responseLink{}
+	var link responseLink
+	if !client.openRouter {
+		link = t.link
+		if link.id == "" || link.memory != memory || t.linkPromptVer != promptVer {
+			link = responseLink{}
+		}
 	}
 	d := decision{
 		parent: link,
@@ -1191,7 +1372,7 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		s.failCandidate(c, out, err)
 		return
 	}
-	r.failures, r.invalidAt = 0, time.Time{} // even a yield is a working answer
+	r.failures, r.malformed, r.transientRetries, r.retryNotBefore = 0, malformedNone, 0, time.Time{} // even a yield is a working answer
 
 	var actionable []Event
 	var hasYield, hasEscalate bool
@@ -1231,12 +1412,14 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			}
 		}
 		s.decidedFast(c, out, nil)
-		var items []any
-		if c.effort != lastHistoryEffort(t.history) {
-			items = append(items, configUpdateEffort(c.effort))
+		if reply := formatFastReply(out.text); reply != "" {
+			var items []any
+			if c.effort != lastHistoryEffort(t.history) {
+				items = append(items, configUpdateEffort(c.effort))
+			}
+			items = append(items, map[string]string{"role": "assistant", "content": reply})
+			t.history = remember(t.history, items)
 		}
-		items = append(items, map[string]string{"role": "assistant", "content": out.text})
-		t.history = remember(t.history, items)
 		t.work = fastWork{asked: c.asked, ended: true}
 		if out.link.id != "" && c.promptVer == s.promptVer {
 			t.link = out.link
@@ -1245,7 +1428,10 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		} else {
 			t.clearLink()
 		}
-		out.timing.Effort = c.effort
+		out.timing.Effort = c.reportedEffort(out.timing.Effort)
+		if s.client.openRouter && out.timing.Model == "" {
+			out.timing.Model = c.model
+		}
 		s.post(t, Event{Kind: EventReply, Text: out.text})
 		r.close(nil)
 		t.round = nil
@@ -1265,46 +1451,75 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 		return
 	}
 
-	// Escalate: never executed; bump effective effort from none to low.
+	// Escalate: never executed. On OpenRouter, reuse the medium recovery slot
+	// once per round with no nudge (deep_model + deep_reasoning, even when both
+	// models match). On OpenAI, bump effective effort from none to low.
 	if hasEscalate {
-		s.decidedFast(c, out, nil)
-		t.effort = fastEffortLow
-		if c.effort == fastEffortNone {
-			for other := range r.candidates {
-				if other.effort == fastEffortNone {
-					other.cancel(errEscalated)
+		if s.client.openRouter {
+			if c.effort != fastEffortMedium && !r.escalated {
+				out.timing.Relaunched = true
+				s.decidedFast(c, out, nil)
+				r.escalated = true
+				t.effort = fastEffortLow
+				for other := range r.candidates {
+					if other.effort != fastEffortMedium {
+						other.cancel(errEscalated)
+					}
 				}
+				r.stopTimers()
+				r.lastLookFrame = nil
+				s.launchLook(t, r, s.roundFrame(t, r), fastEffortMedium, "")
+				return
 			}
-			r.stopTimers()
-			r.lastLookFrame = nil // allow immediate low-effort look on current screen
-			s.launchFastLook(t, r, s.roundFrame(t, r))
-			return
+			// Bounded: already escalated once in this round; treat as yield without spinning.
+			out.timing.Dropped = "yield"
+			s.decidedFast(c, out, nil)
+			hasYield = true
+		} else {
+			s.decidedFast(c, out, nil)
+			t.effort = fastEffortLow
+			if c.effort == fastEffortNone {
+				for other := range r.candidates {
+					if other.effort == fastEffortNone {
+						other.cancel(errEscalated)
+					}
+				}
+				r.stopTimers()
+				r.lastLookFrame = nil // allow immediate low-effort look on current screen
+				s.launchFastLook(t, r, s.roundFrame(t, r))
+				return
+			}
+			// Already thinking: only a failure raises it further. Fall through to yield semantics without spinning.
+			hasYield = true
 		}
-		// Already thinking: only a failure raises it further. Fall through to yield semantics without spinning.
-		hasYield = true
 	}
 
 	// Yield (or empty no-op response): discard, never win / consume step / finish final.
 	if hasYield || len(out.calls) == 0 {
 		if !hasEscalate {
 			out.timing.Dropped = "yield"
-			s.decidedFast(c, out, nil)
 			if c.effort != fastEffortNone && fastWordsMatch(c.asked, r.asked) {
 				t.effort = fastEffortNone // watch for changes to this request
 			}
 		}
 		if c.revision != 0 && t.committed && len(r.candidates) == 0 {
+			if !hasEscalate {
+				s.decidedFast(c, out, nil)
+			}
 			// Live yield pending and user stopped talking: release live revision
 			// so the executor can hand off FinalizeSpeech without stalling.
 			r.close(nil)
 			t.round = nil
 			out.timing.Dropped = "yield"
-			out.timing.Effort = c.effort
+			out.timing.Effort = c.reportedEffort(out.timing.Effort)
 			s.post(t, Event{Kind: EventTurnEnd, Live: c.revision, Decision: out.timing})
 			s.resumeDeferredFinalFast(t)
 			return
 		}
 		if c.revision == 0 && !t.finalized && len(r.candidates) == 0 {
+			if !hasEscalate {
+				s.decidedFast(c, out, nil)
+			}
 			// User resumed speaking while an earlier final look was racing;
 			// close the old round instead of keeping a stale static watch.
 			r.close(nil)
@@ -1313,7 +1528,19 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 			return
 		}
 		r.foundNothing(c)
-		if s.reconcileYield(t, r) {
+		relaunched := s.reconcileYield(t, r)
+		if !relaunched && c.revision == 0 && t.finalized && t.isTranscribed() && r.watchingSince.IsZero() {
+			r.watchingSince = time.Now()
+		}
+		if !hasEscalate {
+			if relaunched {
+				out.timing.Relaunched = true
+			} else if c.revision == 0 && t.recovery.futile() {
+				out.timing.Dropped = "stalled"
+			}
+			s.decidedFast(c, out, nil)
+		}
+		if relaunched {
 			return
 		}
 		s.maybeScheduleFastLook(t, r, false)
@@ -1325,14 +1552,17 @@ func (s *openAISession) completeCandidate(c *fastCandidate, out responseOutput, 
 // turned us down for good or the retries didn't help either.
 func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err error) {
 	t, r := c.t, c.round
-	r.failures++
 	fail := func(err error) {
 		r.close(errRoundFailed)
 		t.round = nil
 		s.post(t, Event{Kind: EventError, Err: err, Live: c.revision})
 	}
 	if errors.Is(err, errProviderRejected) {
-		fail(explainRejection(err))
+		provider := "openai"
+		if s.client.openRouter {
+			provider = "openrouter"
+		}
+		fail(explainRejectionFor(provider, err))
 		return
 	}
 
@@ -1345,39 +1575,91 @@ func (s *openAISession) failCandidate(c *fastCandidate, out responseOutput, err 
 		t.round = nil
 		if c.revision != 0 {
 			out.timing.Dropped = "failed"
-			out.timing.Effort = c.effort
+			out.timing.Effort = c.reportedEffort(out.timing.Effort)
 			s.post(t, Event{Kind: EventTurnEnd, Live: c.revision, Decision: out.timing})
 		}
 		s.resumeDeferredFinalFast(t)
 		return
 	}
 
+	// If a look launched after this one has already answered the current screen
+	// and wording, ignore this stale failure so it cannot hurt a healthy round.
+	frame := s.roundFrame(t, r)
+	if r.answeredAfter(frame, c.seq) {
+		return
+	}
+
+	r.failures++
+
 	// A malformed response gets a single retry at low effort. Looks already in
 	// flight by then were not that retry.
 	malformed := errors.Is(err, errInvalidOutput)
-	retry := others
+	stale := !fastWordsMatch(c.asked, r.asked) || !c.frame.same(frame)
+	retry := others || r.malformed == malformedArmed || stale
 	if malformed {
-		retry = r.invalidAt.IsZero() || c.started.Before(r.invalidAt)
+		switch r.malformed {
+		case malformedNone:
+			r.malformed = malformedArmed
+			t.effort = fastEffortLow
+			t.clearLink()
+			retry = true
+		case malformedArmed:
+			retry = true
+		default:
+			retry = !c.malformedRetry && others
+		}
 	}
-	exposed := len(out.begun) != 0 || len(c.sent) != 0
+	exposed := len(out.begun) != 0
+	keepaliveExhausted := errors.Is(err, errKeepaliveExhausted)
+	if !superseded && !malformed && !keepaliveExhausted && !exposed && !others && s.client.openRouter &&
+		r.transientRetries < fastTransientMaxRetries && r.failures <= fastMaxFailures {
+		r.transientRetries++
+		wait := fastTransientBackoff << (r.transientRetries - 1)
+		if ra, ok := retryAfterOf(err); ok {
+			wait = max(wait, min(ra, fastRetryAfterCap))
+		}
+		r.retryNotBefore = time.Now().Add(wait)
+		r.stopTimers()
+		s.armLookTimer(t, r, wait)
+		return
+	}
 	if !superseded && (!retry || exposed || r.failures > fastMaxFailures) {
+		if malformed {
+			s.endTurnWithReply(t, c.revision, fastUnreadable)
+			return
+		}
+		if keepaliveExhausted {
+			s.endTurnWithReply(t, c.revision, fastTimedOut)
+			return
+		}
 		fail(err)
 		return
 	}
-	if malformed {
-		if r.invalidAt.IsZero() {
-			r.invalidAt = time.Now()
-		}
-		t.effort = fastEffortLow
-		t.clearLink()
-		if !others {
-			r.stopTimers()
-			r.lastLookFrame = nil
-			s.launchFastLook(t, r, s.roundFrame(t, r))
-			return
-		}
+	if !superseded && !others && r.malformed == malformedArmed {
+		r.stopTimers()
+		s.launchFastLook(t, r, frame)
+		return
 	}
 	s.maybeScheduleFastLook(t, r, false)
+}
+
+// Under s.mu. Ends a request locally with a short user-facing reply without
+// posting EventError, so the session and microphone stay up.
+func (s *openAISession) endTurnWithReply(t *desktopTurn, revision uint64, text string) {
+	t.closeFastRound(errRoundFailed)
+	t.clearLink()
+	t.worked = time.Now()
+	if revision != 0 {
+		s.post(t, Event{Kind: EventTurnEnd, Live: revision, Decision: DecisionTiming{Dropped: "failed"}})
+		s.resumeDeferredFinalFast(t)
+		return
+	}
+	t.provisional = false
+	t.due = false
+	t.finished = true
+	t.history = remember(t.history, []any{map[string]string{"role": "assistant", "content": formatFastReply(text)}})
+	s.post(t, Event{Kind: EventReply, Text: text})
+	s.post(t, Event{Kind: EventTurnEnd, Final: true, Decision: DecisionTiming{Transport: "skipped", Planning: "none"}})
 }
 
 // Under s.mu. Finalizes the winning candidate once its response stream has ended.
@@ -1386,7 +1668,10 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	if c.broken && err != nil {
 		out.timing.Dropped = "failed"
 	}
-	out.timing.Effort = c.effort
+	out.timing.Effort = c.reportedEffort(out.timing.Effort)
+	if s.client.openRouter && out.timing.Model == "" {
+		out.timing.Model = c.model
+	}
 	s.decidedFast(c, out, err)
 	r.winnerDone = true
 	t.worked = time.Now()
@@ -1394,7 +1679,7 @@ func (s *openAISession) finishWinningCandidate(c *fastCandidate, out responseOut
 	// Refresh completed arguments on already-delivered records (e.g. streamed
 	// type calls whose final args carry submit/last flags).
 	for _, call := range out.calls {
-		t.fastBatch.updateArgs(call.ID, call.Args)
+		t.fastBatch.updateCall(call)
 	}
 
 	// Finish any still-open streaming type call.
@@ -1618,19 +1903,20 @@ func (s *openAISession) finishFastBatch(t *desktopTurn, r *fastRound, emitTurnEn
 	}
 
 	// Decide whether to look immediately or wait for a post-action screen change.
-	immediate := batch.failed || batch.noEffect || wordsChanged || t.due || !batch.expectsVisualChange()
-	if !immediate {
-		// If no frame exists at all, or a distinct post-action frame already
-		// arrived while the action ran, continue immediately.
-		if len(batch.before.jpeg) == 0 || postActionChanged(batch.before, s.frame) {
-			immediate = true
+	wait := waitNone
+	if !batch.failed && !batch.noEffect && !wordsChanged && !t.due && batch.expectsVisualChange() &&
+		len(batch.before.jpeg) > 0 && !postActionChanged(batch.before, s.frame) {
+		if batch.subtleVisual() {
+			wait = waitSubtle
+		} else {
+			wait = waitVisual
 		}
 	}
 	frame := s.frame
-	if !immediate {
+	if wait != waitNone {
 		frame = batch.before
 	}
-	_ = s.startFastRound(t, 0, t.instruction, "", "", frame, immediate)
+	_ = s.startFastRound(t, 0, t.instruction, "", "", frame, wait)
 }
 
 // Under s.mu. Commits an already-acknowledged batch (len(t.pending) == 0)
@@ -2165,7 +2451,10 @@ func (s *openAISession) decidedFast(c *fastCandidate, out responseOutput, err er
 	m := out.timing
 	m.Revision = c.revision
 	m.Words = c.asked
-	m.Effort = c.effort
+	m.Effort = c.reportedEffort(m.Effort)
+	if s.client.openRouter && m.Model == "" {
+		m.Model = c.model
+	}
 	m.First = out.first
 	if m.Elapsed == 0 {
 		m.Elapsed = time.Since(c.started)

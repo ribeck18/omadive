@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,13 +15,10 @@ import (
 	"github.com/coder/websocket"
 	"github.com/ribeck18/omadive/internal/agent"
 	"github.com/ribeck18/omadive/internal/config"
-	"github.com/ribeck18/omadive/internal/hypr"
 	"github.com/ribeck18/omadive/internal/input"
 	"github.com/ribeck18/omadive/internal/ipc"
-	"github.com/ribeck18/omadive/internal/llm"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
-	"github.com/ribeck18/omadive/internal/voice"
 )
 
 // Exercise IPC → daemon → real agent pumps with controlled media, a virtual
@@ -372,67 +368,6 @@ func TestDirectTypedFollowUpOnWarmSession(t *testing.T) {
 	})
 }
 
-func TestOpenRouterVoiceStopKeepsListening(t *testing.T) {
-	d := &Daemon{server: &ipc.Server{}, status: ipc.Status{AlwaysOn: true}}
-	d.started.Store(true)
-	ctx, cancel := context.WithCancelCause(t.Context())
-	d.taskCancel = cancel
-	d.onVoice(voice.Event{Type: voice.Heard, Text: "stop"})
-	if ctx.Err() == nil || !d.snapshot().AlwaysOn {
-		t.Fatal("voice stop should stop this command only")
-	}
-	if !d.handle(ipc.Request{Cmd: "stop"}).OK || d.snapshot().AlwaysOn {
-		t.Fatal("stop should pause listening")
-	}
-	d.onVoice(voice.Event{Type: voice.Heard, Text: "late command"})
-	if d.snapshot().State != "idle" {
-		t.Fatal("accepted a queued command after stop")
-	}
-	if !d.handle(ipc.Request{Cmd: "live"}).OK || !d.snapshot().AlwaysOn {
-		t.Fatal("live should resume listening")
-	}
-}
-
-func TestOpenRouterFirstPartialReachesDesktopModel(t *testing.T) {
-	paths := make(chan string, 4)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths <- r.URL.Path
-		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"wait\\n\"}}]}\n\ndata: [DONE]\n\n")
-	}))
-	defer srv.Close()
-	d := &Daemon{cfg: config.Default(), server: &ipc.Server{}, status: ipc.Status{AlwaysOn: true}, llm: llm.New(srv.URL, "fake"), hypr: hypr.NewWithDir(t.TempDir())}
-	d.cfg.Provider = "openrouter"
-	d.agent = &agent.Agent{
-		LLM: d.llm, Settings: agent.Settings{Model: "fake", Live: true},
-		Hands: &agent.Hands{},
-		Shoot: func(context.Context) (*screen.Shot, error) {
-			return &screen.Shot{Width: 100, Height: 100, StartedAt: time.Now()}, nil
-		},
-	}
-	defer d.stopAll()
-	d.onVoice(voice.Event{Type: voice.Hearing, Value: 1})
-	d.onVoice(voice.Event{Type: voice.Partial, Text: "Go"})
-	s := d.currentLive("ambient")
-	if s == nil {
-		t.Fatal("first words did not start a live request")
-	}
-	select {
-	case path := <-paths:
-		if path != "/chat/completions" {
-			t.Fatal("extra decision step before desktop action", path)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("first partial did not reach the desktop model")
-	}
-	d.onVoice(voice.Event{Type: voice.Heard, Text: "stop"})
-	select {
-	case <-s.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("spoken stop failed to cancel live session")
-	}
-}
-
 func TestDirectStartupStop(t *testing.T) {
 	d := &Daemon{}
 	d.direct = &directController{d: d, always: true}
@@ -647,7 +582,6 @@ func TestOpenAIUsesDesktopContextForTypedAndLiveInstructions(t *testing.T) {
 		f := setupDirect(t)
 		f.d.hands.Apps = []agent.App{{Name: "Mail", ID: "mail.desktop"}}
 		f.d.hands.Catalog = &agent.Catalog{}
-		f.d.agent = &agent.Agent{}
 		f.d.cfg.DesktopContext = "Mail lives in my work browser profile."
 		f.d.setPrompts("SUPER+SHIFT+B — Browser")
 		f.command(t, "ask", "open Mail")

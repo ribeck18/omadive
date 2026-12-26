@@ -196,6 +196,60 @@ func TestOnlySpeechModelsAreRequired(t *testing.T) {
 	}
 }
 
+func TestInworldNoLocalModelsAndListenGen(t *testing.T) {
+	e, err := New(Config{
+		ModelsDir:   t.TempDir(),
+		NoLocalASR:  true,
+		STTProvider: "inworld",
+		AlwaysOn:    false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if e.asr != nil || e.ring != nil || e.ambVAD != nil || e.useDeepgram {
+		t.Fatal("inworld direct mode loaded local models")
+	}
+	if got := e.Provider(); got != "inworld (PCM)" {
+		t.Fatalf("Provider() = %q, want %q", got, "inworld (PCM)")
+	}
+	if g0 := e.ListenGen(); g0 != 0 {
+		t.Fatalf("initial ListenGen = %d, want 0", g0)
+	}
+	e.SetAlwaysOn(false) // no-op when already off
+	if g := e.ListenGen(); g != 0 {
+		t.Fatalf("no-op SetAlwaysOn(false) changed ListenGen to %d", g)
+	}
+	e.SetAlwaysOn(true)
+	g1 := e.ListenGen()
+	if g1 != 1 {
+		t.Fatalf("ListenGen after enable = %d, want 1", g1)
+	}
+	// Stale generation partial must be dropped even while AlwaysOn is true.
+	e.emitPartial("stale", e.partGen.Load(), g1-1)
+	select {
+	case ev := <-e.Events():
+		t.Fatalf("unexpected stale partial: %+v", ev)
+	default:
+	}
+	// Matching generation partial is emitted with Gen stamped.
+	e.emitPartial("fresh", e.partGen.Load(), g1)
+	select {
+	case ev := <-e.Events():
+		if ev.Type != Partial || ev.Text != "fresh" || ev.Gen != g1 {
+			t.Fatalf("partial = %+v, want text=fresh gen=%d", ev, g1)
+		}
+	default:
+		t.Fatal("expected matching-generation partial")
+	}
+	// Disable then re-enable advances generation even with zero audio samples.
+	e.SetAlwaysOn(false)
+	e.SetAlwaysOn(true)
+	if g2 := e.ListenGen(); g2 <= g1 {
+		t.Fatalf("ListenGen did not advance across off/on cycle: %d -> %d", g1, g2)
+	}
+}
+
 func BenchmarkDirectAudioTap(b *testing.B) {
 	e := directEngine(b)
 	e.AudioTap(func([]byte) {})

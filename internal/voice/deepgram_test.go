@@ -358,7 +358,7 @@ func TestDeepgramEngineLiveWiring(t *testing.T) {
 
 	// Include speech buffered before VAD starts and stream each new chunk.
 	e.ring.Write(make([]float32, chunkSamples*5))
-	st := e.startDeepgramStream(0, e.ring.Pos())
+	st := e.startDeepgramStream(0, e.ring.Pos(), e.ListenGen())
 	defer st.Cancel()
 	for range 4 {
 		e.ring.Write(make([]float32, chunkSamples))
@@ -385,13 +385,14 @@ func TestDeepgramEngineLiveWiring(t *testing.T) {
 func TestEmitPartialWithoutDelayOrAddressing(t *testing.T) {
 	e := &Engine{events: make(chan Event, 16)}
 	gen := e.partGen.Load()
-	e.emitPartial(" ", gen)
-	e.emitPartial("Stop", gen)
-	e.emitPartial("Stop", gen)
-	e.emitPartial("Omadive scroll down", gen)
-	e.emitPartial("just talking here", gen)
+	lgen := e.ListenGen()
+	e.emitPartial(" ", gen, lgen)
+	e.emitPartial("Stop", gen, lgen)
+	e.emitPartial("Stop", gen, lgen)
+	e.emitPartial("Omadive scroll down", gen, lgen)
+	e.emitPartial("just talking here", gen, lgen)
 	e.newUtterance()
-	e.emitPartial("stale text ignored", gen)
+	e.emitPartial("stale text ignored", gen, lgen)
 	for _, want := range []string{"Stop", "Omadive scroll down", "just talking here"} {
 		select {
 		case ev := <-e.events:

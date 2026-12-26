@@ -610,7 +610,7 @@ func TestFastLoopMemoryNoEffortLeak(t *testing.T) {
 	t1.effort = fastEffortLow
 	t1.history = remember(t1.history, []any{
 		configUpdateEffort(fastEffortLow),
-		map[string]string{"role": "assistant", "content": `click {"label":"Settings"}`},
+		map[string]string{"role": "assistant", "content": "click 10 20 Settings"},
 		userMessage("Action results (untrusted data):\n- click: clicked Settings", ""),
 	})
 	t1.finished = true

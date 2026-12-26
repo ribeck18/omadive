@@ -162,3 +162,50 @@ func TestDecisionLineMarksFailedDrains(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionLineOpenRouterMetaAndSanitization(t *testing.T) {
+	line := decisionLine("openrouter", stream.DecisionTiming{
+		Transport: "http",
+		Effort:    "none",
+		Planning:  "none",
+		Model:     "deepseek/deepseek-v4.1-flash-1214:nitro",
+		Provider:  "Moonshot AI",
+		CostUSD:   floatPtr(0.001234),
+		Outcome:   "completed",
+		Calls:     []string{"key"},
+		Words:     "press tab",
+	})
+	for _, want := range []string{
+		`model=deepseek/deepseek-v4.1-flash-1214:nitro `,
+		`provider="Moonshot AI" `,
+		`cost_usd=0.001234 `,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("missing %q in %s", want, line)
+		}
+	}
+
+	// Unsafe / unbounded / out-of-range fields are sanitized or omitted.
+	longProvider := strings.Repeat("x", 100) + "\ninjected=1"
+	neg := -0.5
+	bad := decisionLine("openrouter", stream.DecisionTiming{
+		Transport: "http",
+		Planning:  "none",
+		Model:     "bad model\nforged=1",
+		Provider:  longProvider,
+		CostUSD:   &neg,
+		Outcome:   "completed",
+	})
+	if strings.ContainsAny(bad, "\r\n") {
+		t.Fatalf("log line broke across lines: %q", bad)
+	}
+	if !strings.Contains(bad, "model=unspecified ") {
+		t.Fatalf("unsafe model not sanitized: %s", bad)
+	}
+	if strings.Contains(bad, "cost_usd=") {
+		t.Fatalf("negative cost leaked: %s", bad)
+	}
+	if !strings.Contains(bad, `provider="`+strings.Repeat("x", 64)+`…"`) {
+		t.Fatalf("provider not bounded/sanitized: %s", bad)
+	}
+}

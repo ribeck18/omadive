@@ -129,7 +129,7 @@ func TestFastLoopIdenticalDisplayAfterActionIsNew(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.mu.Lock()
-			waited := s.turn.recovery.stalled
+			waited := s.turn.recovery.stalled()
 			s.mu.Unlock()
 			if waited == tc.fresh {
 				t.Errorf("waited for a screen change: %v", waited)

@@ -10,9 +10,18 @@ import (
 	"time"
 )
 
+// SessionConfig configures a direct or OpenRouter streaming session.
 type SessionConfig struct {
 	APIKey            string
 	Model             string
+	BaseURL           string   // OpenRouter API base URL (default https://openrouter.ai/api/v1)
+	STTProvider       string   // OpenRouter STT backend: "inworld" | "local" | "deepgram"
+	DeepModel         string   // OpenRouter escalation model (defaults to Model)
+	Reasoning         string   // OpenRouter normal reasoning effort: none|low|medium|high
+	DeepReasoning     string   // OpenRouter escalation reasoning effort: none|low|medium|high
+	ProviderSort      string   // OpenRouter provider sort: latency|throughput|price|""
+	RoutingID         string   // daemon-scoped opaque ID used to derive per-model sticky session_id
+	ProviderOrder     []string // OpenRouter explicit provider slugs to try first (overrides sort)
 	SystemPrompt      string
 	Tools             []ToolDecl
 	VoiceReply        bool    // Gemini playback only
@@ -68,6 +77,7 @@ type Event struct {
 	Live         uint64          // live response revision, zero for ordinary responses
 	LiveText     string          // wording used by an automatic steering continuation
 	Args         json.RawMessage // complete arguments for one call
+	rawLine      string          // validated original plaintext fast-loop command line, when safe to reuse
 	MoreInBatch  bool            // more tool calls follow in the same provider response
 	Typing       *TextStream     // type call whose text is still being written. Args are empty
 	Continues    bool            // EventSpeechStart: the user resumed an unfinished request
@@ -98,21 +108,25 @@ type DecisionTiming struct {
 	Dropped     string // why a decision made during speech was not used
 	DrainCause  string // "cancelled" or "failed" on a look that ended before its usage arrived, and on its later "drained" report
 
-	// Observed token usage reported by OpenAI. Nil means omitted by the response.
+	// Observed token usage reported by OpenAI or OpenRouter. Nil means omitted by the response.
 	InputTokens      *int
 	OutputTokens     *int
 	CachedTokens     *int
 	CacheWriteTokens *int
 	ReasoningTokens  *int
 	TotalTokens      *int
+	Model            string   // actual model ID when reported/overridden (OpenRouter)
+	Provider         string   // upstream provider when reported (OpenRouter)
+	CostUSD          *float64 // actual request cost in USD when reported (OpenRouter)
 
 	// Set for OnDecision only.
-	Revision uint64        // zero for final or typed work
-	Words    string        // what the user had said when it was made
-	Outcome  string        // "completed", "cancelled" or "failed". Only usage: "drained", "prefill" or "retry"
-	Reason   string        // why it was cancelled or failed
-	Calls    []string      // names of the tools it called
-	First    time.Duration // until the first call or typed text, zero if none
+	Revision   uint64        // zero for final or typed work
+	Words      string        // what the user had said when it was made
+	Outcome    string        // "completed", "cancelled" or "failed". Only usage: "drained", "prefill" or "retry"
+	Reason     string        // why it was cancelled or failed
+	Calls      []string      // names of the tools it called
+	First      time.Duration // until the first call or typed text, zero if none
+	Relaunched bool          // true when OpenRouter explicit escalate immediately starts another look
 }
 
 // HasUsage distinguishes zero tokens from missing provider data.
@@ -229,13 +243,17 @@ func NewProvider(name string) (Provider, error) {
 		return Gemini{}, nil
 	case "openai":
 		return OpenAI{}, nil
+	case "openrouter":
+		return OpenRouter{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported streaming provider %q", name)
 	}
 }
 
-// Validate checks both authentication and model setup without sending media.
-// OpenAI is checked by OpenAI.Validate.
+// Validate checks provider access without sending media.
+// OpenAI checks transcription and Responses model setup via OpenAI.Validate.
+// OpenRouter checks API key authentication via OpenRouter.Validate (GET /key),
+// not Inworld realtime or model access.
 func Validate(ctx context.Context, name string, cfg SessionConfig) error {
 	p, err := NewProvider(name)
 	if err != nil {
@@ -243,6 +261,9 @@ func Validate(ctx context.Context, name string, cfg SessionConfig) error {
 	}
 	if o, ok := p.(OpenAI); ok {
 		return o.Validate(ctx, cfg)
+	}
+	if r, ok := p.(OpenRouter); ok {
+		return r.Validate(ctx, cfg)
 	}
 	s, err := p.Connect(ctx, cfg)
 	if err != nil {

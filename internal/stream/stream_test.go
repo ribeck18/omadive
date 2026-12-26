@@ -17,13 +17,16 @@ import (
 )
 
 func TestStreamProviderSelection(t *testing.T) {
-	for _, name := range []string{"gemini", "openai"} {
+	for _, name := range []string{"gemini", "openai", "openrouter"} {
 		if p, err := NewProvider(name); err != nil || p == nil {
 			t.Fatalf("%s: %v, %v", name, p, err)
 		}
 	}
+	if _, err := NewProvider("unknown"); err == nil {
+		t.Fatal("unknown provider should be rejected")
+	}
 	if err := Validate(t.Context(), "openrouter", SessionConfig{}); err == nil {
-		t.Fatal("OpenRouter should stay on its own HTTP path")
+		t.Fatal("OpenRouter Validate without API key should fail")
 	}
 }
 

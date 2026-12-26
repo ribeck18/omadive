@@ -168,7 +168,26 @@ func Unchanged(before, after *screen.Shot, nx, ny float64) bool {
 	return unchanged(before, after, nx, ny, decode)
 }
 
+// Similar compares the target patch like Unchanged, but tolerates tiny
+// compression/quantization noise (up to 2 levels per channel) and a narrow
+// blinking text caret (1-2 logical pixels wide plus JPEG ringing) while
+// rejecting shifted labels, changed icons, popups, and whole-control shade
+// shifts. Use Unchanged for irreversible buttons and icons.
+func Similar(before, after *screen.Shot, nx, ny float64) bool {
+	return similar(before, after, nx, ny, decode)
+}
+
 func unchanged(before, after *screen.Shot, nx, ny float64, decode func(*screen.Shot) image.Image) bool {
+	return comparePatch(before, after, nx, ny, decode, func(a, b image.Image, patch image.Rectangle, _ float64) bool {
+		return patchEqual(a, b, patch)
+	})
+}
+
+func similar(before, after *screen.Shot, nx, ny float64, decode func(*screen.Shot) image.Image) bool {
+	return comparePatch(before, after, nx, ny, decode, patchSimilar)
+}
+
+func comparePatch(before, after *screen.Shot, nx, ny float64, decode func(*screen.Shot) image.Image, match func(a, b image.Image, patch image.Rectangle, lw float64) bool) bool {
 	if before == nil || after == nil || before.Monitor != after.Monitor ||
 		before.Width <= 0 || before.Height <= 0 ||
 		before.Width != after.Width || before.Height != after.Height ||
@@ -201,7 +220,108 @@ func unchanged(before, after *screen.Shot, nx, ny float64, decode func(*screen.S
 	if b == nil || b.Bounds() != bounds {
 		return false
 	}
-	return patchEqual(a, b, patch)
+	return match(a, b, patch, lw)
+}
+
+func absDiffU8(a, b uint8) int {
+	if a > b {
+		return int(a - b)
+	}
+	return int(b - a)
+}
+
+func pixelDiff(a, b image.Image, x, y int) (luma, maxCh int) {
+	if ia, ok := a.(*image.YCbCr); ok {
+		if ib, ok := b.(*image.YCbCr); ok {
+			dy := absDiffU8(ia.Y[ia.YOffset(x, y)], ib.Y[ib.YOffset(x, y)])
+			ac, bc := ia.COffset(x, y), ib.COffset(x, y)
+			dc := max(absDiffU8(ia.Cb[ac], ib.Cb[bc]), absDiffU8(ia.Cr[ac], ib.Cr[bc]))
+			return dy, max(dy, dc)
+		}
+	}
+	if ia, ok := a.(*image.RGBA); ok {
+		if ib, ok := b.(*image.RGBA); ok {
+			ai, bi := ia.PixOffset(x, y), ib.PixOffset(x, y)
+			d := max(
+				absDiffU8(ia.Pix[ai], ib.Pix[bi]),
+				absDiffU8(ia.Pix[ai+1], ib.Pix[bi+1]),
+				absDiffU8(ia.Pix[ai+2], ib.Pix[bi+2]),
+				absDiffU8(ia.Pix[ai+3], ib.Pix[bi+3]),
+			)
+			return d, d
+		}
+	}
+	if ia, ok := a.(*image.Gray); ok {
+		if ib, ok := b.(*image.Gray); ok {
+			d := absDiffU8(ia.Pix[ia.PixOffset(x, y)], ib.Pix[ib.PixOffset(x, y)])
+			return d, d
+		}
+	}
+	r1, g1, b1, a1 := a.At(x, y).RGBA()
+	r2, g2, b2, a2 := b.At(x, y).RGBA()
+	d := max(
+		absDiffU8(uint8(r1>>8), uint8(r2>>8)),
+		absDiffU8(uint8(g1>>8), uint8(g2>>8)),
+		absDiffU8(uint8(b1>>8), uint8(b2>>8)),
+		absDiffU8(uint8(a1>>8), uint8(a2>>8)),
+	)
+	return d, d
+}
+
+func patchSimilar(a, b image.Image, patch image.Rectangle, lw float64) bool {
+	if patch.Empty() {
+		return false
+	}
+	if patchEqual(a, b, patch) {
+		return true
+	}
+	n := patch.Dx() * patch.Dy()
+	var maxD, sumY, gt2, gt8, gt24 int
+	minX8, maxX8 := patch.Max.X, patch.Min.X-1
+	minX24, maxX24 := patch.Max.X, patch.Min.X-1
+
+	for y := patch.Min.Y; y < patch.Max.Y; y++ {
+		for x := patch.Min.X; x < patch.Max.X; x++ {
+			dy, d := pixelDiff(a, b, x, y)
+			sumY += dy
+			if d > maxD {
+				maxD = d
+			}
+			if d > 2 {
+				gt2++
+			}
+			if d > 8 {
+				gt8++
+				minX8 = min(minX8, x)
+				maxX8 = max(maxX8, x)
+			}
+			if d > 24 {
+				gt24++
+				minX24 = min(minX24, x)
+				maxX24 = max(maxX24, x)
+			}
+		}
+	}
+
+	// Tiny quantization/compression noise without a uniform shade shift.
+	if maxD <= 2 || (maxD <= 6 && gt2*100 <= n*25 && sumY <= n*2) {
+		return true
+	}
+
+	// Narrow vertical blinking caret (1-2 logical pixels wide) plus its JPEG
+	// 8x8 ringing halo. Shifted labels, changed glyphs, checkboxes, and popups
+	// either span wider horizontally or alter a larger share of the patch.
+	w := float64(a.Bounds().Dx())
+	spanLg := func(mn, mx int) float64 {
+		if mx < mn {
+			return 0
+		}
+		return float64(mx-mn+1) * lw / w
+	}
+	if gt24 > 0 {
+		return gt24*100 <= n*5 && gt8*100 <= n*15 && spanLg(minX24, maxX24) <= 6.0
+	}
+	return gt8 > 0 && gt8*100 <= n*5 && spanLg(minX8, maxX8) <= 6.0
 }
 
 func patchEqual(a, b image.Image, patch image.Rectangle) bool {

@@ -143,6 +143,7 @@ func does(link string, lines ...string) func(decision) responseOutput {
 				panic(err)
 			}
 			e.ID = newCommandCallID()
+			e.rawLine = fastOriginalLine(e.Name, line)
 			if text, ok := strings.CutPrefix(line, plainTypePrefix); ok {
 				if e.Typing = d.sink.typing(e.ID); e.Typing != nil {
 					e.Typing.Append(text)
@@ -533,7 +534,7 @@ func TestFastLoopStillScreenAfterActionKeepsTimer(t *testing.T) {
 		if r := p.turn.round; r == nil || r.looked || r.recoveryTimer == nil {
 			t.Error("not waiting for the action to show")
 		}
-		p.turn.work.futile = true // the most that could call for an extra look
+		p.turn.recovery.outcome = outcomeFailed // the most that could call for an extra look
 		p.mu.Unlock()
 		for range 4 {
 			time.Sleep(fastRecoveryDelay / 5)
@@ -568,6 +569,7 @@ func TestFastLoopWaitAfterActionWithoutEffect(t *testing.T) {
 	for _, c := range []struct{ name, line, result, why string }{
 		{"scroll", "scroll down", "Scrolled, but nothing on screen moved.", "no effect"},
 		{"click", "click Save", "ERROR: Save not found", "failed"},
+		{"click", "click Save", "click dispatched", "unchanged screen"},
 	} {
 		why, result := c.why, c.result
 		t.Run(why, func(t *testing.T) {
@@ -579,12 +581,27 @@ func TestFastLoopWaitAfterActionWithoutEffect(t *testing.T) {
 			r.effort("low")
 			r.ran(c.name, result)
 			wantNone(t, "recovery", lastMessage(t, r.look(waits).request.Input), nudged)
-			r.effort("low")
+			m1 := receive(t, r.decisions)
+			if m1.Effort != "low" || !m1.Relaunched {
+				t.Fatalf("first yield decision = %+v, want effort=low Relaunched=true", m1)
+			}
 			wantAll(t, "extra look", lastMessage(t, r.look(waits).request.Input), nudged, "failed or had no effect")
-			r.effort("low")
+			m2 := receive(t, r.decisions)
+			if m2.Effort != "low" || m2.Dropped != "stalled" {
+				t.Fatalf("second yield decision = %+v, want effort=low Dropped=stalled", m2)
+			}
 			r.noLook("asked once")
 			if r.finished() {
 				t.Fatal("gave up silently")
+			}
+			if why == "unchanged screen" {
+				// A late screen change clears the stalled state so a subsequent wait watches normally.
+				r.frame("moved")
+				r.look(waits)
+				m3 := receive(t, r.decisions)
+				if m3.Dropped != "yield" || m3.Relaunched {
+					t.Fatalf("post-move yield decision = %+v, want Dropped=yield Relaunched=false", m3)
+				}
 			}
 		})
 	}
@@ -657,8 +674,20 @@ func TestFormatFastActionKeepsTypedText(t *testing.T) {
 		{"streamed", Event{Name: "type", Typing: streamed}, `type one\n\ttwo \\ three`},
 		{"complete", Event{Name: "type", Args: json.RawMessage(`{"text":"one\ntwo"}`)}, `type one\ntwo`},
 		{"submitted", Event{Name: "type", Args: json.RawMessage(`{"text":"hi","submit":true}`)}, `type hi\n`},
-		{"other", Event{Name: "key", Args: json.RawMessage(`{"combo":"Return"}`)}, `key {"combo":"Return"}`},
-		{"no arguments", Event{Name: "done", Args: json.RawMessage(`{}`)}, "done"},
+		{"key", Event{Name: "key", Args: json.RawMessage(`{"combo":"Return"}`)}, "key Return"},
+		{"key repeat", Event{Name: "key", Args: json.RawMessage(`{"combo":"Right","count":66}`)}, "key Right 66"},
+		{"launch local", Event{Name: "launch", Args: json.RawMessage(`{"app":"Spotify","last":true}`)}, "launch Spotify"},
+		{"open url local", Event{Name: "open_url", Args: json.RawMessage(`{"url":"github.com/org/Repo","last":true}`)}, "open github.com/org/Repo"},
+		{"yield", Event{Name: "yield", Args: json.RawMessage(`{}`)}, "wait"},
+		{"escalate", Event{Name: "escalate", Args: json.RawMessage(`{}`)}, "escalate"},
+		{"reply", Event{Name: "reply", Args: json.RawMessage(`{"text":"All good\nclick 1 2"}`)}, "say All good click 1 2"},
+		{"done", Event{Name: "done", Args: json.RawMessage(`{}`)}, "done"},
+		{"done say", Event{Name: "done", Args: json.RawMessage(`{"say":"Finished\nextra"}`)}, "done Finished extra"},
+		{"raw alias reused", Event{Name: "key", Args: json.RawMessage(`{"combo":"ctrl+c"}`), rawLine: "keys ctrl+c"}, "keys ctrl+c"},
+		{"raw trailing space preserved", Event{Name: "clipboard", Args: json.RawMessage(`{"text":"hi  "}`), rawLine: "copy hi  "}, "copy hi  "},
+		{"unsafe raw newline ignored", Event{Name: "key", Args: json.RawMessage(`{"combo":"Return"}`), rawLine: "key Return\nclick 1 2"}, "key Return"},
+		{"type ignores raw line", Event{Name: "type", Args: json.RawMessage(`{"text":"actual"}`), rawLine: "type stale"}, "type actual"},
+		{"unknown never emits json", Event{Name: "mystery", Args: json.RawMessage(`{"x":1}`)}, ""},
 	} {
 		if got := formatFastAction(tc.e); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
@@ -668,6 +697,165 @@ func TestFormatFastActionKeepsTypedText(t *testing.T) {
 	if len(got) > maxFastActionRunes+100 || !strings.HasPrefix(got, "type aaa") || !strings.HasSuffix(got, "aEND") || !strings.Contains(got, "[3 characters left out]") {
 		t.Errorf("clipped to %d bytes ending in %q", len(got), got[len(got)-10:])
 	}
+
+	// Overlong raw escaped-text commands clip decoded text before escaping so escapes never split.
+	longEscapes := strings.Repeat("\n", maxFastActionRunes+4)
+	b, _ := json.Marshal(struct {
+		Text string `json:"text"`
+	}{Text: longEscapes})
+	clippedCopy := formatFastAction(Event{
+		Name:    "clipboard",
+		Args:    b,
+		rawLine: "copy " + strings.Repeat(`\n`, maxFastActionRunes+4),
+	})
+	if !strings.HasPrefix(clippedCopy, `copy \n`) || !strings.HasSuffix(clippedCopy, `\n`) || !strings.Contains(clippedCopy, "[4 characters left out]") || strings.ContainsAny(clippedCopy, "\r\n\x00") {
+		t.Errorf("bad clipped copy: prefix=%q suffix=%q", clippedCopy[:min(30, len(clippedCopy))], clippedCopy[max(0, len(clippedCopy)-30):])
+	}
+
+	// Overlong raw non-escaped commands keep their verb and clip the argument instead of dropping history.
+	longShell := "shell echo " + long
+	clippedShell := formatFastAction(Event{Name: "shell", rawLine: longShell})
+	if !strings.HasPrefix(clippedShell, "shell echo aaa") || !strings.HasSuffix(clippedShell, "aEND") || !strings.Contains(clippedShell, "characters left out]") {
+		t.Errorf("bad clipped shell: prefix=%q suffix=%q", clippedShell[:min(30, len(clippedShell))], clippedShell[max(0, len(clippedShell)-30):])
+	}
+}
+
+func TestFastHistoryPlaintextAcrossInterruptFollowUpLocalAndRefusal(t *testing.T) {
+	assistantContents := func(items []any) []string {
+		var out []string
+		for _, item := range items {
+			b, err := json.Marshal(item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(b, &m) == nil && m.Role == "assistant" {
+				out = append(out, m.Content)
+			}
+		}
+		return out
+	}
+
+	t.Run("interrupted streamed typing and follow-up request replay plaintext lines", func(t *testing.T) {
+		r := newFastRig(t)
+		r.s.parseCommand = func(line string) (Event, error) {
+			trimmed := strings.TrimLeft(line, " \t")
+			switch {
+			case strings.TrimSpace(trimmed) == "":
+				return Event{}, nil
+			case strings.HasPrefix(trimmed, "click "):
+				return Event{Kind: EventToolCall, Name: "click", Args: json.RawMessage(`{"x":10,"y":20,"label":"Note"}`)}, nil
+			case strings.HasPrefix(trimmed, "drag "):
+				return Event{Kind: EventToolCall, Name: "drag", Args: json.RawMessage(`{"x1":1,"y1":2,"x2":3,"y2":4}`)}, nil
+			case strings.HasPrefix(trimmed, "keys "):
+				return Event{Kind: EventToolCall, Name: "key", Args: json.RawMessage(`{"combo":"ctrl+a"}`)}, nil
+			case strings.HasPrefix(trimmed, "copy "):
+				b, _ := json.Marshal(map[string]string{"text": strings.TrimPrefix(trimmed, "copy ")})
+				return Event{Kind: EventToolCall, Name: "clipboard", Args: b}, nil
+			case strings.HasPrefix(trimmed, "type "):
+				return Event{Kind: EventToolCall, Name: "type", Args: marshalTypeArgs(strings.TrimPrefix(trimmed, "type "))}, nil
+			default:
+				return testFastParser(trimmed)
+			}
+		}
+
+		if err := r.s.SendText(r.s.ctx, "draft note"); err != nil {
+			t.Fatal(err)
+		}
+		hold := make(chan struct{})
+		streamed := make(chan struct{})
+		r.look(func(d decision) responseOutput {
+			cr := newCommandReader(r.s.parseCommand, d.sink)
+			if err := cr.feed("  click 10 20 Note\ndrag 1 2 3 4\nkeys ctrl+a\ncopy keep  \ntype partial"); err != nil {
+				t.Errorf("feed: %v", err)
+			}
+			close(streamed)
+			<-hold
+			cr.abort(context.Canceled)
+			return responseOutput{begun: cr.begun()}
+		})
+		<-streamed
+		for range 4 {
+			ev := fastWaitEvent(t, r.s, EventToolCall)
+			r.ack(ev, "ok")
+		}
+		_ = fastWaitEvent(t, r.s, EventToolCall) // partial streamed type left pending on interrupt
+
+		// Start a follow-up request while the first turn is mid-stream, archiving the interrupted batch.
+		if err := r.s.SendText(r.s.ctx, "actually open settings"); err != nil {
+			t.Fatal(err)
+		}
+		close(hold)
+		d2 := r.look(does("", "done"))
+		r.ran("done", "ok")
+		fastWaitEvent(t, r.s, EventTurnEnd)
+
+		got := assistantContents(d2.request.Input)
+		want := "click 10 20 Note\ndrag 1 2 3 4\nkeys ctrl+a\ncopy keep  \ntype partial"
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("archived assistant history = %#v, want [%q]", got, want)
+		}
+	})
+
+	t.Run("local command without original model line replays plaintext", func(t *testing.T) {
+		r := newFastRig(t)
+		r.s.localCommand = func(words string) (Event, bool) {
+			if strings.Contains(strings.ToLower(words), "spotify") {
+				return Event{Kind: EventToolCall, Name: "launch", Args: json.RawMessage(`{"app":"Spotify","last":true}`)}, true
+			}
+			return Event{}, false
+		}
+		if err := r.s.SendText(r.s.ctx, "open Spotify"); err != nil {
+			t.Fatal(err)
+		}
+		ev := fastWaitEvent(t, r.s, EventToolCall)
+		fastWaitEvent(t, r.s, EventTurnEnd)
+		r.ack(ev, "launched Spotify")
+		fastWaitEvent(t, r.s, EventTurnEnd)
+
+		if err := r.s.SendText(r.s.ctx, "play liked songs"); err != nil {
+			t.Fatal(err)
+		}
+		d := r.look(does("", "done"))
+		r.ran("done", "ok")
+		fastWaitEvent(t, r.s, EventTurnEnd)
+
+		got := assistantContents(d.request.Input)
+		if len(got) != 1 || got[0] != "launch Spotify" {
+			t.Fatalf("follow-up assistant history after local command = %#v, want [\"launch Spotify\"]", got)
+		}
+	})
+
+	t.Run("multiline refusal reply is stored as single-line say command", func(t *testing.T) {
+		r := newFastRig(t)
+		if err := r.s.SendText(r.s.ctx, "do unsafe thing"); err != nil {
+			t.Fatal(err)
+		}
+		r.look(func(decision) responseOutput {
+			return responseOutput{text: "I cannot assist with that.\nclick 10 20\n"}
+		})
+		replyEv := fastWaitEvent(t, r.s, EventReply)
+		if replyEv.Text != "I cannot assist with that.\nclick 10 20\n" {
+			t.Fatalf("unexpected reply event: %q", replyEv.Text)
+		}
+		fastWaitEvent(t, r.s, EventTurnEnd)
+
+		if err := r.s.SendText(r.s.ctx, "what now"); err != nil {
+			t.Fatal(err)
+		}
+		d := r.look(does("", "done"))
+		r.ran("done", "ok")
+		fastWaitEvent(t, r.s, EventTurnEnd)
+
+		got := assistantContents(d.request.Input)
+		want := "say I cannot assist with that. click 10 20"
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("follow-up assistant history after refusal = %#v, want [%q]", got, want)
+		}
+	})
 }
 
 // midway starts a decision on final words that has typed something, and
@@ -833,4 +1021,105 @@ func TestFastLoopStepLimitOnStaleCall(t *testing.T) {
 		t.Fatalf("not released: %+v", e)
 	}
 	r.noLook("stopped")
+}
+
+func TestWatchingRoundDoesNotSwallowLaterSpeech(t *testing.T) {
+	newWatchScript := func(t *testing.T) *lookScript {
+		p := scriptLooks(t)
+		p.ctx, p.cancel = context.WithCancel(t.Context())
+		t.Cleanup(p.cancel)
+		return p
+	}
+
+	t.Run("unrelated speech after watch window starts fresh", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newWatchScript(t)
+			p.moveScreen()
+			fastSpeakStart(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			fastSpeakCommit(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u1", "murmur")
+			p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+			p.yield(receive(t, p.looks))
+
+			// Even if an animated screen triggers later yields, no action happened.
+			time.Sleep(8 * time.Second)
+			p.moveScreen()
+			p.yield(receive(t, p.looks))
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+
+			fastSpeakStart(t, p.openAISession, "u2")
+			start := fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			if start.Continues || start.Words != "" {
+				t.Fatalf("stale watch swallowed new speech: %+v", start)
+			}
+			fastSpeakCommit(t, p.openAISession, "u2")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u2", "close the terminal")
+			p.must(p.FinalizeSpeech(p.ctx, "u2", "", ""))
+			next := receive(t, p.looks)
+			if next.words != "close the terminal" {
+				t.Fatalf("words = %q, want %q", next.words, "close the terminal")
+			}
+			p.yield(next)
+		})
+	})
+
+	t.Run("short pause after yield still continues", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newWatchScript(t)
+			p.moveScreen()
+			fastSpeakStart(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			fastSpeakCommit(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u1", "open settings")
+			p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+			p.yield(receive(t, p.looks))
+
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+
+			fastSpeakStart(t, p.openAISession, "u2")
+			start := fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			if !start.Continues || start.Words != "open settings" {
+				t.Fatalf("short pause did not continue: %+v", start)
+			}
+			fastSpeakCommit(t, p.openAISession, "u2")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u2", "and enable dark mode")
+			p.must(p.FinalizeSpeech(p.ctx, "u2", "", ""))
+			next := receive(t, p.looks)
+			if next.words != "open settings and enable dark mode" {
+				t.Fatalf("words = %q", next.words)
+			}
+			p.yield(next)
+		})
+	})
+
+	t.Run("long silent watch is not cut off before screen changes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newWatchScript(t)
+			p.moveScreen()
+			fastSpeakStart(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechStart)
+			fastSpeakCommit(t, p.openAISession, "u1")
+			fastWaitEvent(t, p.openAISession, EventSpeechEnd)
+			fastSpeakFinal(t, p.openAISession, "u1", "click open when the download finishes")
+			p.must(p.FinalizeSpeech(p.ctx, "u1", "", ""))
+			p.yield(receive(t, p.looks))
+
+			time.Sleep(20 * time.Minute)
+			synctest.Wait()
+
+			p.moveScreen()
+			wake := receive(t, p.looks)
+			if wake.words != "click open when the download finishes" {
+				t.Fatalf("wake words = %q", wake.words)
+			}
+			p.yield(wake)
+		})
+	})
 }

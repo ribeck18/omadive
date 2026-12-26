@@ -29,7 +29,7 @@ so a retried request cannot toggle it accidentally.
 Omitting `enabled` toggles the current state. `always_on` is an alias for
 `live`, and `cancel` is an alias for `stop`. These settings apply to the
 current daemon. On the next start, listening defaults to enabled unless
-`always_live = false` for direct providers or `always_on = false` for OpenRouter.
+`always_live = false` for OpenAI or `always_on = false` for OpenRouter.
 
 Clients upgrading from the earlier v1 interface should stop sending
 `ptt_start`, `ptt_stop` and `wake`. Read `enabled` in toggle replies. The
@@ -50,8 +50,11 @@ client counts as an available renderer. Every subscriber can see the events.
 
 ### Status object
 
-A direct session can remain connected and listening between tasks. For
-example, a still desktop can produce this status.
+Both OpenAI and OpenRouter run direct sessions that can remain connected
+and listening between tasks. For example, a still desktop on OpenAI can
+produce this status (OpenRouter uses the same shape with
+`"provider": "openrouter"`, `"stt": "inworld"|"local"|"deepgram"`, both
+`"always_live"` and `"always_on"` mirrored, and no `"usage"`).
 
 ```json
 {
@@ -80,24 +83,32 @@ example, a still desktop can produce this status.
 
 - `state` describes activity (`idle`, `listening`, `transcribing`, `thinking`,
   `acting`, `paused` or `error`). `since` is the start of that state in Unix milliseconds.
-  A task in `paused` is temporarily suspended by pointer activity. It
-  can resume after two seconds of stillness and a fresh screen capture.
-  The microphone may **still be live**. Use the listening fields below
-  to distinguish mouse control from a disabled microphone.
-- Check `always_live` for OpenAI or `always_on` for OpenRouter
-  to display the listening switch. The optional `stt` field identifies
-  speech recognition. `hearing` indicates speech in progress on OpenRouter.
-- `stream_connected` and `stream_fps` describe the direct connection and
-  recent frame rate. A typed request while paused can send text and images
-  with `stream_connected: true` and `always_live: false`. Zero FPS alone
-  says nothing about microphone sharing.
+  A task in `paused` is temporarily suspended by pointer activity on either
+  OpenAI or OpenRouter. It can resume after two seconds of stillness and a
+  fresh screen capture. The microphone may **still be live**. Use the
+  listening fields below to distinguish mouse control from a disabled microphone.
+- Listening switch fields: OpenAI sets `always_live`. OpenRouter retains
+  `always_on` in config and mirrors **both** `always_live` and `always_on`
+  in status snapshots. Legacy OpenRouter daemons set only `always_on`
+  (leaving `always_live: false` and `stream_connected: false`).
+- `stt` is an optional string identifying speech recognition. For OpenRouter
+  it reports `"inworld"` (realtime alpha default), `"local"` (on-device
+  Parakeet) or `"deepgram"`. OpenAI can report a direct transport label such
+  as `"direct (PCM)"` or leave it empty. `hearing` indicates speech in
+  progress when reported by local or legacy speech detection.
+- `stream_connected` and `stream_fps` describe the direct session connection
+  and recent frame rate for both OpenAI and OpenRouter. A typed request
+  while paused can send text and images with `stream_connected: true` and
+  listening disabled (`always_live: false`, `always_on: false`) without
+  sharing microphone audio. Zero FPS alone says nothing about microphone sharing.
 - `ready` reports setup readiness. Use `error` for failure details and
   `step` for the current task step. `pill` describes companion appearance.
-- OpenAI status can include `usage`, an in-memory estimate since daemon
-  startup. `session_usd` includes `canceled_usd` and `speech_usd`.
-  `active_per_min` divides this total by active task minutes. Treat it
-  as unavailable when `active_seconds` is zero. `session_seconds` also
-  includes idle and paused time. `incomplete` flags unknown charges and
+- OpenAI status only can include `usage`, an in-memory estimate since daemon
+  startup. It is omitted for OpenRouter. Clients must not display OpenAI
+  cost estimates for OpenRouter. `session_usd` includes `canceled_usd` and
+  `speech_usd`. `active_per_min` divides this total by active task minutes.
+  Treat it as unavailable when `active_seconds` is zero. `session_seconds`
+  also includes idle and paused time. `incomplete` flags unknown charges and
   `missing` counts unresolved reports. Late usage can change both.
 - Inside `usage`, `input_tokens` includes `cached_tokens` and
   `cache_write_tokens`. `decisions` excludes previews, warmups, retries

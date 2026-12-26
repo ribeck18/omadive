@@ -400,9 +400,18 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 		r.publishPointMismatch(ctx, shot, x, y, gx, gy, current)
 		return errTargetChanged
 	}
-	// Decode the model's frame while the fresh one is being captured.
+	// Use the latest confirmed reference frame for plain clicks in a
+	// multi-step reply; irreversible buttons and icons always check saw.
+	ref := saw
+	if !needsCheck && j.batch != nil && j.batch.ref != nil &&
+		j.batch.ref.Monitor == saw.Monitor &&
+		j.batch.ref.Width == saw.Width && j.batch.ref.Height == saw.Height &&
+		!staleTimestamp(saw, j.batch.ref) {
+		ref = j.batch.ref
+	}
+	// Decode the reference frame while the fresh one is being captured.
 	spot := grounding.NewSpot(x, y)
-	go spot.Decode(saw)
+	go spot.Decode(ref)
 	drawn, _ := r.Hands.Pointer.(deferredCursor)
 	if drawn != nil {
 		// Move only the drawing until the fresh frame confirms the point.
@@ -421,7 +430,16 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if !spot.Unchanged(saw, before) {
+	if ref != saw && staleTimestamp(ref, before) {
+		return "", errTargetChanged
+	}
+	matched := false
+	if needsCheck {
+		matched = spot.Unchanged(saw, before)
+	} else {
+		matched = spot.Similar(ref, before) || r.allowBatchChange(j.batch, spot, ref, before, w, outside, gx, gy)
+	}
+	if !matched {
 		return "", mismatch(before)
 	}
 	if r.underOverlay(before, gx, gy) {
@@ -554,8 +572,158 @@ func (r *streamRun) clickPointFirst(j *streamJob, x, y float64) (string, error) 
 	if _, err := r.Hands.exec(ctx, a, before, beforePress); err != nil {
 		return "", err
 	}
+	if j.batch != nil {
+		if !outside {
+			j.batch.window, j.batch.windowSet = w, true
+		} else if moved != nil {
+			j.batch.window, j.batch.windowSet = moved, true
+		} else {
+			j.batch.window, j.batch.windowSet = nil, false
+		}
+		j.batch.ref = before
+		j.batch.ownNonDraw = false
+		j.batch.canvasErased = false
+	}
 	j.action = a
 	return "click dispatched", nil
+}
+
+// needsBatchWindow reports whether an action can later justify a changed click
+// patch via allowBatchChange and does not already query FocusedWindow itself.
+func needsBatchWindow(a Action) bool {
+	switch a.Op {
+	case "draw", "drag", "type", "move", "double_click", "right_click", "middle_click", "hold_button", "hold_key":
+		return true
+	case "key":
+		return a.Count <= 1
+	}
+	return false
+}
+
+func (b *streamBatch) recordOwnStep(a Action, ref *screen.Shot) {
+	if b == nil {
+		return
+	}
+	switch a.Op {
+	case "draw":
+		b.ownVisual = true
+		if strings.EqualFold(strings.TrimSpace(a.Text), "clear") {
+			b.drawnClear = true
+		} else if a.X != nil && a.Y != nil && a.EndX != nil && a.EndY != nil && ref != nil {
+			b.drawn = append(b.drawn, globalSpanRect(ref, *a.X, *a.Y, *a.EndX, *a.EndY, 24))
+		}
+	case "drag":
+		b.ownVisual = true
+		b.ownNonDraw = true
+		if a.X != nil && a.Y != nil && a.EndX != nil && a.EndY != nil && ref != nil {
+			b.dragged = append(b.dragged, globalSpanRect(ref, *a.X, *a.Y, *a.EndX, *a.EndY, 48))
+		}
+	case "click", "double_click", "right_click", "middle_click", "hold_button":
+		b.ownVisual = true
+		b.ownNonDraw = true
+		if a.Op == "right_click" || a.Button == input.Right {
+			b.ownBlocked = true
+		}
+	case "type", "move":
+		b.ownVisual = true
+		b.ownNonDraw = true
+	case "key", "hold_key":
+		b.ownVisual = true
+		b.ownNonDraw = true
+		has := comboKeys(a.Keys)
+		alt, ctrl := has("alt", "alt_r"), has("ctrl", "ctrl_r")
+		if has("pageup", "pagedown", "f5") || alt && has("left", "right") || ctrl && has("r", "w") {
+			b.ownBlocked = true
+		}
+		if has("delete", "backspace") {
+			b.canvasErased = true
+		}
+	case "scroll", "open_url", "browser_navigate", "browser_new_window", "launch",
+		"omarchy", "shell", "browser_click", "browser_type", "monitor":
+		b.ownBlocked = true
+	}
+}
+
+func globalSpanRect(s *screen.Shot, x1, y1, x2, y2 float64, pad int) image.Rectangle {
+	gx1, gy1 := s.ToGlobalNorm(x1, y1)
+	gx2, gy2 := s.ToGlobalNorm(x2, y2)
+	return image.Rect(
+		int(math.Floor(min(gx1, gx2)))-pad,
+		int(math.Floor(min(gy1, gy2)))-pad,
+		int(math.Ceil(max(gx1, gx2)))+pad,
+		int(math.Ceil(max(gy1, gy2)))+pad,
+	)
+}
+
+func globalToImageRect(s *screen.Shot, r image.Rectangle, imgPad int) image.Rectangle {
+	x0, y0 := s.FromGlobal(float64(r.Min.X), float64(r.Min.Y))
+	x1, y1 := s.FromGlobal(float64(r.Max.X), float64(r.Max.Y))
+	return image.Rect(
+		int(math.Floor(x0))-imgPad,
+		int(math.Floor(y0))-imgPad,
+		int(math.Ceil(x1))+imgPad,
+		int(math.Ceil(y1))+imgPad,
+	)
+}
+
+func rectsOverlap(rects []image.Rectangle, box image.Rectangle) bool {
+	for _, r := range rects {
+		if r.Overlaps(box) {
+			return true
+		}
+	}
+	return false
+}
+
+// allowBatchChange decides whether a plain click's changed patch is explained
+// by Omadive's own earlier in-window steps in the same reply rather than a
+// navigation, list reflow, popup, or window change.
+func (r *streamRun) allowBatchChange(b *streamBatch, spot *grounding.Spot, ref, before *screen.Shot, w *hypr.Window, outside bool, gx, gy float64) bool {
+	if b == nil || !b.ownVisual || b.unseen || b.ownBlocked {
+		return false
+	}
+	if r.FocusedWindow != nil && (!b.windowSet || !sameWindowState(b.window, w)) {
+		return false
+	}
+	clickPatch := image.Rect(int(math.Floor(gx))-32, int(math.Floor(gy))-14,
+		int(math.Ceil(gx))+33, int(math.Ceil(gy))+15)
+	drawCovers := b.drawnClear || rectsOverlap(b.drawn, clickPatch)
+	if outside && !drawCovers {
+		return false
+	}
+	if !b.ownNonDraw && !drawCovers {
+		return false
+	}
+	area := windowArea(before, w)
+	if outside {
+		area = image.Rect(0, 0, before.Width, before.Height)
+	}
+	var exclude []image.Rectangle
+	for _, rc := range b.drawn {
+		exclude = append(exclude, globalToImageRect(before, rc, 8))
+	}
+	for _, rc := range b.dragged {
+		exclude = append(exclude, globalToImageRect(before, rc, 8))
+	}
+	diff, ok := spot.WindowChange(ref, before, area, exclude...)
+	if !ok {
+		return false
+	}
+	if !b.ownNonDraw {
+		if b.drawnClear {
+			return diff.ChangedTiles <= 28 && diff.TileFrac <= 0.08 &&
+				diff.TargetHeight <= 64 && diff.TargetWidth <= 640
+		}
+		return diff.ChangedTiles <= 4 && diff.TileFrac <= 0.02 && diff.TargetHeight <= 64
+	}
+	if showsCanvas(w) && b.canvasErased {
+		return diff.TileFrac <= 0.65
+	}
+	// Outside draw/drag bounds (and canvas erase), only a single control's own
+	// change (<= 64 logical px tall, e.g. focus ring, hover, or typed text in
+	// a field) is accepted; taller regions mean a popup, menu, or reflow.
+	return diff.ChangedTiles <= 48 && diff.TileFrac <= 0.08 &&
+		diff.TargetHeight <= 64 && diff.TargetWidth <= 640
 }
 
 func (r *streamRun) clickOnce(j *streamJob) (string, error) {

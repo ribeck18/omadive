@@ -9,7 +9,8 @@ import (
 // The processor meters direct audio and segments local speech on one goroutine.
 type processor struct {
 	e         *Engine
-	enabledAt int64 // sample boundary of the current listening session
+	enabledAt int64  // sample boundary of the current listening session
+	listenGen uint64 // listening generation matching enabledAt
 
 	ambSpeaking bool  // always-on: Hearing(1) sent, phrase not finished
 	ambLastVoc  int64 // ring position of the last chunk Silero called speech
@@ -65,10 +66,12 @@ func (p *processor) handle(chunk []float32, pos int64) {
 		e.emit(Event{Type: Level, Value: levelFromRMS(rmsOf(chunk))})
 		return
 	}
+	gen := e.listenGen.Load()
 	at := e.enabledAt.Load()
-	if at != p.enabledAt {
+	if at != p.enabledAt || gen != p.listenGen {
 		p.ambientReset()
 		p.enabledAt = at
+		p.listenGen = gen
 	}
 	if at >= 0 && pos > at {
 		p.ambientStep(chunk, pos)
@@ -83,7 +86,7 @@ func (p *processor) ambientReset() {
 	if p.ambSpeaking {
 		p.ambSpeaking = false
 		p.e.newUtterance()
-		p.e.emit(Event{Type: Hearing, Value: 0})
+		p.e.emit(Event{Type: Hearing, Value: 0, Gen: p.listenGen})
 	}
 }
 
@@ -102,10 +105,10 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 			// Request the first partial immediately when Silero detects speech.
 			p.lastPartial = pos - samplesOf(partialEvery)
 			e.newUtterance()
-			e.emit(Event{Type: Hearing, Value: 1})
+			e.emit(Event{Type: Hearing, Value: 1, Gen: p.listenGen})
 			if e.useDeepgram {
 				p.cancelAmbStream()
-				p.ambStream = e.startDeepgramStream(p.ambStart, pos)
+				p.ambStream = e.startDeepgramStream(p.ambStart, pos, p.listenGen)
 			}
 		}
 	}
@@ -132,24 +135,24 @@ func (p *processor) ambientStep(chunk []float32, pos int64) {
 		} else {
 			text, err = e.finishLocal(p.ambStart, pos)
 		}
-		if p.enabledAt != e.enabledAt.Load() {
+		if p.enabledAt != e.enabledAt.Load() || p.listenGen != e.listenGen.Load() {
 			continue
 		}
 		if err != nil {
-			e.emit(Event{Type: Hearing, Value: 0})
+			e.emit(Event{Type: Hearing, Value: 0, Gen: p.listenGen})
 			e.emit(Event{Type: Error, Err: err})
 		} else {
-			e.emit(Event{Type: Heard, Text: strings.TrimSpace(text)})
+			e.emit(Event{Type: Heard, Text: strings.TrimSpace(text), Gen: p.listenGen})
 		}
 	}
 	if p.ambSpeaking && pos-p.ambLastVoc > samplesOf(ambientQuiet) {
 		p.cancelAmbStream()
 		p.ambSpeaking = false // too short to be a phrase
 		e.newUtterance()
-		e.emit(Event{Type: Hearing, Value: 0})
+		e.emit(Event{Type: Hearing, Value: 0, Gen: p.listenGen})
 		return
 	}
 	if !e.useDeepgram && p.ambSpeaking && p.partialDue(pos) {
-		e.requestPartial(p.ambStart, pos)
+		e.requestPartial(p.ambStart, pos, p.listenGen)
 	}
 }

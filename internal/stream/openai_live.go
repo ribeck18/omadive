@@ -77,6 +77,7 @@ func (l *openAISpeech) reset() {
 func (s *openAISession) closeSpeech() {
 	s.audioMu.Lock()
 	s.speech.stop()
+	s.routerSpeech.shutdown()
 	if t := s.speech.standby; t != nil {
 		t.cancel()
 		s.speech.standby = nil

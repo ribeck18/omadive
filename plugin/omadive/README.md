@@ -24,29 +24,37 @@ for speech. Click **Stop** or right-click the glyph to cancel the current task
 and pause listening. A crossed microphone shows the pause. You can still
 **Type a command**. Switch **Listen continuously** back on to resume.
 
-With OpenAI, moving, clicking or scrolling the physical mouse during a task
-temporarily hands control back to you. It keeps listening if the microphone
-was on. After two seconds of stillness the task resumes from a new image.
-Use **Stop** to prevent it from resuming.
+Moving, clicking or scrolling the physical mouse during a task
+temporarily hands control back to you on both OpenAI and OpenRouter. It keeps
+listening if the microphone was on. After two seconds of stillness the task
+resumes from a new image. Use **Stop** to prevent it from resuming.
 
 When the plugin is linked to a checkout, **Start** uses the newest executable
 of `bin/omadive`, `bin/omadive-fast` and `omadive` in that checkout. Packaged plugins and
 checkouts without a build use `omadive` from the shell's PATH.
 
-Continuous listening shares microphone audio with OpenAI, which also
-receives screenshots with action requests. A dot marks a connected provider session,
-including a typed request while listening is paused. The tooltip and popup
-show its recent frame rate. A still screen can drop to 0 FPS while the
-session is connected. If a command fails, the popup shows the daemon's
-reason for eight seconds or until the next command.
+Continuous listening shares microphone audio with OpenAI, with OpenRouter when
+`stt_provider` is `inworld` (the OpenRouter default, public alpha), or with
+Deepgram when `stt_provider` is `deepgram`. When `stt_provider` is `local`,
+speech recognition stays on your computer. Requests send screenshots, while
+typed requests sent when listening is paused do not send microphone audio.
 
-With OpenAI, the bottom of the popup shows the estimated cost per active
+A dot marks a connected direct provider session, including a typed request
+while listening is paused. The tooltip and popup show the provider, the
+OpenRouter speech backend (`Inworld`, `Local speech` or `Deepgram`), and its
+recent frame rate. A still screen can drop to 0 FPS while the session stays
+connected. Legacy OpenRouter daemons that report `always_on` without
+`always_live` or `stream_connected` keep their non-stream display. If a command
+fails, the popup shows the daemon's reason for eight seconds or until the next
+command.
+
+With OpenAI only, the bottom of the popup shows the estimated cost per active
 minute and for the session, then the cost of canceled requests, the share of
 input tokens read from cache, and the reasoning effort and service tier. A dash
 means unknown. A **Partial** label and `+` mean some charges are missing, so
 the real cost is higher. The figures come from the daemon's `status.usage`.
 The plugin makes no billing requests, stores nothing, and hides the section
-when the daemon disconnects or sends no estimate.
+for OpenRouter, when the daemon disconnects, or when no estimate is sent.
 
 The glow is three 2 px rings (6 px total) on the overlay layer with an empty
 input region, shown while the state is `listening`, `transcribing`, `thinking`
@@ -153,6 +161,7 @@ python3 tools/test-stream.py                  # offscreen live controls and stat
 python3 tools/fake-daemon.py                 # prints OMADIVE_SOCKET=<path>
 python3 tools/fake-daemon.py --state listening
 python3 tools/fake-daemon.py --provider openai --no-loop  # test Listen continuously and Stop
+python3 tools/fake-daemon.py --provider openrouter --stt local --no-loop
 python3 tools/fake-daemon.py --hearing --character raindrop --palette ember --pill-position top-left
 python3 tools/fake-daemon.py --screen 2560x1440+0+0   # cursor events roam this layout
 omarchy plugin validate .

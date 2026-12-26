@@ -49,6 +49,20 @@ func (p OpenAI) Connect(ctx context.Context, cfg SessionConfig) (Session, error)
 	}
 	if asr != nil {
 		if s.FastLoop() {
+			apiKey := cfg.APIKey
+			s.dialASR = func(dctx context.Context) (*socket, error) {
+				sock, _, err := p.dialTranscription(dctx, apiKey)
+				if err != nil {
+					return nil, err
+				}
+				setup, done := context.WithTimeout(dctx, 10*time.Second)
+				defer done()
+				if err := configureOpenAI(setup, sock, transcriptionConfig(false)); err != nil {
+					sock.Close()
+					return nil, redactKey(err, apiKey)
+				}
+				return sock, nil
+			}
 			s.warmTranscriber()
 		}
 		setup, done := context.WithTimeout(ctx, 10*time.Second)
@@ -113,7 +127,9 @@ type openAISession struct {
 	cancel       context.CancelFunc
 	events       chan Event
 	queue        eventQueue // everything sent on events goes through here
-	asr          *socket
+	asr          *socket    // protected by audioMu once run() starts
+	asrDropErr   error      // write error recorded by SendAudio when it nils asr (protected by audioMu)
+	dialASR      func(context.Context) (*socket, error)
 	asrUsage     speechUsage
 	client       responsesClient
 	live         *liveResponses
@@ -124,19 +140,25 @@ type openAISession struct {
 	inferFn      func(context.Context, *desktopTurn, uint64, decision) (responseOutput, error)
 
 	// Audio never waits on HTTP. If both locks are needed, take audioMu first.
-	audioMu sync.Mutex
-	pcm     pcm24
-	speech  openAISpeech
+	audioMu        sync.Mutex
+	pcm            pcm24
+	speech         openAISpeech
+	routerSpeech   routerSpeech
+	inworld        bool // true only when s.asr is a live Inworld STT socket
+	externalSpeech bool // true for OpenRouter sessions (including local Parakeet)
 
-	mu        sync.Mutex
-	workers   sync.WaitGroup
-	prompt    string
-	promptVer uint64
-	frame     picture
-	memory    *Memory
-	turn      *desktopTurn
-	paused    bool
-	localSeq  uint64
+	mu            sync.Mutex
+	workers       sync.WaitGroup
+	prompt        string
+	promptVer     uint64
+	orPrompt      string
+	orPromptVer   uint64
+	orPromptReady bool
+	frame         picture
+	memory        *Memory
+	turn          *desktopTurn
+	paused        bool
+	localSeq      uint64
 
 	onDecision func(DecisionTiming)
 	onHeard    func(Heard)
@@ -178,11 +200,22 @@ func (s *openAISession) Close() error {
 	}
 	s.archive(s.turn)
 	s.mu.Unlock()
-	if s.asr != nil {
-		return s.asr.Close()
+	s.audioMu.Lock()
+	asr := s.asr
+	s.asr = nil
+	s.audioMu.Unlock()
+	if asr != nil {
+		return asr.Close()
 	}
 	return nil
 }
+
+var (
+	asrReconnectBackoff = 250 * time.Millisecond
+	asrReconnectGrace   = 5 * time.Second
+)
+
+const asrReconnectMaxBackoff = 5 * time.Second
 
 func (s *openAISession) pipe() eventPipe { return eventPipe{s.ctx, s.cancel, s.events} }
 
@@ -194,20 +227,11 @@ func (s *openAISession) emit(e Event) {
 
 func (s *openAISession) run() {
 	defer s.queue.close(s.pipe())
-	if s.asr != nil {
-		for s.ctx.Err() == nil {
-			b, err := s.asr.read(s.ctx)
-			if err == nil {
-				s.asrUsage.observe(b)
-				err = s.handle(b)
-			}
-			if err != nil {
-				// Ends the session, but not before the executor has the error.
-				s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(err, s.client.key)})
-				break
-			}
-		}
-		s.asrUsage.finish()
+	s.audioMu.Lock()
+	hasASR := s.asr != nil || s.dialASR != nil
+	s.audioMu.Unlock()
+	if hasASR {
+		s.runASR()
 	}
 	<-s.ctx.Done()
 	s.Close()
@@ -223,6 +247,201 @@ func (s *openAISession) run() {
 	if s.live != nil {
 		s.live.close()
 	}
+}
+
+func (s *openAISession) runASR() {
+	provider := "openai"
+	if s.client.openRouter {
+		provider = "openrouter"
+	}
+	defer func() {
+		if !s.inworld {
+			s.audioMu.Lock()
+			s.asrUsage.finish()
+			s.audioMu.Unlock()
+		}
+	}()
+	for s.ctx.Err() == nil {
+		s.audioMu.Lock()
+		asr := s.asr
+		dropErr := s.asrDropErr
+		s.asrDropErr = nil
+		s.audioMu.Unlock()
+		if asr != nil {
+			b, err := asr.read(s.ctx)
+			if err == nil {
+				if s.inworld {
+					err = s.handleInworld(b)
+				} else {
+					s.asrUsage.observe(b)
+					err = s.handle(b)
+				}
+			}
+			if err == nil {
+				continue
+			}
+			_ = asr.Close()
+			s.audioMu.Lock()
+			if s.asr == asr {
+				s.asr = nil
+			}
+			s.asrDropErr = nil
+			s.audioMu.Unlock()
+			dropErr = err
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
+		if dropErr == nil {
+			dropErr = errors.New("speech connection closed")
+		}
+		if _, rejected := ProviderRejection(provider, dropErr); rejected || s.dialASR == nil {
+			// Ends the session, but not before the executor has the error.
+			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(dropErr, s.client.key)})
+			return
+		}
+		s.resetDroppedASR()
+		if !s.reconnectASR(provider, dropErr) {
+			return
+		}
+	}
+}
+
+const fastSpeechCutOff = "I missed the end of that because the speech connection dropped. Try saying it again."
+
+// Under s.mu. Discards an uncommitted utterance cut off by a speech socket
+// drop instead of executing it as final, preserving any earlier running task.
+func (s *openAISession) dropCutSpeechLocked(t *desktopTurn, id string) {
+	if t == nil || t.id != id || t.finished || t.committed {
+		return
+	}
+	part := t.segment(id)
+	if part == nil {
+		return
+	}
+	hadPartial := strings.TrimSpace(part.text) != ""
+	_ = s.discardSpeechTurnLocked(t, part)
+	if hadPartial {
+		s.post(t, Event{Kind: EventReply, Text: fastSpeechCutOff})
+	}
+}
+
+// resetDroppedASR clears per-socket speech buffers after a speech socket drop
+// while leaving any running typed or already-heard request untouched.
+func (s *openAISession) resetDroppedASR() {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	s.pcm = pcm24{}
+	if s.inworld {
+		r := &s.routerSpeech
+		activeID := r.activeID
+		r.stopWatchdogLocked()
+		r.stopQuarantineLocked()
+		r.activeID = ""
+		r.revision = 0
+		r.superseded = false
+		r.supersededID = ""
+		r.stalePrefix = ""
+		r.quarantineSawStart = false
+		r.finalizedLast = false
+		r.lastFinalText = ""
+		if activeID != "" {
+			s.mu.Lock()
+			s.dropCutSpeechLocked(s.turn, activeID)
+			s.mu.Unlock()
+		}
+		return
+	}
+	s.asrUsage.finish()
+	s.asrUsage = speechUsage{report: s.asrUsage.report}
+	s.speech.reset()
+	s.speech.history.Reset()
+	s.speech.written = 0
+	s.speech.vadSince = 0
+	s.speech.lastCommit = 0
+	s.mu.Lock()
+	if t := s.turn; t != nil && t.id != "" && !t.finished {
+		if !t.committed {
+			s.dropCutSpeechLocked(t, t.id)
+		} else if !t.transcribed {
+			if part := t.segment(t.id); part != nil {
+				if ok, _ := s.liveStandsIn(t, part); !ok {
+					_ = s.settleTranscript(t, part, "")
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *openAISession) hasRunningRequest() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.turn
+	if t == nil || t.ctx.Err() != nil || t.finished {
+		return false
+	}
+	if len(t.pending) > 0 || t.fastBatch != nil || s.paused || t.due || t.provisional {
+		return true
+	}
+	if r := t.round; r != nil && !r.closed {
+		return r.winner != nil || len(r.candidates) > 0 || r.timer != nil || r.recoveryTimer != nil
+	}
+	return t.finalized && t.inflight != nil
+}
+
+func (s *openAISession) reconnectASR(provider string, lastErr error) bool {
+	wait := asrReconnectBackoff
+	maxWait := min(asrReconnectMaxBackoff, max(asrReconnectBackoff, asrReconnectGrace))
+	deadline := time.Now().Add(asrReconnectGrace)
+	for s.ctx.Err() == nil {
+		if !s.hasRunningRequest() && !time.Now().Before(deadline) {
+			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(lastErr, s.client.key)})
+			return false
+		}
+		sleep := wait
+		if !s.hasRunningRequest() {
+			if rem := time.Until(deadline); rem < sleep {
+				sleep = max(rem, 0)
+			}
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-timer.C:
+		case <-s.ctx.Done():
+			timer.Stop()
+			return false
+		}
+		sock, err := s.dialASR(s.ctx)
+		if err == nil {
+			s.audioMu.Lock()
+			if s.ctx.Err() != nil {
+				s.audioMu.Unlock()
+				_ = sock.Close()
+				return false
+			}
+			s.asr = sock
+			s.audioMu.Unlock()
+			if !s.inworld && s.FastLoop() {
+				s.warmTranscriber()
+			}
+			return true
+		}
+		if s.ctx.Err() != nil {
+			return false
+		}
+		lastErr = err
+		if _, rejected := ProviderRejection(provider, err); rejected {
+			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(err, s.client.key)})
+			return false
+		}
+		if !s.hasRunningRequest() && !time.Now().Before(deadline) {
+			s.queue.finish(s.pipe(), Event{Kind: EventError, Err: redactKey(lastErr, s.client.key)})
+			return false
+		}
+		wait = min(wait*2, maxWait)
+	}
+	return false
 }
 
 type openAIError struct{ Code, Message string }
@@ -285,13 +504,18 @@ func configureOpenAI(ctx context.Context, s *socket, session map[string]any) err
 	}
 }
 
-func (s *openAISession) LiveTranscription() bool { return s.asr != nil }
+func (s *openAISession) LiveTranscription() bool {
+	s.audioMu.Lock()
+	has := s.asr != nil || s.dialASR != nil
+	s.audioMu.Unlock()
+	return has || s.externalSpeech
+}
 
 func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 	if len(pcm)%2 != 0 {
 		return errors.New("incomplete PCM16 sample")
 	}
-	if len(pcm) == 0 || s.asr == nil {
+	if len(pcm) == 0 {
 		return nil
 	}
 	s.audioMu.Lock()
@@ -299,13 +523,32 @@ func (s *openAISession) SendAudio(ctx context.Context, pcm []byte) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	data := s.pcm.resample(pcm)
-	s.feedSpeech(data)
-	if err := s.asr.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": data}); err != nil {
-		return err
+	asr := s.asr
+	if asr == nil {
+		return nil
 	}
-	s.asrUsage.sent.Add(int64(len(data)))
-	return nil
+	var err error
+	if s.inworld {
+		err = sendInworld(ctx, asr, pcm)
+	} else {
+		data := s.pcm.resample(pcm)
+		s.feedSpeech(data)
+		err = asr.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": data})
+		if err == nil {
+			s.asrUsage.sent.Add(int64(len(data)))
+		}
+	}
+	if err != nil && s.dialASR != nil && s.ctx.Err() == nil && ctx.Err() == nil {
+		// Speech socket dropped mid-write; let runASR reset and reconnect
+		// without tearing down an active typed or already-heard request.
+		_ = asr.Close()
+		if s.asr == asr {
+			s.asr = nil
+			s.asrDropErr = err
+		}
+		return nil
+	}
+	return err
 }
 
 // pcm24 linearly interpolates 16 kHz PCM at a ratio of 3:2. Carry both

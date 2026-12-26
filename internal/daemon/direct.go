@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -20,6 +22,7 @@ import (
 	"github.com/ribeck18/omadive/internal/ipc"
 	"github.com/ribeck18/omadive/internal/screen"
 	"github.com/ribeck18/omadive/internal/stream"
+	"github.com/ribeck18/omadive/internal/voice"
 )
 
 type fastLoopSession interface {
@@ -33,6 +36,21 @@ type fastModeSetter interface {
 func isFastSession(s stream.Session) bool {
 	f, ok := s.(fastLoopSession)
 	return ok && f.FastLoop()
+}
+
+func newRoutingID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("r-%d", time.Now().UnixNano())
+}
+
+func setDirectAlways(s *ipc.Status, provider string, on bool) {
+	s.AlwaysLive = on
+	if provider == "openrouter" {
+		s.AlwaysOn = on
+	}
 }
 
 func directFPS(cfg config.Config) float64 {
@@ -49,10 +67,11 @@ type directController struct {
 	d          *Daemon
 	ctx        context.Context
 	key, model string
+	routingID  string // random opaque ID, stable per daemon lifetime for OpenRouter sticky routing
 	provider   stream.Provider
 	memory     *stream.Memory // survives stops, pauses and reconnects
 	newScreen  func(context.CancelCauseFunc) screen.Stream
-	fastLoop   bool // production plain-command OpenAI fast loop
+	fastLoop   bool // production plain-command fast loop (OpenAI and OpenRouter)
 
 	mu      sync.Mutex
 	mic     microphone
@@ -68,12 +87,25 @@ type microphone interface {
 	AudioTap(func([]byte))
 }
 
+type alwaysOnController interface {
+	SetAlwaysOn(bool)
+}
+
+type voiceGenProvider interface {
+	ListenGen() uint64
+}
+
 func newDirectController(ctx context.Context, d *Daemon) *directController {
 	cfg := d.cfg
 	p, _ := stream.NewProvider(cfg.Provider) // validated by config.Load
+	always := cfg.AlwaysLive
+	if cfg.Provider == "openrouter" {
+		always = cfg.AlwaysOn
+	}
 	return &directController{
-		ctx: ctx, d: d, key: cfg.ResolveProviderKey(), model: cfg.ProviderModel(), provider: p, always: cfg.AlwaysLive,
-		fastLoop: cfg.Provider == "openai",
+		ctx: ctx, d: d, key: cfg.ResolveProviderKey(), model: cfg.ProviderModel(), routingID: newRoutingID(),
+		provider: p, always: always,
+		fastLoop: cfg.Direct(),
 		memory:   stream.NewMemory(),
 		newScreen: func(cancel context.CancelCauseFunc) screen.Stream {
 			return screen.NewStream(screen.StreamOptions{
@@ -95,9 +127,6 @@ func (d *Daemon) setPrompts(cheats string) {
 	if d.hands != nil {
 		catalog = d.hands.Catalog.Prompt()
 		fastCatalog = d.hands.Catalog.FastPrompt()
-	}
-	if d.agent != nil {
-		d.agent.SetPrompts(cheats, catalog)
 	}
 	d.mu.Lock()
 	d.cheats, d.haveCheats = cheats, true
@@ -182,6 +211,24 @@ func (c *directController) kick() {
 	}
 }
 
+// Under c.mu. Lock order: c.mu -> d.mu.
+func (c *directController) usesCloudPCMLocked() bool {
+	c.d.mu.Lock()
+	cfg := c.d.cfg
+	c.d.mu.Unlock()
+	return usesCloudPCM(cfg)
+}
+
+// Under c.mu.
+func (c *directController) setLocalAlwaysOnLocked(on bool) {
+	if c.mic == nil {
+		return
+	}
+	if ctrl, ok := c.mic.(alwaysOnController); ok {
+		ctrl.SetAlwaysOn(on)
+	}
+}
+
 func (c *directController) voiceReady(m microphone) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -189,7 +236,12 @@ func (c *directController) voiceReady(m microphone) {
 	if c.always && c.current == nil {
 		if !c.begin("").OK {
 			c.always = false
+			if !c.usesCloudPCMLocked() {
+				c.setLocalAlwaysOnLocked(false)
+			}
 		}
+	} else if !c.usesCloudPCMLocked() {
+		c.setLocalAlwaysOnLocked(false)
 	}
 }
 
@@ -220,14 +272,16 @@ func (c *directController) live(enabled *bool) ipc.Reply {
 
 func (c *directController) idle() {
 	c.d.setState("idle", func(s *ipc.Status) {
-		s.AlwaysLive, s.StreamConnected, s.StreamFPS = false, false, 0
+		setDirectAlways(s, s.Provider, false)
+		s.StreamConnected, s.StreamFPS, s.Hearing = false, 0, false
 	})
 }
 
 func (c *directController) fail(msg string) {
 	log.Print(msg)
 	c.d.setState("error", func(s *ipc.Status) {
-		s.AlwaysLive, s.StreamConnected, s.StreamFPS = false, false, 0
+		setDirectAlways(s, s.Provider, false)
+		s.StreamConnected, s.StreamFPS, s.Hearing = false, 0, false
 		s.Error = msg
 	})
 	c.d.server.Publish(ipc.Event{Type: "error", Message: msg})
@@ -252,7 +306,9 @@ func (c *directController) stop(cause error) {
 	if r := c.current; r != nil {
 		r.cancel(cause)
 		c.syncUsageLocked()
-		if c.mic != nil {
+		if !r.cloudPCM {
+			r.disableLocalVoiceLocked()
+		} else if c.mic != nil {
 			c.mic.AudioTap(nil)
 		}
 	}
@@ -301,27 +357,31 @@ func (c *directController) begin(text string) ipc.Reply {
 	why := errListen
 	if text != "" {
 		why = errTyped
-		if d.cfg.Provider != "openai" {
+		if !d.cfg.Direct() {
 			log.Print(heardLine(d.cfg.Provider, stream.Heard{Text: text, Typed: true}))
 		}
 		d.server.Publish(ipc.Event{Type: "transcript", Text: text, Final: true})
-		if prev != nil && prev.continuous && prev.ready && len(prev.text) == 0 && prev.ctx.Err() == nil && d.snapshot().StreamConnected {
+		if prev != nil && prev.continuous && prev.ready && !prev.localUtterance && len(prev.text) == 0 && prev.ctx.Err() == nil && d.snapshot().StreamConnected {
 			prev.ready = false
 			c.syncUsageLocked()
 			prev.lastActivity = time.Now()
+			if !prev.cloudPCM {
+				prev.cycleLocalVoiceLocked()
+			}
 			if prev.armTask != nil {
 				prev.armTask()
 			}
 			prev.text <- text
-			d.setState("thinking", func(s *ipc.Status) { s.Transcript, s.Reply, s.Step = text, "", 0 })
+			d.setState("thinking", func(s *ipc.Status) { s.Transcript, s.Reply, s.Step, s.Hearing = text, "", 0, false })
 			return ipc.Reply{OK: true}
 		}
 	}
 	c.stop(why)
 	ctx, cancel := context.WithCancelCause(c.ctx)
+	cloudPCM := c.usesCloudPCMLocked()
 	r := &directRun{
 		directController: c, ctx: ctx, cancel: cancel, finished: make(chan struct{}),
-		continuous: c.always && c.mic != nil, updates: make(chan string, 1),
+		continuous: c.always && c.mic != nil, cloudPCM: cloudPCM, updates: make(chan string, 1),
 		lastActivity: time.Now(), ready: text == "",
 		text: make(chan string, 1), audio: make(chan agent.AudioChunk, 400),
 	}
@@ -332,12 +392,13 @@ func (c *directController) begin(text string) ipc.Reply {
 		state = "thinking"
 		r.text <- text
 	}
-	if r.continuous {
+	if r.continuous && r.cloudPCM {
 		c.mic.AudioTap(r.enqueue)
 	}
 	d.setState(state, func(s *ipc.Status) {
 		s.Transcript, s.Reply, s.Step = text, "", 0
-		s.StreamConnected, s.StreamFPS, s.AlwaysLive = false, 0, r.continuous
+		s.StreamConnected, s.StreamFPS, s.Hearing = false, 0, false
+		setDirectAlways(s, s.Provider, r.continuous)
 	})
 	go r.run(prev)
 	return ipc.Reply{OK: true}
@@ -350,6 +411,7 @@ type directRun struct {
 	cancel        context.CancelCauseFunc
 	finished      chan struct{}
 	continuous    bool
+	cloudPCM      bool // true only for OpenAI or OpenRouter Inworld (or test Gemini); false for local/Deepgram
 	audio         chan agent.AudioChunk
 	text, updates chan string
 	frames        atomic.Int64
@@ -361,9 +423,126 @@ type directRun struct {
 	waiting         bool
 	waitSince       time.Time
 	session         stream.Session
+	sessionCtx      context.Context
+	localListening  bool
+	localUtterance  bool
+	voiceGen        uint64
 	progress        *progress // of this session, nil between connections
 	armTask         func()
 	screen          screen.Stream
+}
+
+// Under c.mu.
+func (r *directRun) enableLocalVoiceLocked() {
+	r.localListening = true
+	r.localUtterance = false
+	r.setLocalAlwaysOnLocked(true)
+	if gen, ok := r.mic.(voiceGenProvider); ok {
+		r.voiceGen = gen.ListenGen()
+	}
+}
+
+// Under c.mu.
+func (r *directRun) disableLocalVoiceLocked() {
+	r.localListening = false
+	r.localUtterance = false
+	r.setLocalAlwaysOnLocked(false)
+	if gen, ok := r.mic.(voiceGenProvider); ok {
+		r.voiceGen = gen.ListenGen()
+	}
+}
+
+// Under c.mu. Cycles local listening to advance ListenGen and discard any
+// buffered pre-typed speech while keeping spoken stop/follow-up armed.
+func (r *directRun) cycleLocalVoiceLocked() {
+	r.localUtterance = false
+	r.setLocalAlwaysOnLocked(false)
+	if r.localListening {
+		r.setLocalAlwaysOnLocked(true)
+	}
+	if gen, ok := r.mic.(voiceGenProvider); ok {
+		r.voiceGen = gen.ListenGen()
+	}
+}
+
+func (c *directController) onVoice(ev voice.Event) {
+	c.mu.Lock()
+	r := c.current
+	if r == nil || !r.continuous || r.cloudPCM || !r.localListening || r.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	if ev.Gen != 0 && r.voiceGen != 0 && ev.Gen != r.voiceGen {
+		c.mu.Unlock()
+		return
+	}
+	sender, ok := r.session.(stream.TranscriptSender)
+	sctx := r.sessionCtx
+	if !ok || sctx == nil || sctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.d.mu.Lock()
+	liveLoop := c.d.cfg.LiveLoop
+	provider := c.d.cfg.Provider
+	c.d.mu.Unlock()
+
+	var (
+		sendKind stream.EventKind
+		sendText string
+		doSend   bool
+	)
+	// Publish UI status/captions while holding c.mu so a stale voice event can
+	// never overwrite a concurrent stop, reconnect, or typed ask transcript.
+	switch ev.Type {
+	case voice.Hearing:
+		on := ev.Value > 0
+		if on {
+			r.localUtterance = true
+			sendKind, doSend = stream.EventSpeechStart, true
+			c.d.setState("", func(s *ipc.Status) { s.Hearing = s.AlwaysLive })
+		} else {
+			if r.localUtterance {
+				r.localUtterance = false
+				sendKind, doSend = stream.EventSpeechEnd, true
+			}
+			c.d.setState("", func(s *ipc.Status) { s.Hearing = false })
+		}
+	case voice.Partial:
+		text := strings.TrimSpace(ev.Text)
+		if text == "" || !r.localUtterance {
+			c.mu.Unlock()
+			return
+		}
+		if liveLoop {
+			sendKind, sendText, doSend = stream.EventLiveTranscript, text, true
+		} else {
+			// live_loop=false suppresses partial execution while keeping live
+			// captions until the finalized Heard transcript commits.
+			c.d.server.Publish(ipc.Event{Type: "transcript", Text: text})
+			c.d.setState("", func(s *ipc.Status) { s.Transcript = text })
+		}
+	case voice.Heard:
+		if !r.localUtterance {
+			c.mu.Unlock()
+			return
+		}
+		r.localUtterance = false
+		c.d.setState("", func(s *ipc.Status) { s.Hearing = false })
+		text := strings.TrimSpace(ev.Text)
+		if text == "" {
+			sendKind, doSend = stream.EventSpeechEnd, true
+		} else {
+			sendKind, sendText, doSend = stream.EventTranscript, text, true
+		}
+	}
+	c.mu.Unlock()
+
+	if doSend {
+		if err := sender.SendTranscript(sctx, sendKind, sendText); err != nil && sctx.Err() == nil {
+			log.Printf("stream %s transcript: %v", provider, err)
+		}
+	}
 }
 
 var errAudioStalled = errors.New("audio stream stalled")
@@ -412,7 +591,11 @@ func (r *directRun) run(prev *directRun) {
 	r.current = nil
 	r.syncUsageLocked()
 	if r.mic != nil {
-		r.mic.AudioTap(nil)
+		if r.cloudPCM {
+			r.mic.AudioTap(nil)
+		} else {
+			r.disableLocalVoiceLocked()
+		}
 	}
 	// Physical takeback ends the task, not the listener. Explicit stop,
 	// shutdown, compositor cancellation and permanent provider rejections never
@@ -506,6 +689,8 @@ func (p *progress) decided(m stream.DecisionTiming) {
 	escalated := len(m.Calls) == 1 && m.Calls[0] == "escalate"
 	switch {
 	case m.Transport == "preview": // a close-up for an action in progress
+	case m.Relaunched:
+		p.watching, p.due = true, now // explicit escalate immediately starts another look
 	case m.Dropped == "yield", escalated && (m.Effort == "low" || m.Effort == "medium"):
 		// Escalating only raises the effort from none. At low or medium that
 		// is the same as waiting.
@@ -694,8 +879,12 @@ func (r *directRun) serve() error {
 			return context.Canceled
 		}
 		if r.continuous {
-			r.mic.AudioTap(nil)
-			r.audio = make(chan agent.AudioChunk, cap(r.audio))
+			if r.cloudPCM {
+				r.mic.AudioTap(nil)
+				r.audio = make(chan agent.AudioChunk, cap(r.audio))
+			} else {
+				r.disableLocalVoiceLocked()
+			}
 		}
 		if r.speaking {
 			resume = "" // don't resume a partially heard request
@@ -766,12 +955,14 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		prompt = stream.FastPrompt("", fastCatalog, cfg.DesktopContext)
 	}
 	live, logged := new(progress), logDecision(cfg.Provider)
+	stt := cfg.STTProviderName()
+	liveTranscription := r.continuous && (cfg.Provider == "openai" || (cfg.Provider == "openrouter" && stt == "inworld"))
 	scfg := stream.SessionConfig{
 		APIKey:            r.key,
 		Model:             r.model,
 		SystemPrompt:      prompt,
 		ResumeHandle:      *resume,
-		LiveTranscription: cfg.Provider == "openai" && r.continuous,
+		LiveTranscription: liveTranscription,
 		OpenAIFastMode:    cfg.Provider == "openai" && cfg.OpenAIFastMode,
 		Memory:            r.memory,
 		OnDecision: func(m stream.DecisionTiming) {
@@ -781,6 +972,16 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		},
 		OnHeard:       logHeard(cfg.Provider),
 		OnSpeechUsage: r.d.usage.speech,
+	}
+	if cfg.Provider == "openrouter" {
+		scfg.BaseURL = cfg.BaseURL
+		scfg.STTProvider = stt
+		scfg.DeepModel = cfg.DeepModel
+		scfg.Reasoning = cfg.Reasoning
+		scfg.DeepReasoning = cfg.DeepEffort
+		scfg.ProviderSort = cfg.ProviderSort
+		scfg.RoutingID = r.routingID
+		scfg.ProviderOrder = slices.Clone(cfg.ProviderOrder)
 	}
 	if r.fastLoop {
 		scfg.ParseCommand = agent.ParseFastCommand
@@ -815,13 +1016,13 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 		}
 	}()
 	r.mu.Lock()
-	r.session, r.progress = s, live
+	r.session, r.sessionCtx, r.progress = s, ctx, live
 	r.applyFastModeLocked(s) // the latest setting, not the one read before dialing
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		if r.session == s {
-			r.session, r.progress = nil, nil
+			r.session, r.sessionCtx, r.progress = nil, nil, nil
 		}
 		r.mu.Unlock()
 	}()
@@ -900,10 +1101,10 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	}
 	defer disarm()
 	var transcript, captionID string
-	// OpenAI sessions report every final transcript themselves. Gemini only
-	// streams pieces of text, so log what they add up to.
+	// OpenAI and OpenRouter sessions report every final transcript themselves.
+	// Gemini only streams pieces of text, so log what they add up to.
 	heard := func() {
-		if cfg.Provider != "openai" && transcript != "" {
+		if !cfg.Direct() && transcript != "" {
 			log.Print(heardLine(cfg.Provider, stream.Heard{ID: captionID, Text: transcript}))
 		}
 		transcript = ""
@@ -915,7 +1116,7 @@ func (r *directRun) connect(resume *string) (rotated bool, err error) {
 	loop.Session, loop.Screen, loop.Hands = s, capture, r.d.hands
 	loop.Audio, loop.Text, loop.Updates = r.audio, r.text, r.updates
 	loop.MaxSteps = cfg.MaxSteps
-	loop.GroundClicks = cfg.Provider == "openai"
+	loop.GroundClicks = cfg.Direct()
 	loop.PointerActivity = nil
 	loop.OnPause = nil
 	loop.CapturePoint = nil
@@ -1209,13 +1410,27 @@ func (r *directRun) connected(on bool) {
 	if r.current == r && r.ctx.Err() == nil {
 		state := ""
 		if on && r.continuous {
-			r.mic.AudioTap(r.enqueue)
+			if r.cloudPCM {
+				r.mic.AudioTap(r.enqueue)
+			} else {
+				r.enableLocalVoiceLocked()
+			}
 			if r.ready {
 				state = "idle"
 			} else {
 				state = "thinking"
 			}
+		} else if !on && !r.cloudPCM {
+			r.disableLocalVoiceLocked()
 		}
-		r.d.setState(state, func(s *ipc.Status) { s.StreamConnected, s.StreamFPS = on, 0 })
+		r.d.setState(state, func(s *ipc.Status) {
+			s.StreamConnected, s.StreamFPS = on, 0
+			if !on {
+				s.Hearing = false
+			}
+		})
+	} else if !on && !r.cloudPCM {
+		r.localListening = false
+		r.localUtterance = false
 	}
 }

@@ -216,9 +216,12 @@ func (w *liveResponses) close() {
 type responseEvent struct {
 	Type     string
 	Response responseData
-	Error    struct{ Code, Type string }
-	Code     string // of an error event over HTTP
-	Steer    struct {
+	Error    struct {
+		Code flexCode `json:"code"`
+		Type string   `json:"type"`
+	}
+	Code  flexCode // of an error event over HTTP
+	Steer struct {
 		Previous string `json:"previous_response_id"`
 	}
 	OutputIndex  int    `json:"output_index"`
@@ -305,7 +308,7 @@ func isDefinitiveProviderError(code, errType string) bool {
 }
 
 func socketFailure(e responseEvent, key string) error {
-	code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
+	code := firstNonEmpty(string(e.Response.Error.Code), string(e.Error.Code), string(e.Code))
 	errType := firstNonEmpty(e.Response.Error.Type, e.Error.Type)
 	detail := firstNonEmpty(code, errType)
 	if isDefinitiveProviderError(code, errType) {

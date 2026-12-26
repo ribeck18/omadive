@@ -74,13 +74,14 @@ ShellRoot {
       var provider = Quickshell.env("TEST_PROVIDER")
       if (root.step === 6) {
         if (client.connected) return
-        if (client.usage !== null) throw new Error("usage survived a disconnect")
+        if (client.usage !== null || client.stt !== "") throw new Error("state survived a disconnect")
         console.log("STREAM_TEST_OK")
         Qt.quit()
         return
       }
       if (!client.connected || client.provider !== provider) return
-      var direct = provider !== "openrouter"
+      var isOpenAI = provider === "openai"
+      var direct = true
       var button = widget.children.find(item => "tooltipText" in item)
       var dot = widget.children.find(item => item.z === 0 && "radius" in item)
       if (!button) throw new Error("missing bar button")
@@ -89,9 +90,14 @@ ShellRoot {
       if (root.step === -1 || root.step === 1) {
         if (!client.listeningEnabled || widget.liveState !== "listening") return
         if (widget.glyph !== "\\u{F036C}") throw new Error("unexpected listening glyph")
-        if (client.streamConnected !== direct || client.streamFPS !== (direct ? 4.5 : 0))
+        if (client.streamConnected !== direct || client.streamFPS !== 4.5)
           throw new Error("unexpected initial stream state")
-        if (direct && widget.streamLabel.indexOf("FPS") < 0) throw new Error("missing send rate")
+        if (widget.streamLabel.indexOf("FPS") < 0) throw new Error("missing send rate")
+        if (!isOpenAI && (client.stt !== "inworld" || widget.sttName !== "Inworld"
+            || widget.streamLabel.indexOf("Inworld") < 0
+            || widget.listenDescription.indexOf("OpenRouter") < 0))
+          throw new Error("unexpected openrouter inworld status: " + widget.streamLabel + " / " + widget.listenDescription)
+        if (!isOpenAI && client.usage !== null) throw new Error("unexpected usage for openrouter")
         if (dot && dot.visible !== direct) throw new Error("unexpected stream dot visibility")
         if (root.step === -1) client.setLive(false)
         else client.stop()
@@ -116,7 +122,7 @@ ShellRoot {
           throw new Error("typed command changed listening mode")
         if (widget.popupError) throw new Error("stale command rejection")
 
-        // Physical pointer pause while always-live listening remains active.
+        // Physical pointer pause while always-live listening remains active (OpenAI and OpenRouter).
         client.applyStatus({provider: "openai", ready: true, state: "paused", always_live: true, stream_connected: true, stream_fps: 2.5})
         if (widget.liveState !== "pointer_paused_live")
           throw new Error("wrong live pointer-pause state: " + widget.liveState)
@@ -132,6 +138,13 @@ ShellRoot {
             || button.tooltipText.indexOf("OpenAI · Connected") < 0)
           throw new Error("unexpected live pointer-pause tooltip: " + button.tooltipText)
         if (dot && !dot.visible) throw new Error("stream dot hidden during live pointer pause")
+
+        client.applyStatus({provider: "openrouter", stt: "inworld", ready: true, state: "paused", always_on: true, always_live: true, stream_connected: true, stream_fps: 2.5})
+        if (widget.liveState !== "pointer_paused_live" || !widget.direct || widget.legacyOpenRouter
+            || button.tooltipText.indexOf("Mouse control · still listening") < 0
+            || button.tooltipText.indexOf("OpenRouter · Inworld · Connected") < 0)
+          throw new Error("unexpected openrouter live pointer-pause state: " + widget.liveState + " / " + button.tooltipText)
+        if (dot && !dot.visible) throw new Error("stream dot hidden during openrouter live pointer pause")
 
         // Physical pointer pause during a typed command with mic muted.
         client.applyStatus({provider: "openai", ready: true, state: "paused", always_live: false, stream_connected: true, stream_fps: 1.5})
@@ -156,6 +169,35 @@ ShellRoot {
         if (widget.liveState !== "pointer_paused" || widget.stateLabel !== "Mouse control"
             || button.tooltipText.indexOf("still listening") >= 0)
           throw new Error("disconnected direct pointer pause claimed still listening")
+
+        client.applyStatus({provider: "openrouter", stt: "inworld", ready: true, state: "paused", always_on: true, always_live: true, stream_connected: false, stream_fps: 0})
+        if (widget.liveState !== "pointer_paused" || widget.stateLabel !== "Mouse control"
+            || button.tooltipText.indexOf("still listening") >= 0)
+          throw new Error("disconnected openrouter pointer pause claimed still listening")
+
+        // OpenRouter STT modes (inworld, local, deepgram) avoid misleading descriptions and sanitize unknown values.
+        client.applyStatus({provider: "openrouter", stt: "inworld", ready: false, state: "idle", always_on: true, always_live: true, stream_connected: false})
+        if (widget.liveState !== "connecting" || widget.sttName !== "Inworld"
+            || widget.notReadyLabel !== "Not ready"
+            || widget.listenDescription.indexOf("Share your microphone and screen with OpenRouter") < 0)
+          throw new Error("inworld openrouter status mismatch: " + widget.notReadyLabel + " / " + widget.listenDescription)
+
+        client.applyStatus({provider: "openrouter", stt: "local", ready: false, state: "idle", always_on: true, always_live: true, stream_connected: true, stream_fps: 0})
+        if (widget.sttName !== "Local speech" || widget.notReadyLabel !== "Loading speech models"
+            || widget.streamLabel.indexOf("OpenRouter · Local speech · Connected") < 0
+            || widget.listenDescription.indexOf("Keep speech local") < 0)
+          throw new Error("local openrouter status mismatch: " + widget.streamLabel + " / " + widget.listenDescription)
+
+        client.applyStatus({provider: "openrouter", stt: "deepgram", ready: false, state: "idle", always_on: true, always_live: true, stream_connected: true, stream_fps: 2.0})
+        if (widget.sttName !== "Deepgram" || widget.notReadyLabel !== "Not ready"
+            || widget.streamLabel.indexOf("OpenRouter · Deepgram · Connected") < 0
+            || widget.listenDescription.indexOf("Deepgram") < 0)
+          throw new Error("deepgram openrouter status mismatch: " + widget.streamLabel + " / " + widget.listenDescription)
+
+        client.applyStatus({provider: "openrouter", stt: "<img src='x'>", ready: true, state: "idle", always_on: true, always_live: true, stream_connected: true, stream_fps: 0})
+        if (widget.sttName !== "" || widget.streamLabel.indexOf("<") >= 0 || button.tooltipText.indexOf("<") >= 0
+            || widget.listenDescription.indexOf("<") >= 0)
+          throw new Error("unsafe stt leaked into labels")
 
         // Preview hook (forceState) supports muted idle and both pointer-pause modes.
         widget.forceState = "paused"
@@ -187,22 +229,27 @@ ShellRoot {
         if (widget.liveState !== "paused" || widget.glyph !== "\\u{F036D}" || widget.stateLabel !== "Paused")
           throw new Error("openrouter muted idle regressed")
         client.applyStatus({provider: "openrouter", ready: true, state: "idle", always_on: true})
-        if (widget.liveState !== "listening" || widget.glyph !== "\\u{F036C}" || widget.stateLabel !== "Listening")
-          throw new Error("openrouter listening regressed")
+        if (!widget.legacyOpenRouter || widget.direct || widget.liveState !== "listening"
+            || widget.glyph !== "\\u{F036C}" || widget.stateLabel !== "Listening"
+            || widget.streamLabel !== "OpenRouter" || (dot && dot.visible))
+          throw new Error("legacy openrouter listening regressed: " + widget.liveState + " / " + widget.streamLabel)
 
         // Emergency stop from live pointer pause returns cleanly to muted idle.
-        client.applyStatus({provider: "openai", ready: true, state: "paused", always_live: true, stream_connected: true, stream_fps: 2.0})
+        client.applyStatus({provider: provider, stt: isOpenAI ? "" : "inworld", ready: true, state: "paused", always_on: !isOpenAI, always_live: true, stream_connected: true, stream_fps: 2.0})
         if (widget.liveState !== "pointer_paused_live") throw new Error("failed to re-enter live pointer pause")
         client.stop()
       } else {
         if (client.state !== "idle" || client.listeningEnabled || client.streamConnected) return
         if (widget.liveState !== "paused" || widget.glyph !== "\\u{F036D}" || widget.stateLabel !== "Paused")
           throw new Error("emergency stop from pointer pause did not return to muted idle")
-        if (direct) checkUsage(client)
-        else if (client.usage !== null) throw new Error("usage shown for " + provider)
+        if (isOpenAI) checkUsage(client)
+        else {
+          client.applyStatus({provider: "openrouter", usage: {session_usd: 1}})
+          if (client.usage !== null) throw new Error("usage shown for " + provider)
+        }
         var markup = "<img src='https://example.invalid/widget'>"
-        client.applyStatus({provider: markup, state: markup})
-        if (widget.direct || client.listeningEnabled || client.streamConnected || widget.providerName !== "")
+        client.applyStatus({provider: markup, stt: markup, state: markup})
+        if (widget.direct || client.listeningEnabled || client.streamConnected || widget.providerName !== "" || widget.sttName !== "")
           throw new Error("stale direct session")
         if (button.tooltipText.indexOf("<") >= 0) throw new Error("unsafe tooltip")
         client.applyStatus({provider: "openai", usage: {session_usd: 1}})
@@ -358,6 +405,21 @@ ShellRoot {
         pill: { enabled: true, character: "pill", palette: "aurora", position: "bottom-center" }
       })
       if (pill.drive) throw new Error("error did not end drive")
+
+      // OpenRouter direct session mirrors always_on/always_live and ends drive on pointer pause.
+      client.applyStatus({
+        provider: "openrouter", stt: "inworld", ready: true, state: "acting",
+        always_on: true, always_live: true, stream_connected: true, stream_fps: 3.0,
+        pill: { enabled: true, character: "pill", palette: "aurora", position: "bottom-center" }
+      })
+      client.handleLine(JSON.stringify({ type: "cursor", x: 700, y: 400, ms: 200 }))
+      if (!pill.drive) throw new Error("pill failed to drive for openrouter")
+      client.applyStatus({
+        provider: "openrouter", stt: "inworld", ready: true, state: "paused",
+        always_on: true, always_live: true, stream_connected: true, stream_fps: 2.0,
+        pill: { enabled: true, character: "pill", palette: "aurora", position: "bottom-center" }
+      })
+      if (pill.drive || !client.listeningEnabled) throw new Error("openrouter pointer pause did not end drive cleanly")
 
       console.log("PILL_TEST_OK")
       Qt.quit()

@@ -32,7 +32,11 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
 	client := s.requestClient()
-	body := client.request(req.Instructions, "low", []ToolDecl{req.Tool})
+	effort := "low"
+	if client.openRouter {
+		effort = normalizeOpenRouterEffort(client.reasoning, fastEffortNone)
+	}
+	body := client.request(req.Instructions, effort, []ToolDecl{req.Tool})
 	body.Input = []any{userMessage(req.Text, imageURL(req.JPEG))}
 	body.ToolChoice = "required"
 	start := time.Now()
@@ -49,7 +53,7 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 			err = errors.New("unexpected preview response")
 		}
 	}
-	s.reportPreviewDecision(pctx, elapsed, out, err)
+	s.reportPreviewDecision(pctx, elapsed, effort, body.Model, out, err)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +62,7 @@ func (s *openAISession) Preview(ctx context.Context, req PreviewRequest) (json.R
 
 // reportPreviewDecision records safe billable telemetry for close-up checks
 // only in fast-loop mode, leaving legacy session OnDecision counts untouched.
-func (s *openAISession) reportPreviewDecision(ctx context.Context, elapsed time.Duration, out responseOutput, err error) {
+func (s *openAISession) reportPreviewDecision(ctx context.Context, elapsed time.Duration, requestedEffort, requestedModel string, out responseOutput, err error) {
 	if !s.FastLoop() || s.onDecision == nil {
 		return
 	}
@@ -68,10 +72,13 @@ func (s *openAISession) reportPreviewDecision(ctx context.Context, elapsed time.
 	m.Elapsed = elapsed
 	m.Words = ""
 	if m.Effort == "" || m.Effort == "unspecified" {
-		m.Effort = "low"
+		m.Effort = requestedEffort
 	}
 	if m.ServiceTier == "" {
 		m.ServiceTier = "unspecified"
+	}
+	if s.client.openRouter && m.Model == "" {
+		m.Model = requestedModel
 	}
 	for _, call := range out.calls {
 		m.Calls = append(m.Calls, call.Name)

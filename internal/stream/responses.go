@@ -9,17 +9,62 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const terraModel = "gpt-6.1-terra"
 
+// flexCode unmarshals error codes that providers may emit as either a JSON
+// string ("invalid_api_key") or a JSON number (402).
+type flexCode string
+
+func (c *flexCode) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		*c = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*c = flexCode(s)
+		return nil
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err == nil {
+		*c = flexCode(n.String())
+		return nil
+	}
+	return nil
+}
+
 type responsesClient struct {
 	endpoint, key, model string
 	fast                 bool
+
+	// OpenRouter-only settings (all zero on OpenAI).
+	openRouter    bool
+	httpClient    *http.Client
+	deepModel     string
+	reasoning     string
+	deepReasoning string
+	providerSort  string
+	providerOrder []string
+	sessionBase   string
+	onTouch       func()
+}
+
+func (c responsesClient) providerLabel() string {
+	if c.openRouter {
+		return "OpenRouter Responses"
+	}
+	return "OpenAI Responses"
 }
 
 func newResponsesClient(endpoint string, cfg SessionConfig) responsesClient {
@@ -44,7 +89,12 @@ var responsesHTTP = &http.Client{
 // silence means that the connection is dead.
 var responseIdle = 20 * time.Second
 
+// Maximum total wait SSE keepalive comments may grant OpenRouter before the
+// first data event arrives. A silent socket still fails at responseIdle.
+var openRouterKeepaliveMax = 60 * time.Second
+
 var errResponseIdle = errors.New("OpenAI Responses stopped sending")
+var errKeepaliveExhausted = errors.New("OpenRouter kept processing without replying")
 
 // Limited by responseIdle instead of a total timeout.
 var streamHTTP = &http.Client{CheckRedirect: responsesHTTP.CheckRedirect}
@@ -68,10 +118,12 @@ type responseRequest struct {
 	Store        bool              `json:"store"`
 
 	PromptCacheOptions map[string]string `json:"prompt_cache_options,omitempty"`
+
+	openRouter bool // unexported: tells addFastPrefix to omit Terra cache markers
 }
 
 func (c responsesClient) request(prompt, effort string, tools []ToolDecl) responseRequest {
-	req := responseRequest{Model: c.model, Instructions: prompt, Reasoning: map[string]string{"effort": effort}}
+	req := responseRequest{Model: c.model, Instructions: prompt, Reasoning: map[string]string{"effort": effort}, openRouter: c.openRouter}
 	if c.fast {
 		req.ServiceTier = "fast"
 	}
@@ -148,9 +200,10 @@ type responseLink struct {
 }
 
 type responseUsage struct {
-	InputTokens        *int `json:"input_tokens"`
-	OutputTokens       *int `json:"output_tokens"`
-	TotalTokens        *int `json:"total_tokens"`
+	InputTokens        *int     `json:"input_tokens"`
+	OutputTokens       *int     `json:"output_tokens"`
+	TotalTokens        *int     `json:"total_tokens"`
+	Cost               *float64 `json:"cost"`
 	InputTokensDetails *struct {
 		CachedTokens     *int `json:"cached_tokens"`
 		CacheWriteTokens *int `json:"cache_write_tokens"`
@@ -162,45 +215,82 @@ type responseUsage struct {
 
 type responseData struct {
 	ID, Status  string
+	Model       string `json:"model"`
+	Provider    string `json:"provider"`
 	ServiceTier string `json:"service_tier"`
 	Reasoning   *struct {
 		Effort string `json:"effort"`
 	} `json:"reasoning"`
-	Usage      *responseUsage `json:"usage"`
-	Error      struct{ Code, Type string }
+	Usage *responseUsage `json:"usage"`
+	Error struct {
+		Code flexCode `json:"code"`
+		Type string   `json:"type"`
+	}
 	Output     []json.RawMessage
 	Incomplete struct{ Reason string } `json:"incomplete_details"`
 }
 
 func (c responsesClient) do(ctx context.Context, body responseRequest) (responseOutput, error) {
 	var out responseOutput
-	b, err := json.Marshal(body)
+	var b []byte
+	var err error
+	var sessionID string
+	if c.openRouter {
+		sessionID = c.sessionIDFor(body.Model)
+		b, err = c.marshalOpenRouterBody(body, false, sessionID)
+	} else {
+		b, err = json.Marshal(body)
+	}
 	if err != nil {
 		return out, err
 	}
-	resp, err := c.post(ctx, responsesHTTP, b)
+	client := responsesHTTP
+	if c.openRouter {
+		client = c.openRouterHTTPClient()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+	}
+	resp, err := c.post(ctx, client, b, sessionID)
 	if err != nil {
 		return out, err
 	}
 	defer resp.Body.Close()
 	data, err := c.decode(resp)
 	if err != nil {
-		out.timing = data.observedTiming()
+		out.timing = data.observedTimingFor(c.openRouter)
+		if c.openRouter && out.timing.Model == "" {
+			out.timing.Model = body.Model
+		}
 		return out, err
 	}
-	return data.validated()
+	out, err = data.validatedFor(c.openRouter)
+	if err == nil && c.openRouter {
+		recordOpenRouterMeta(body.Model, resp.Header, &out.timing)
+	}
+	return out, err
 }
 
-func (c responsesClient) post(ctx context.Context, client *http.Client, body []byte) (*http.Response, error) {
+func (c responsesClient) post(ctx context.Context, client *http.Client, body []byte, sessionID string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("invalid Responses endpoint")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Content-Type", "application/json")
+	if c.openRouter {
+		req.Header.Set("HTTP-Referer", openRouterReferer)
+		req.Header.Set("X-Title", openRouterTitle)
+		if sessionID != "" {
+			req.Header.Set("x-session-id", sessionID)
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, redactKey(err, c.key)
+	}
+	if c.onTouch != nil {
+		c.onTouch()
 	}
 	return resp, nil
 }
@@ -211,10 +301,16 @@ func (c responsesClient) decode(resp *http.Response) (responseData, error) {
 	// Never send error bodies (which can quote user input) to the daemon log.
 	err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data)
 	if resp.StatusCode != http.StatusOK || data.Error.Code != "" || data.Error.Type != "" {
-		return data, httpFailure(resp.StatusCode, data.Error.Code, data.Error.Type, c.key)
+		httpErr := httpFailureFor(c.providerLabel(), resp.StatusCode, string(data.Error.Code), data.Error.Type, c.key)
+		if !errors.Is(httpErr, errProviderRejected) {
+			if after, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				httpErr = retryAfterError{err: httpErr, after: after}
+			}
+		}
+		return data, httpErr
 	}
 	if err != nil {
-		return data, fmt.Errorf("OpenAI Responses: %w", err)
+		return data, fmt.Errorf("%s: %w", c.providerLabel(), err)
 	}
 	return data, nil
 }
@@ -222,32 +318,62 @@ func (c responsesClient) decode(resp *http.Response) (responseData, error) {
 // stream is do with calls handed to the sink as they are written. Once
 // out.begun is set, the caller must not repeat the request.
 func (c responsesClient) stream(ctx context.Context, body responseRequest, sink callSink) (out responseOutput, err error) {
-	calls := newCallReader(sink)
+	calls := newCallReaderFor(sink, c.openRouter)
 	if calls.cmd != nil {
 		// Plaintext command sessions never send JSON function declarations.
 		body.Tools, body.ToolChoice = nil, ""
 	}
-	b, err := json.Marshal(struct {
-		responseRequest
-		Stream bool `json:"stream"`
-	}{body, true})
+	var b []byte
+	var sessionID string
+	if c.openRouter {
+		sessionID = c.sessionIDFor(body.Model)
+		b, err = c.marshalOpenRouterBody(body, true, sessionID)
+	} else {
+		b, err = json.Marshal(struct {
+			responseRequest
+			Stream bool `json:"stream"`
+		}{body, true})
+	}
 	if err != nil {
 		return out, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	idle := time.AfterFunc(responseIdle, func() { cancel(errResponseIdle) })
+	var hitKeepaliveCap atomic.Bool
+	idle := time.AfterFunc(responseIdle, func() {
+		if hitKeepaliveCap.Load() {
+			cancel(errKeepaliveExhausted)
+			return
+		}
+		cancel(errResponseIdle)
+	})
 	defer idle.Stop()
 	defer func() {
-		if err != nil && errors.Is(context.Cause(ctx), errResponseIdle) {
-			err = errResponseIdle
+		if err != nil {
+			switch {
+			case errors.Is(context.Cause(ctx), errKeepaliveExhausted):
+				err = errKeepaliveExhausted
+			case errors.Is(context.Cause(ctx), errResponseIdle):
+				if c.openRouter {
+					err = errors.New("OpenRouter Responses stopped sending")
+				} else {
+					err = errResponseIdle
+				}
+			}
 		}
 		if err != nil {
 			calls.abort(err)
 		}
 		calls.report(&out)
+		if c.openRouter && out.timing.Model == "" {
+			out.timing.Model = body.Model
+		}
 	}()
-	resp, err := c.post(ctx, streamHTTP, b)
+	httpClient := streamHTTP
+	if c.openRouter {
+		httpClient = c.openRouterHTTPClient()
+	}
+	resp, err := c.post(ctx, httpClient, b, sessionID)
 	if err != nil {
 		return out, err
 	}
@@ -255,31 +381,58 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		data, err := c.decode(resp)
 		if err != nil {
-			out.timing = data.observedTiming()
+			out.timing = data.observedTimingFor(c.openRouter)
 			return out, err
 		}
-		return calls.complete(data)
+		out, err = calls.completeFor(data, c.openRouter)
+		if err == nil && c.openRouter {
+			recordOpenRouterMeta(body.Model, resp.Header, &out.timing)
+		}
+		return out, err
 	}
 	lines := bufio.NewScanner(resp.Body)
 	lines.Buffer(nil, 8<<20)
 	var data []byte
 	var responseID string
+	var gotData bool
+	keepaliveDeadline := time.Now().Add(openRouterKeepaliveMax)
 	for lines.Scan() {
 		if line := lines.Bytes(); len(line) != 0 {
 			if field, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 				data = append(append(data, field...), '\n')
+			} else if c.openRouter && !gotData && bytes.HasPrefix(line, []byte(":")) {
+				// OpenRouter sends ": OPENROUTER PROCESSING" comments while
+				// reasoning or queued upstream. Extend the idle wait up to
+				// openRouterKeepaliveMax before the first data event, while
+				// keeping a silent socket capped at responseIdle.
+				if rem := time.Until(keepaliveDeadline); rem <= 0 {
+					hitKeepaliveCap.Store(true)
+					cancel(errKeepaliveExhausted)
+				} else if rem < responseIdle {
+					hitKeepaliveCap.Store(true)
+					idle.Reset(rem)
+				} else {
+					hitKeepaliveCap.Store(false)
+					idle.Reset(responseIdle)
+				}
 			}
 			continue
 		}
 		if len(data) == 0 {
 			continue // a comment keeps the connection open, but is no progress
 		}
+		if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+			data = data[:0]
+			continue
+		}
+		gotData = true
+		hitKeepaliveCap.Store(false)
 		idle.Reset(responseIdle)
 		var e responseEvent
 		err := json.Unmarshal(data, &e)
 		data = data[:0]
 		if err != nil {
-			return out, errors.New("OpenAI Responses: malformed event")
+			return out, fmt.Errorf("%s: malformed event", c.providerLabel())
 		}
 		if calls.cmd != nil && e.Response.ID != "" {
 			if responseID != "" && responseID != e.Response.ID {
@@ -289,14 +442,26 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 		}
 		switch e.Type {
 		case "response.completed":
-			return calls.complete(e.Response)
+			out, err = calls.completeFor(e.Response, c.openRouter)
+			if err == nil && c.openRouter {
+				recordOpenRouterMeta(body.Model, resp.Header, &out.timing)
+			}
+			return out, err
+		case "response.done":
+			if c.openRouter {
+				out, err = calls.completeFor(e.Response, true)
+				if err == nil {
+					recordOpenRouterMeta(body.Model, resp.Header, &out.timing)
+				}
+				return out, err
+			}
 		case "response.incomplete":
-			out.timing = e.Response.observedTiming()
+			out.timing = e.Response.observedTimingFor(c.openRouter)
 			return out, fmt.Errorf("%w: incomplete response", errInvalidOutput)
 		case "response.failed", "error":
-			out.timing = e.Response.observedTiming()
-			code := firstNonEmpty(e.Response.Error.Code, e.Error.Code, e.Code)
-			return out, httpFailure(http.StatusOK, code, firstNonEmpty(e.Response.Error.Type, e.Error.Type), c.key)
+			out.timing = e.Response.observedTimingFor(c.openRouter)
+			code := firstNonEmpty(string(e.Response.Error.Code), string(e.Error.Code), string(e.Code))
+			return out, httpFailureFor(c.providerLabel(), http.StatusOK, code, firstNonEmpty(e.Response.Error.Type, e.Error.Type), c.key)
 		}
 		if err := calls.event(e); err != nil {
 			return out, err
@@ -305,7 +470,7 @@ func (c responsesClient) stream(ctx context.Context, body responseRequest, sink 
 	if err := lines.Err(); err != nil {
 		return out, redactKey(err, c.key)
 	}
-	return out, errors.New("OpenAI Responses: stream ended early")
+	return out, fmt.Errorf("%s: stream ended early", c.providerLabel())
 }
 
 type responseItem struct {
@@ -326,6 +491,10 @@ func (item responseItem) call() (Event, error) {
 // observedTiming reads billing metadata independently of command validation.
 // An incomplete or rejected response may still carry billable usage.
 func (data responseData) observedTiming() (m DecisionTiming) {
+	return data.observedTimingFor(false)
+}
+
+func (data responseData) observedTimingFor(openRouter bool) (m DecisionTiming) {
 	// Only log known tier names. A Fast request can run at Standard rates.
 	switch data.ServiceTier {
 	case "default", "fast", "priority", "scale", "flex", "auto":
@@ -341,6 +510,12 @@ func (data responseData) observedTiming() (m DecisionTiming) {
 	switch effort {
 	case "none", "minimal", "low", "medium", "high", "xhigh":
 		m.Effort = effort
+	case "max":
+		if openRouter {
+			m.Effort = effort
+		} else {
+			m.Effort = "unspecified"
+		}
 	default:
 		m.Effort = "unspecified"
 	}
@@ -355,14 +530,30 @@ func (data responseData) observedTiming() (m DecisionTiming) {
 		if u.OutputTokensDetails != nil {
 			m.ReasoningTokens = observedCount(u.OutputTokensDetails.ReasoningTokens)
 		}
+		if openRouter && u.Cost != nil && !math.IsNaN(*u.Cost) && !math.IsInf(*u.Cost, 0) && *u.Cost >= 0 {
+			cost := *u.Cost
+			m.CostUSD = &cost
+		}
+	}
+	if openRouter {
+		m.Model = strings.TrimSpace(data.Model)
+		m.Provider = strings.TrimSpace(data.Provider)
 	}
 	return m
 }
 
 func (data responseData) validated() (responseOutput, error) {
-	out := responseOutput{timing: data.observedTiming()}
+	return data.validatedFor(false)
+}
+
+func (data responseData) validatedFor(openRouter bool) (responseOutput, error) {
+	out := responseOutput{timing: data.observedTimingFor(openRouter)}
+	label := "OpenAI Responses"
+	if openRouter {
+		label = "OpenRouter Responses"
+	}
 	if data.Status != "completed" || data.Error.Code != "" {
-		return out, fmt.Errorf("OpenAI Responses: response %q was not completed", data.Status)
+		return out, fmt.Errorf("%s: response %q was not completed", label, data.Status)
 	}
 	// Validate the entire batch before any desktop action is exposed.
 	seen := make(map[string]bool)
@@ -439,6 +630,7 @@ type commandPart struct {
 type callReader struct {
 	sink        callSink
 	cmd         *commandReader
+	openRouter  bool
 	sent        time.Time
 	hold        time.Time // a steer may still replace this response
 	sawText     bool
@@ -453,7 +645,7 @@ type callReader struct {
 	partDone    bool
 	hasDoneText bool
 	doneText    string
-	nonMsgIdx   map[int]bool
+	nonMsgIdx   map[int]string
 	streamed    strings.Builder
 	heldText    strings.Builder
 	aborted     bool
@@ -476,17 +668,21 @@ type partialCall struct {
 }
 
 func newCallReader(sink callSink) *callReader {
-	r := &callReader{sink: sink, sent: time.Now(), seen: make(map[string]bool)}
+	return newCallReaderFor(sink, false)
+}
+
+func newCallReaderFor(sink callSink, openRouter bool) *callReader {
+	r := &callReader{sink: sink, openRouter: openRouter, sent: time.Now(), seen: make(map[string]bool)}
 	if parse := commandParserOf(sink); parse != nil {
 		r.cmd = newCommandReader(parse, sink)
-		r.nonMsgIdx = make(map[int]bool)
+		r.nonMsgIdx = make(map[int]string)
 	}
 	return r
 }
 
 // restart reads the response that replaces this one after a steer.
 func (r *callReader) restart() *callReader {
-	next := newCallReader(r.sink)
+	next := newCallReaderFor(r.sink, r.openRouter)
 	next.sent = r.sent
 	return next
 }
@@ -571,7 +767,7 @@ func (r *callReader) bindCommandMessage(e responseEvent, item commandItem) error
 	if outputIndex < 0 {
 		return r.failCmd(errors.New("negative output index in command stream"))
 	}
-	if r.nonMsgIdx[outputIndex] {
+	if _, ok := r.nonMsgIdx[outputIndex]; ok {
 		return r.failCmd(errors.New("command stream output index collides with non-message item"))
 	}
 	if r.msgDone {
@@ -708,12 +904,20 @@ func (r *callReader) commandEvent(e responseEvent) error {
 		r.hasDoneText = true
 		r.doneText = e.Text
 	case "response.content_part.added", "response.content_part.done":
-		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
-			return err
-		}
 		var part commandPart
 		if err := json.Unmarshal(e.Part, &part); err != nil {
 			return r.failCmd(err)
+		}
+		if r.openRouter && part.Type == "reasoning_text" {
+			if rsID, ok := r.nonMsgIdx[e.OutputIndex]; ok && rsID != "" && e.ItemID == rsID {
+				if e.ContentIndex < 0 {
+					return r.failCmd(errors.New("negative content index in command stream"))
+				}
+				return nil
+			}
+		}
+		if err := r.bindCommandMessage(e, commandItem{ID: e.ItemID}); err != nil {
+			return err
 		}
 		isDone := e.Type == "response.content_part.done"
 		switch part.Type {
@@ -776,7 +980,9 @@ func (r *callReader) commandEvent(e responseEvent) error {
 			} else if item.Status != "" && item.Status != "in_progress" && item.Status != "completed" {
 				return r.failCmd(fmt.Errorf("invalid reasoning item status %q", item.Status))
 			}
-			r.nonMsgIdx[e.OutputIndex] = true
+			if prev, ok := r.nonMsgIdx[e.OutputIndex]; !ok || (prev == "" && item.ID != "") {
+				r.nonMsgIdx[e.OutputIndex] = item.ID
+			}
 		case "message":
 			if item.Role != "" && item.Role != "assistant" {
 				return r.failCmd(fmt.Errorf("unexpected message role %q in command stream", item.Role))
@@ -1008,7 +1214,11 @@ func (r *callReader) advance() {
 // complete validates the whole response and settles a type call that is
 // still open. Calls not handed over yet are only in the returned output.
 func (r *callReader) complete(data responseData) (responseOutput, error) {
-	out, err := data.validated()
+	return r.completeFor(data, false)
+}
+
+func (r *callReader) completeFor(data responseData, openRouter bool) (responseOutput, error) {
+	out, err := data.validatedFor(openRouter)
 	if err != nil {
 		err = fmt.Errorf("%w: %w", errInvalidOutput, err)
 		r.abort(err)

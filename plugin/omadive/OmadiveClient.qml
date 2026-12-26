@@ -25,6 +25,7 @@ Item {
   property string model: ""
   // A daemon can be connected while the provider session is idle.
   property string provider: ""
+  property string stt: ""
   property bool alwaysLive: false
   property bool streamConnected: false
   property real streamFPS: 0
@@ -42,10 +43,11 @@ Item {
   property real since: 0
   // Microphone level 0..1, smoothed; falls back to 0 when not listening.
   property real level: 0
-  // OpenRouter uses local speech detection. Direct providers keep a socket open.
+  // OpenRouter retains always_on and mirrors always_live on direct sessions;
+  // legacy OpenRouter daemons set only always_on.
   property bool alwaysOn: false
   property bool hearing: false
-  readonly property bool listeningEnabled: connected && (provider === "openrouter" ? alwaysOn : alwaysLive)
+  readonly property bool listeningEnabled: connected && (provider === "openrouter" ? (alwaysOn || alwaysLive) : alwaysLive)
   // The floating companion (Pill.qml), from the daemon's config.toml.
   property bool pillEnabled: false
   property string pillCharacter: "pill"  // see Looks.js characterNames
@@ -122,6 +124,7 @@ Item {
     ready = s.ready === true
     if (typeof s.model === "string") model = s.model
     provider = typeof s.provider === "string" ? s.provider : ""
+    stt = typeof s.stt === "string" ? s.stt : ""
     usage = provider === "openai" && s.usage && typeof s.usage === "object" ? s.usage : null
     alwaysLive = s.always_live === true
     streamConnected = s.stream_connected === true
@@ -209,6 +212,7 @@ Item {
         root._commandID++
         root.commandError = ""
         root.provider = ""
+        root.stt = ""
         root.ready = false
         root.alwaysOn = false
         root.alwaysLive = false

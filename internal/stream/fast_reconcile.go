@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Actions often start while the user is still talking. By the time they are
@@ -16,9 +17,8 @@ import (
 
 // fastWork describes the last actions of a turn.
 type fastWork struct {
-	asked  string // wording they were decided on
-	ended  bool   // the model closed the request after them
-	futile bool   // one failed or changed nothing
+	asked string // wording they were decided on
+	ended bool   // the model closed the request after them
 }
 
 // covers reports whether the last actions were decided on these very words.
@@ -27,7 +27,7 @@ func (w fastWork) covers(words string) bool { return fastWordsMatch(w.asked, wor
 // recordWork notes what a batch was decided on, before it enters the history.
 // The model reads the result of a "done" that came too early as just that.
 func (t *desktopTurn) recordWork(b *fastBatch) []fastActionRecord {
-	t.work = fastWork{asked: b.asked, ended: !b.local && b.endedRequest(), futile: b.failed || b.noEffect}
+	t.work = fastWork{asked: b.asked, ended: !b.local && b.endedRequest()}
 	if latest := t.said(t.heard); !t.work.ended || latest == "" || t.work.covers(latest) {
 		return b.records
 	}
@@ -132,19 +132,20 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 	switch {
 	case r.revision != 0 || !t.finalized || r.winner != nil || len(r.candidates) != 0 || len(t.pending) != 0:
 		return false
-	case !t.work.futile && (!t.work.ended || t.work.covers(r.asked)):
+	case !t.recovery.futile() && (!t.work.ended || t.work.covers(r.asked)):
 		return false // waiting for something, as asked
 	case fastWordsMatch(t.reconciled, r.asked):
 		return false
 	}
 	frame := s.roundFrame(t, r)
-	if !frame.same(r.lastLook()) && !r.covered(frame) {
+	if !r.covered(frame) {
 		return false // something is happening, look at that first
 	}
 	t.reconciled = r.asked
+	r.unsee(frame)
 	r.stopTimers()
 	why := ""
-	if t.work.futile {
+	if t.recovery.futile() {
 		why = " The last action failed or had no effect."
 	}
 	s.launchLook(t, r, frame, fastEffortLow, "You answered wait, but the request is complete and the screen is still."+why+
@@ -156,11 +157,31 @@ func (s *openAISession) reconcileYield(t *desktopTurn, r *fastRound) bool {
 // to know what it wrote to continue or edit it.
 const maxFastActionRunes = 12_000
 
-// formatFastAction writes an action down for the history. Typed text appears
-// the way the model has to write it.
+// fastOriginalLine preserves a validated single-line plaintext command from
+// commandReader for assistant history without re-decoding its JSON args.
+// Plain type commands always format from their actual executed text instead.
+func fastOriginalLine(name, raw string) string {
+	if name == "type" || strings.ContainsAny(raw, "\r\n\x00") {
+		return ""
+	}
+	return strings.TrimLeft(raw, " \t")
+}
+
+func formatFastReply(text string) string { return formatFastPrefixed("say", text) }
+
+// formatFastAction writes an action down for the history in valid plaintext
+// fast-command syntax, never as command + JSON. Validated original plaintext
+// lines are reused directly; streamed typing, local commands, controls, and
+// overlong lines format safely from their executed payload.
 func formatFastAction(e Event) string {
-	args := strings.TrimSpace(string(e.Args))
-	if e.Name == "type" {
+	if e.Name != "type" && e.rawLine != "" && !strings.ContainsAny(e.rawLine, "\r\n\x00") {
+		if utf8.RuneCountInString(e.rawLine) <= maxFastActionRunes {
+			return e.rawLine
+		}
+		return clipFastRawLine(e)
+	}
+	switch e.Name {
+	case "type":
 		var p struct {
 			Text   *string
 			Submit bool
@@ -176,15 +197,99 @@ func formatFastAction(e Event) string {
 		if p.Submit && !strings.HasSuffix(text, "\n") {
 			text += "\n"
 		}
-		return plainTypePrefix + escapeTyped(clipMiddle(text, maxFastActionRunes))
+		if escaped := escapeTyped(clipMiddle(text, maxFastActionRunes)); escaped != "" {
+			return plainTypePrefix + escaped
+		}
+		return ""
+	case "launch", "open_url", "done", "reply", "shell":
+		var p struct{ App, URL, Say, Text, Command string }
+		_ = json.Unmarshal(e.Args, &p)
+		switch e.Name {
+		case "launch":
+			return formatFastPrefixed("launch", p.App)
+		case "open_url":
+			return formatFastPrefixed("open", p.URL)
+		case "done":
+			if line := formatFastPrefixed("done", p.Say); line != "" {
+				return line
+			}
+			return "done"
+		case "reply":
+			return formatFastReply(p.Text)
+		case "shell":
+			return formatFastPrefixed("shell", p.Command)
+		}
+		return ""
+	case "yield":
+		return "wait"
+	case "escalate":
+		return "escalate"
+	case "key":
+		var p struct {
+			Combo string
+			Count int
+		}
+		if json.Unmarshal(e.Args, &p) == nil {
+			if combo := singleLineFastText(p.Combo); combo != "" {
+				if p.Count > 1 {
+					return fmt.Sprintf("key %s %d", combo, p.Count)
+				}
+				return "key " + combo
+			}
+		}
+		return ""
+	default:
+		return ""
 	}
-	if args == "" || args == "{}" {
-		return e.Name
-	}
-	return e.Name + " " + clipMiddle(args, maxFastActionRunes)
 }
 
-var typedEscapes = strings.NewReplacer(`\`, `\\`, "\r\n", `\n`, "\n", `\n`, "\r", `\n`, "\t", `\t`)
+func formatFastPrefixed(cmd, arg string) string {
+	if t := clipMiddle(singleLineFastText(arg), maxFastActionRunes); t != "" {
+		return cmd + " " + t
+	}
+	return ""
+}
+
+// clipFastRawLine clips a validated overlong raw line without losing history,
+// truncating the command verb, or splitting escape sequences in escaped-text commands.
+func clipFastRawLine(e Event) string {
+	switch e.Name {
+	case "clipboard":
+		var p struct{ Text *string }
+		if json.Unmarshal(e.Args, &p) == nil && p.Text != nil {
+			if escaped := escapeTyped(clipMiddle(*p.Text, maxFastActionRunes)); escaped != "" {
+				return "copy " + escaped
+			}
+		}
+	case "browser":
+		var p struct {
+			Op      string
+			Element *int
+			Text    *string
+			Submit  bool
+		}
+		if json.Unmarshal(e.Args, &p) == nil && p.Op == "type" && p.Element != nil && *p.Element >= 0 && p.Text != nil {
+			if escaped := escapeTyped(clipMiddle(*p.Text, maxFastActionRunes)); escaped != "" {
+				cmd := "btype"
+				if p.Submit {
+					cmd = "bsubmit"
+				}
+				return fmt.Sprintf("%s %d %s", cmd, *p.Element, escaped)
+			}
+		}
+	}
+	if i := strings.IndexAny(e.rawLine, " \t"); i >= 0 {
+		return e.rawLine[:i+1] + clipMiddle(e.rawLine[i+1:], maxFastActionRunes)
+	}
+	return clipMiddle(e.rawLine, maxFastActionRunes)
+}
+
+var (
+	singleLineFastReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\x00", " ")
+	typedEscapes           = strings.NewReplacer(`\`, `\\`, "\r\n", `\n`, "\n", `\n`, "\r", `\n`, "\t", `\t`, "\x00", "")
+)
+
+func singleLineFastText(s string) string { return strings.TrimSpace(singleLineFastReplacer.Replace(s)) }
 
 func escapeTyped(text string) string { return typedEscapes.Replace(text) }
 
